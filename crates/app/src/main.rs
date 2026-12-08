@@ -1,0 +1,138 @@
+// Release builds are GUI-subsystem: no console window.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod data;
+mod emoji_picker;
+mod feed;
+mod images;
+mod live;
+mod media;
+mod media_view;
+mod messages;
+mod overlays;
+mod profile;
+mod panels;
+mod post_view;
+mod settings;
+mod shell;
+mod widgets;
+
+use std::sync::Arc;
+
+use gpui_kit::{
+    App, AppContext as _, AssetSource, Bounds, KeyBinding, Result, SharedString, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
+};
+
+use crate::data::{Data, MockDataSource, Users};
+
+/// Lumen icons/fonts/emoji first, then gpui-kit's component icons.
+struct Assets;
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        match ui::assets::LumenAssets.load(path)? {
+            Some(b) => Ok(Some(b)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut v = ui::assets::LumenAssets.list(path)?;
+        v.extend(gpui_kit::assets::Assets.list(path)?);
+        Ok(v)
+    }
+}
+
+/// `--live` or `LUMEN_LIVE=1`: your real Instagram account instead of mock data.
+fn live_mode() -> bool {
+    std::env::args().any(|a| a == "--live") || std::env::var("LUMEN_LIVE").is_ok_and(|v| v == "1")
+}
+
+/// Start the hidden WebView2 (in parallel with the first frame) and the live data source.
+fn start_live() -> live::InstagramDataSource {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static NET: std::sync::OnceLock<net::Net> = std::sync::OnceLock::new();
+    // Ready can arrive before NET is set; remember it so login still opens.
+    static WANTS_LOGIN: AtomicBool = AtomicBool::new(false);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(mock::NOW, |d| d.as_secs() as i64);
+    mock::set_now(now);
+    mock::set_utc_offset(net::local_utc_offset());
+    let net = net::Net::start(net::Net::default_profile_dir(), |event| {
+        eprintln!("[net] {event:?}");
+        // No session yet: Instagram's own login page, once.
+        if event == (net::Event::Ready { user_id: None }) {
+            match NET.get() {
+                Some(net) => net.show_login(),
+                None => WANTS_LOGIN.store(true, Ordering::SeqCst),
+            }
+        }
+    });
+    let _ = NET.set(net.clone());
+    if WANTS_LOGIN.load(Ordering::SeqCst) {
+        net.show_login();
+    }
+    live::InstagramDataSource::new(Arc::new(net::api::Client::new(net)))
+}
+
+fn main() {
+    let started = std::time::Instant::now();
+    gpui_kit::application().with_assets(Assets).run(move |cx: &mut App| {
+        gpui_kit::init(cx);
+        // A blinking caret in every text box, like Windows (530 ms phases).
+        gpui_kit::base::Theme::global_mut(cx).cursor_blink = gpui_kit::base::input::CursorBlink::blinking(std::time::Duration::from_millis(530));
+        ui::assets::register_fonts(cx);
+        ui::assets::load_emoji(cx);
+        cx.set_global(ui::Theme::dark());
+        let source: Arc<dyn crate::data::DataSource> = if live_mode() { Arc::new(start_live()) } else { Arc::new(MockDataSource) };
+        cx.set_global(Users(Arc::new(source.users())));
+        cx.set_global(crate::data::Overrides::default());
+        cx.set_global(Data(source));
+        images::init(cx);
+        media::init(cx);
+        // gpui-base read Windows "Animation effects" into App::reduce_motion during init.
+        motion::set_reduced_motion(cx.reduce_motion());
+
+        cx.bind_keys([
+            KeyBinding::new("ctrl-k", shell::TogglePalette, None),
+            KeyBinding::new("ctrl-=", shell::ZoomIn, None),
+            KeyBinding::new("ctrl-+", shell::ZoomIn, None),
+            KeyBinding::new("ctrl-shift-=", shell::ZoomIn, None),
+            KeyBinding::new("ctrl--", shell::ZoomOut, None),
+            KeyBinding::new("ctrl-0", shell::ZoomReset, None),
+            KeyBinding::new("f11", shell::ToggleSlowMotion, None),
+            KeyBinding::new("f12", shell::ToggleFrameOverlay, None),
+            KeyBinding::new("ctrl-shift-l", shell::ToggleTheme, None),
+            KeyBinding::new("escape", shell::Dismiss, None),
+            // Only while no text input has focus, so typing "/" or "n" in the composer still works.
+            KeyBinding::new("/", shell::OpenSearch, Some("Lumen && !Input")),
+            KeyBinding::new("n", shell::OpenNotifications, Some("Lumen && !Input")),
+            KeyBinding::new("shift-?", shell::ShowShortcuts, Some("Lumen && !Input")),
+            KeyBinding::new("f1", shell::ShowShortcuts, None),
+        ]);
+
+        let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(960.), px(620.))),
+            titlebar: Some(TitlebarOptions { title: Some("Lumen".into()), appears_transparent: true, traffic_light_position: None }),
+            window_background: if shell::mica_supported() {
+                WindowBackgroundAppearance::MicaBackdrop
+            } else {
+                WindowBackgroundAppearance::Opaque
+            },
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, |window, cx| {
+            // Zoom you left Lumen at (Ctrl + / Ctrl -).
+            if let Some(z) = settings::zoom() {
+                ui::zoom::set_zoom(z);
+                window.set_rem_size(gpui_kit::px(16. * ui::zoom::zoom()));
+            }
+            let view = cx.new(|cx| shell::AppView::new(window, cx));
+            // Cold-start metric: time from process start to the first frame being scheduled.
+            window.on_next_frame(move |_, _| eprintln!("first frame after {:?}", started.elapsed()));
+            view
+        })
+        .expect("failed to open window");
+        cx.activate(true);
+    });
+}

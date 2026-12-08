@@ -1,0 +1,838 @@
+//! Small app-level elements that need the image cache.
+
+use std::time::Duration;
+
+use ui::px;
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, FontWeight, ImageSource, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement, Pixels, Render, RenderOnce, StatefulInteractiveElement as _, Styled, StyledImage as _, Task,
+    Window, anchored, deferred, div, hsla, img, prelude::FluentBuilder, 
+};
+use motion::{Animated, Spring};
+use ui::{IconButton, Pressable, Type, TypeExt as _, icon, radius, skeleton, theme};
+
+use crate::images::{self, ImageKey};
+
+/// A spring kept in element state that eases from `from` toward whatever `target` this frame
+/// declares. Keying `id` by a state value (liked, tab…) restarts it from `from`, which is how pops
+/// work. `fade` makes it a 120 ms crossfade under reduced motion instead of a snap.
+pub fn spring_to(id: impl Into<ElementId>, from: f32, target: f32, spring: Spring, fade: bool, window: &mut Window, cx: &mut App) -> f32 {
+    let state = window.use_keyed_state(id.into(), cx, |_, _| if fade { Animated::fade(from, spring) } else { Animated::new(from, spring) });
+    let (moving, value) = state.update(cx, |a, _| {
+        // Only retarget on change: re-calling animate_to restarts a reduced-motion crossfade.
+        if a.target() != target {
+            a.animate_to(target);
+        }
+        (a.tick(), a.value())
+    });
+    motion::drive(window, moving);
+    value
+}
+
+/// Procedural photo with a skeleton underneath; fades in only if it wasn't ready on first paint.
+#[derive(IntoElement)]
+pub struct Photo {
+    id: ElementId,
+    seed: u64,
+    w: f32,
+    h: f32,
+    radius: Pixels,
+}
+
+pub fn photo(id: impl Into<ElementId>, seed: u64, w: f32, h: f32) -> Photo {
+    Photo { id: id.into(), seed, w, h, radius: px(0.) }
+}
+
+impl Photo {
+    pub fn radius(mut self, r: Pixels) -> Self {
+        self.radius = r;
+        self
+    }
+}
+
+impl RenderOnce for Photo {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Drawn at zoom x display scale, so zoomed photos stay sharp and keep their crop.
+        let key = ImageKey::new(self.seed, self.w, self.h, window.scale_factor() * ui::zoom::zoom());
+        let image = images::get(key, cx);
+        let ready = image.is_some();
+        let fade = window.use_keyed_state(self.id.clone(), cx, |_, _| Animated::fade(if ready { 1.0 } else { 0.0 }, Spring::SMOOTH));
+        let (moving, opacity) = fade.update(cx, |a, _| {
+            if ready {
+                a.animate_to(1.0);
+            }
+            (a.tick(), a.value())
+        });
+        motion::drive(window, moving);
+        div()
+            .w(px(self.w))
+            .h(px(self.h))
+            .rounded(self.radius)
+            .overflow_hidden()
+            .bg(theme(cx).surface4)
+            // overflow_hidden clips to a rectangle, so the image carries the radius itself.
+            .when_some(image, |d, image| d.child(img(ImageSource::Render(image)).size_full().rounded(self.radius).object_fit(gpui_kit::ObjectFit::Cover).opacity(opacity)))
+    }
+}
+
+/// Clicking `child` opens `user`'s profile. Mouse-down is swallowed so it never starts a drag or
+/// counts as a story tap underneath.
+pub fn profile_link(id: impl Into<ElementId>, user: u64, child: impl IntoElement) -> impl IntoElement {
+    use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
+    div()
+        .id(id.into())
+        .cursor_pointer()
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| crate::shell::open_profile(cx, user))
+        .child(child)
+}
+
+/// Avatar from the image cache (procedural), with initials until ready.
+pub fn user_avatar(user: &mock::User, side: f32, window: &mut Window, cx: &mut App) -> gpui_kit::Div {
+    let key = ImageKey::new(user.avatar_seed, side, side, window.scale_factor() * ui::zoom::zoom());
+    let image = images::get(key, cx);
+    let tint = gpui_kit::hsla(user.hue, 0.45, 0.42, 1.0);
+    ui::avatar(image, &user.initials(), side, tint, cx)
+}
+
+// ---- Shared post bits: verified badge, follow button, like state, carousel, sheets, hover cards.
+
+/// Instagram's blue verified check, after a username.
+pub fn verified(side: f32, cx: &App) -> gpui_kit::Svg {
+    ui::icon("verified", side, theme(cx).accent)
+}
+
+/// Username (semibold) with the verified badge when the account has one.
+pub fn username(u: &mock::User, cx: &App) -> gpui_kit::Div {
+    let t = theme(cx);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .min_w_0()
+        .child(div().type_style(Type::Body).font_weight(FontWeight::SEMIBOLD).text_color(t.text).truncate().child(u.username.clone()))
+        .when(u.verified, |d| d.child(verified(12., cx).flex_shrink_0()))
+}
+
+/// Follow control: a secondary (or blue, `primary`) button, or 12 px accent text in the rail.
+pub fn follow_button(id: impl Into<ElementId>, following: bool, text_only: bool, primary: bool, cx: &App) -> Pressable {
+    let t = theme(cx);
+    let label = if following { "Following" } else { "Follow" };
+    let b = Pressable::new(id).radius(radius::MD).flex().items_center();
+    let text = |ty: Type, c| div().type_style(ty).font_weight(FontWeight::SEMIBOLD).text_color(c).child(label);
+    if text_only {
+        b.child(text(Type::Caption, if following { t.text } else { t.accent }))
+    } else if primary && !following {
+        b.fill(t.accent).h(px(32.)).px_4().justify_center().child(text(Type::Body, t.on_accent))
+    } else {
+        b.fill(t.surface3).h(px(32.)).px_4().justify_center().child(text(Type::Body, t.text))
+    }
+}
+
+/// A Follow button wired to `data::set_following`; `loaded` is what the source said.
+pub fn follow_toggle(id: impl Into<ElementId>, user: u64, loaded: bool, text_only: bool, primary: bool, cx: &App) -> Pressable {
+    let on = crate::data::is_following(cx, user, crate::data::user(cx, user).you_follow.unwrap_or(loaded));
+    follow_button(id, on, text_only, primary, cx).on_click(move |_, _, cx| crate::data::set_following(cx, user, !on))
+}
+
+/// (liked, like count) with the shared optimistic override applied.
+pub fn like_state(cx: &App, p: &mock::Post) -> (bool, u32) {
+    let liked = crate::data::is_liked(cx, p.id, p.liked);
+    (liked, (p.likes as i64 + liked as i64 - p.liked as i64).max(0) as u32)
+}
+
+/// Bookmark toggle with Instagram's toast.
+pub fn toggle_saved(cx: &mut App, p: &mock::Post) {
+    let on = !crate::data::is_saved(cx, p.id, false);
+    crate::data::set_saved(cx, p, on);
+    crate::shell::toast(cx, if on { "Saved" } else { "Removed" }, "", 1);
+}
+
+struct Slides {
+    index: usize,
+    /// Strip position in slides (equals `index` at rest).
+    x: Animated<f32>,
+}
+
+/// Photo, or a carousel with round prev/next arrows and dots when the post has slides.
+#[derive(IntoElement)]
+pub struct Carousel {
+    id: ElementId,
+    seeds: Vec<u64>,
+    w: f32,
+    h: f32,
+    radius: Pixels,
+    /// Dots' top edge relative to the image; light dots sit on the photo itself.
+    dots_y: f32,
+    light: bool,
+    /// A single video: (play key, file).
+    video: Option<(String, String)>,
+}
+
+pub fn carousel(id: impl Into<ElementId>, p: &mock::Post, w: f32, h: f32) -> Carousel {
+    let seeds = std::iter::once(p.image_seed).chain(p.slides.iter().copied()).collect();
+    // Same key in the feed and the post dialog: opening the post keeps the video playing.
+    let video = p.video.clone().filter(|_| p.slides.is_empty()).map(|url| (format!("post-{}", p.id), url));
+    Carousel { id: id.into(), seeds, w, h, radius: px(0.), dots_y: h - 20., light: true, video }
+}
+
+/// A video: its still until frames arrive, then the playing frame; click plays / pauses.
+#[derive(IntoElement)]
+pub struct VideoView {
+    id: ElementId,
+    key: String,
+    url: String,
+    seed: u64,
+    w: f32,
+    h: f32,
+    radius: Pixels,
+}
+
+pub fn video_view(id: impl Into<ElementId>, key: String, url: String, seed: u64, w: f32, h: f32) -> VideoView {
+    VideoView { id: id.into(), key, url, seed, w, h, radius: px(0.) }
+}
+
+impl VideoView {
+    pub fn radius(mut self, r: Pixels) -> Self {
+        self.radius = r;
+        self
+    }
+}
+
+impl RenderOnce for VideoView {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (w, h, r) = (self.w, self.h, self.radius);
+        let frame = crate::media::frame(cx, &self.key);
+        let playing = crate::media::is_playing(cx, &self.key);
+        let open = crate::media_view::MediaOpen { key: self.key.clone(), seed: self.seed, ratio: w / h, video: Some(self.url.clone()), origin: Default::default() };
+        div()
+            .id(self.id.clone())
+            .relative()
+            .w(px(w))
+            .h(px(h))
+            .cursor_pointer()
+            .on_click(move |e, _, cx| {
+                let mut open = open.clone();
+                open.origin = crate::media_view::origin_around(e.position(), w, h);
+                crate::media_view::click(cx, e.click_count(), open);
+            })
+            .child(match frame {
+                Some(im) => img(gpui_kit::ImageSource::Render(im)).w(px(w)).h(px(h)).rounded(r).object_fit(gpui_kit::ObjectFit::Cover).into_any_element(),
+                None => photo(ElementId::Name(format!("{}-still", self.key).into()), self.seed, w, h).radius(r).into_any_element(),
+            })
+            .when(!playing, |d| {
+                d.child(
+                    div().absolute().inset_0().flex().items_center().justify_center().child(
+                        div().size(px(52.)).rounded(radius::FULL).bg(hsla(0., 0., 0., 0.45)).flex().items_center().justify_center().child(ui::icon("play", 24., gpui_kit::white())),
+                    ),
+                )
+            })
+    }
+}
+
+impl Carousel {
+    pub fn radius(mut self, r: Pixels) -> Self {
+        self.radius = r;
+        self
+    }
+}
+
+impl RenderOnce for Carousel {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let n = self.seeds.len();
+        let (w, h, r) = (self.w, self.h, self.radius);
+        if n < 2 {
+            if let Some((key, url)) = self.video {
+                return video_view(self.id, key, url, self.seeds[0], w, h).radius(r).into_any_element();
+            }
+            let seed = self.seeds[0];
+            return div()
+                .id(self.id.clone())
+                .cursor_pointer()
+                .on_click(move |e, _, cx| {
+                    let open = crate::media_view::MediaOpen { key: format!("photo-{seed}"), seed, ratio: w / h, video: None, origin: crate::media_view::origin_around(e.position(), w, h) };
+                    crate::media_view::click(cx, e.click_count(), open);
+                })
+                .child(photo(ElementId::Name("carousel-photo".into()), seed, w, h).radius(r))
+                .into_any_element();
+        }
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| Slides { index: 0, x: Animated::new(0., Spring::SMOOTH) });
+        let (moving, x, index) = state.update(cx, |s, _| (s.x.tick(), s.x.value(), s.index));
+        motion::drive(window, moving);
+        let t = theme(cx);
+        let arrow = |dir: i32| {
+            let state = state.clone();
+            div()
+                .id(if dir < 0 { "slide-prev" } else { "slide-next" })
+                .absolute()
+                .top(px(h / 2. - 15.))
+                .when(dir < 0, |d| d.left(px(12.)))
+                .when(dir > 0, |d| d.right(px(12.)))
+                .size(px(30.))
+                .rounded(radius::FULL)
+                .bg(hsla(0., 0., 0.98, 0.85))
+                .shadow(t.e1())
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                // Not a tap on the photo underneath (double-click like).
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    state.update(cx, |s, cx| {
+                        s.index = (s.index as i32 + dir).clamp(0, n as i32 - 1) as usize;
+                        s.x.animate_to(s.index as f32);
+                        cx.notify();
+                    });
+                })
+                .child(icon(if dir < 0 { "chevron-left" } else { "chevron-right" }, 16., hsla(0., 0., 0.1, 1.)))
+        };
+        let (on, off) = if self.light { (gpui_kit::white(), gpui_kit::white().opacity(0.4)) } else { (t.accent, t.text_secondary.opacity(0.4)) };
+        let current = self.seeds[index.min(n - 1)];
+        div()
+            .id(self.id)
+            .relative()
+            .w(px(w))
+            .h(px(h))
+            .cursor_pointer()
+            .on_click(move |e, _, cx| {
+                let open = crate::media_view::MediaOpen { key: format!("photo-{current}"), seed: current, ratio: w / h, video: None, origin: crate::media_view::origin_around(e.position(), w, h) };
+                crate::media_view::click(cx, e.click_count(), open);
+            })
+            .child(
+                div().absolute().inset_0().overflow_hidden().children(
+                    // Only slides on screen mid-transition are drawn.
+                    self.seeds.iter().enumerate().filter(|(i, _)| (*i as f32 - x).abs() < 1.).map(|(i, &seed)| {
+                        div().absolute().top_0().left(px((i as f32 - x) * w)).child(photo(ElementId::NamedInteger("slide".into(), i as u64), seed, w, h).radius(r))
+                    }),
+                ),
+            )
+            .when(index > 0, |d| d.child(arrow(-1)))
+            .when(index + 1 < n, |d| d.child(arrow(1)))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(self.dots_y))
+                    .flex()
+                    .flex_row()
+                    .justify_center()
+                    .gap(px(4.))
+                    .children((0..n).map(|i| div().size(px(6.)).rounded(radius::FULL).bg(if i == index { on } else { off }))),
+            )
+            .into_any_element()
+    }
+}
+
+/// What a `Sheet` shows.
+pub enum SheetKind {
+    /// "Likes" list for a post.
+    Likers(mock::Post),
+    /// The post "…" menu.
+    Options(mock::Post),
+    /// Send to people in DMs / copy link.
+    Share(mock::Post),
+}
+
+/// True when `s` has characters Lumen draws as emoji images (those can't be in selectable text).
+pub fn has_emoji(s: &str) -> bool {
+    s.chars().any(|c| (c as u32) >= 0x2190 && !c.is_alphanumeric())
+}
+
+/// Message / comment text you can select and copy (Ctrl+C), or the emoji renderer when it has emoji.
+/// `bold`: leading bytes drawn semibold (a comment's username).
+pub fn selectable(id: impl Into<ElementId>, text: String, bold: usize) -> gpui_kit::AnyElement {
+    if has_emoji(&text) {
+        return ui::emoji_text(text).bold_prefix(bold).into_any_element();
+    }
+    let mut t = gpui_kit::base::SelectableText::new(id, text);
+    if bold > 0 {
+        t = t.highlights([(0..bold, gpui_kit::HighlightStyle { font_weight: Some(gpui_kit::FontWeight::SEMIBOLD), ..Default::default() })]);
+    }
+    t.into_any_element()
+}
+
+/// White check on the accent dot (share picks).
+pub fn check_mark(t: &ui::Theme) -> impl IntoElement {
+    ui::icon("circle-check", 18., t.on_accent)
+}
+
+/// Small centered modal over a view (Likes list, post options). The owner renders it as a child,
+/// closes it on Esc (`close`) and drops it once `is_closed`.
+pub struct Sheet {
+    kind: SheetKind,
+    likers: Option<Vec<u64>>,
+    /// Share: your conversations (`None` while loading) and the ones picked.
+    share_threads: Option<Vec<mock::Thread>>,
+    share_pick: Vec<u64>,
+    appear: Animated<f32>,
+    closing: bool,
+    _load: Option<Task<()>>,
+}
+
+impl Sheet {
+    pub fn new(kind: SheetKind, cx: &mut Context<Self>) -> Self {
+        let load = match &kind {
+            SheetKind::Likers(p) => {
+                let (data, p) = (cx.global::<crate::data::Data>().0.clone(), p.clone());
+                Some(cx.spawn(async move |this, cx| {
+                    let ids = cx.background_spawn(async move { data.likers(&p) }).await;
+                    this.update(cx, |s, cx| {
+                        crate::data::refresh_users(cx);
+                        s.likers = Some(ids);
+                        cx.notify();
+                    })
+                    .ok();
+                }))
+            }
+            SheetKind::Options(_) => None,
+            SheetKind::Share(_) => {
+                let data = cx.global::<crate::data::Data>().0.clone();
+                Some(cx.spawn(async move |this, cx| {
+                    let threads = cx.background_spawn(async move { data.threads() }).await;
+                    this.update(cx, |s, cx| {
+                        crate::data::refresh_users(cx);
+                        s.share_threads = Some(threads);
+                        cx.notify();
+                    })
+                    .ok();
+                }))
+            }
+        };
+        let mut appear = Animated::fade(0.0, Spring::SNAPPY);
+        appear.animate_to(1.0);
+        Self { kind, likers: None, share_threads: None, share_pick: Vec::new(), appear, closing: false, _load: load }
+    }
+
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.closing = true;
+        self.appear.animate_to(0.0);
+        cx.notify();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closing && self.appear.is_settled()
+    }
+
+    /// Instagram's share sheet: your chats as a grid (pick one or more), Send, and Copy link.
+    fn share_body(&self, post: &mock::Post, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let grid: AnyElement = match &self.share_threads {
+            None => div().h(px(240.)).flex().items_center().justify_center().type_style(Type::Callout).text_color(t.text_secondary).child("Loading…").into_any_element(),
+            Some(list) => div()
+                .id("share-grid")
+                .max_h(px(360.))
+                .overflow_y_scroll()
+                .px_3()
+                .py_3()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .children(list.iter().take(40).map(|th| {
+                    let u = crate::data::user(cx, th.user).clone();
+                    let (id, picked) = (th.id, self.share_pick.contains(&th.id));
+                    let name = th.title.clone().unwrap_or_else(|| u.name.to_string());
+                    div()
+                        .id(ElementId::NamedInteger("share-to".into(), id))
+                        .w(px(94.))
+                        .py_2()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(i) = this.share_pick.iter().position(|x| *x == id) {
+                                this.share_pick.remove(i);
+                            } else {
+                                this.share_pick.push(id);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div().relative().child(user_avatar(&u, 64., window, cx)).when(picked, |d| {
+                                d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(22.)).rounded(radius::FULL).bg(t.accent).border_2().border_color(t.surface2).flex().items_center().justify_center().child(crate::widgets::check_mark(&t)))
+                            }),
+                        )
+                        .child(div().w_full().text_center().type_style(Type::Caption).text_color(t.text).truncate().child(name))
+                }))
+                .into_any_element(),
+        };
+        let picked = !self.share_pick.is_empty();
+        let (p1, p2) = (post.clone(), post.clone());
+        div()
+            .flex()
+            .flex_col()
+            .child(grid)
+            .child(div().h(px(1.)).bg(t.border))
+            .child(if picked {
+                div()
+                    .p_3()
+                    .child(
+                        Pressable::new("share-send")
+                            .radius(radius::LG)
+                            .fill(t.accent)
+                            .h(px(44.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| this.send_share(&p1, cx)))
+                            .child(div().type_style(Type::BodyStrong).text_color(t.on_accent).child(if self.share_pick.len() > 1 { "Send separately" } else { "Send" })),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .id("share-copy")
+                            .w(px(80.))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| this.copy_link(&p2, cx)))
+                            .child(div().size(px(52.)).rounded(radius::FULL).bg(t.surface3).flex().items_center().justify_center().child(icon("copy", 22., t.text)))
+                            .child(div().type_style(Type::Caption).text_color(t.text).child("Copy link")),
+                    )
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    fn send_share(&mut self, post: &mock::Post, cx: &mut Context<Self>) {
+        let threads: Vec<mock::Thread> = self.share_threads.iter().flatten().filter(|t| self.share_pick.contains(&t.id)).cloned().collect();
+        let (data, post) = (cx.global::<crate::data::Data>().0.clone(), post.clone());
+        self.close(cx);
+        cx.spawn(async move |_, cx| {
+            let n = threads.len();
+            let failed = cx.background_spawn(async move { threads.iter().filter(|t| data.share_post(&post, t).map_err(|e| eprintln!("[action] share: {e}")).is_err()).count() }).await;
+            cx.update(|cx| {
+                if failed == 0 {
+                    crate::shell::toast(cx, "Sent", "", 0);
+                } else {
+                    crate::shell::toast(cx, format!("Couldn't send to {failed} of {n}"), "Try again in a moment.", 3);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn copy_link(&mut self, post: &mock::Post, cx: &mut Context<Self>) {
+        let data = cx.global::<crate::data::Data>().0.clone();
+        match data.post_link(post) {
+            Some(url) => {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url));
+                crate::shell::toast(cx, "Link copied to clipboard", "", 0);
+            }
+            None => crate::shell::toast(cx, "This post has no link", "", 2),
+        }
+        self.close(cx);
+    }
+
+    fn likers_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let Some(ids) = self.likers.clone() else {
+            return div()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .children((0..6).map(|i| {
+                    div().flex().flex_row().items_center().gap_3().child(skeleton(cx).size(px(44.)).rounded(radius::FULL)).child(
+                        div().flex().flex_col().gap_2().child(skeleton(cx).w(px(90. + 17. * (i % 4) as f32)).h(px(12.))).child(skeleton(cx).w(px(70.)).h(px(10.))),
+                    )
+                }))
+                .into_any_element();
+        };
+        if ids.is_empty() {
+            return div().py(px(48.)).flex().justify_center().type_style(Type::Body).text_color(t.text_secondary).child("No likes yet.").into_any_element();
+        }
+        div()
+            .id("likers-scroll")
+            .max_h(px(360.))
+            .overflow_y_scroll()
+            .py_2()
+            .children(ids.into_iter().map(|id| {
+                let u = crate::data::user(cx, id).clone();
+                let go = cx.listener(move |this, _, _, cx| {
+                    this.close(cx);
+                    crate::shell::open_profile(cx, id);
+                });
+                div()
+                    .px_4()
+                    .py_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(user_avatar(&u, 44., window, cx))
+                    .child(
+                        div()
+                            .id(ElementId::NamedInteger("liker".into(), id))
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .cursor_pointer()
+                            .on_click(go)
+                            .child(username(&u, cx))
+                            .child(div().type_style(Type::Body).text_color(t.text_secondary).truncate().child(u.name.clone())),
+                    )
+                    .when(id != 0, |d| d.child(follow_toggle(ElementId::NamedInteger("liker-follow".into(), id), id, false, false, true, cx)))
+            }))
+            .into_any_element()
+    }
+
+    fn options_body(&self, post: &mock::Post, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let (p1, user) = (post.clone(), post.user);
+        let row = |id: &'static str, label: &'static str, first: bool| {
+            Pressable::new(id)
+                .radius(px(0.))
+                .w_full()
+                .h(px(48.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(!first, |d| d.border_t_1().border_color(t.border_subtle))
+                .child(div().type_style(Type::Body).text_color(t.text).child(label))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .child(row("opt-post", "Go to post", true).on_click(cx.listener(move |this, _, _, cx| {
+                this.close(cx);
+                crate::shell::open_post(cx, p1.clone());
+            })))
+            .child(row("opt-about", "About this account", false).on_click(cx.listener(move |this, _, _, cx| {
+                this.close(cx);
+                crate::shell::open_profile(cx, user);
+            })))
+            .child(row("opt-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| this.close(cx))))
+            .into_any_element()
+    }
+}
+
+impl Render for Sheet {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let moving = self.appear.tick();
+        motion::drive(window, moving);
+        if self.is_closed() {
+            return div().into_any_element();
+        }
+        let a = self.appear.value().clamp(0., 1.);
+        let t = theme(cx).clone();
+        let (title, body) = match &self.kind {
+            SheetKind::Likers(_) => (Some("Likes"), self.likers_body(window, cx)),
+            SheetKind::Options(p) => (None, self.options_body(&p.clone(), cx)),
+            SheetKind::Share(p) => (Some("Share"), self.share_body(&p.clone(), window, cx)),
+        };
+        // While closing, clicks fall through to the view underneath.
+        let open = !self.closing;
+        div()
+            .id("sheet")
+            .absolute()
+            .inset_0()
+            .when(open, |d| d.occlude())
+            .child(
+                div()
+                    .id("sheet-scrim")
+                    .absolute()
+                    .inset_0()
+                    .bg(hsla(0., 0., 0., 0.65 * a))
+                    .when(open, |d| d.on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))),
+            )
+            .child(
+                div().absolute().inset_0().flex().items_center().justify_center().child(
+                    div()
+                        .id("sheet-card")
+                        .relative()
+                        .top(px((1. - a) * 16.))
+                        .opacity(a)
+                        .w(px(400.))
+                        .flex()
+                        .flex_col()
+                        .rounded(radius::LG)
+                        .bg(t.surface2)
+                        .shadow(t.e3())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when_some(title, |d, title| {
+                            d.child(
+                                div()
+                                    .h(px(43.))
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .border_b_1()
+                                    .border_color(t.border)
+                                    .child(div().type_style(Type::Body).font_weight(FontWeight::BOLD).text_color(t.text).child(title))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .right(px(2.))
+                                            .top(px(1.5))
+                                            .child(IconButton::new("sheet-close", "x").side(22.).color(t.text).on_click(cx.listener(|this, _, _, cx| this.close(cx)))),
+                                    ),
+                            )
+                        })
+                        .child(body),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+struct HoverState {
+    trigger: bool,
+    card: bool,
+    open: bool,
+    profile: Option<crate::data::ProfileData>,
+    fade: Animated<f32>,
+    _timer: Option<Task<()>>,
+    _load: Option<Task<()>>,
+}
+
+/// Wraps a username: after ~500 ms of hover a profile card fades in below it (counts, Follow).
+#[derive(IntoElement)]
+pub struct HoverCard {
+    id: ElementId,
+    user: u64,
+    child: AnyElement,
+}
+
+pub fn hover_card(id: impl Into<ElementId>, user: u64, child: impl IntoElement) -> HoverCard {
+    HoverCard { id: id.into(), user, child: child.into_any_element() }
+}
+
+/// Name or card hover changed: open after 500 ms, close after a 150 ms grace so the pointer can
+/// travel from the name onto the card.
+fn hover_changed(state: &Entity<HoverState>, user: u64, trigger: bool, on: bool, cx: &mut App) {
+    state.update(cx, |s, cx| {
+        if trigger {
+            s.trigger = on
+        } else {
+            s.card = on
+        }
+        let want = s.trigger || s.card;
+        if want == s.open {
+            s._timer = None;
+            return;
+        }
+        let delay = if want { 500 } else { 150 };
+        s._timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(delay)).await;
+            this.update(cx, |s, cx| {
+                s.open = want;
+                s.fade.animate_to(if want { 1. } else { 0. });
+                if want && s._load.is_none() {
+                    let data = cx.global::<crate::data::Data>().0.clone();
+                    s._load = Some(cx.spawn(async move |this, cx| {
+                        let p = cx.background_spawn(async move { data.profile(user) }).await;
+                        this.update(cx, |s, cx| {
+                            s.profile = p;
+                            cx.notify();
+                        })
+                        .ok();
+                    }));
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    });
+}
+
+impl RenderOnce for HoverCard {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| HoverState {
+            trigger: false,
+            card: false,
+            open: false,
+            profile: None,
+            fade: Animated::fade(0., Spring::SNAPPY),
+            _timer: None,
+            _load: None,
+        });
+        let (moving, a, profile) = state.update(cx, |s, _| (s.fade.tick(), s.fade.value(), s.profile.clone()));
+        motion::drive(window, moving);
+        let user = self.user;
+        let (trig, card_state) = (state.clone(), state);
+        let card = (a > 0.01).then(|| {
+            let t = theme(cx).clone();
+            let u = crate::data::user(cx, user).clone();
+            let stat = |n: Option<u64>, label: &'static str, cx: &App| {
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(match n {
+                        Some(n) => div().type_style(Type::Body).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(mock::compact_count(n.min(u32::MAX as u64) as u32)).into_any_element(),
+                        None => skeleton(cx).w(px(36.)).h(px(14.)).my(px(3.)).into_any_element(),
+                    })
+                    .child(div().type_style(Type::Body).text_color(t.text_secondary).child(label))
+            };
+            let counts = profile.as_ref().map(|p| (p.posts, p.followers, p.following));
+            let follow = (user != 0).then(|| match &profile {
+                Some(p) => follow_toggle(ElementId::NamedInteger("hc-follow".into(), user), user, p.you_follow, false, true, cx).w_full().into_any_element(),
+                None => skeleton(cx).w_full().h(px(32.)).rounded(radius::MD).into_any_element(),
+            });
+            div().absolute().top(px(22.)).left(px(-8.)).child(
+                deferred(
+                    anchored().snap_to_window_with_margin(px(8.)).child(
+                        div()
+                            .id("hover-card")
+                            .occlude()
+                            .mt(px(6. - 6. * a))
+                            .opacity(a)
+                            .w(px(366.))
+                            .p_4()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .rounded(radius::LG)
+                            .bg(t.surface2)
+                            .shadow(t.e3())
+                            .on_hover(move |h, _, cx| hover_changed(&card_state, user, false, *h, cx))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(profile_link("hc-avatar", user, user_avatar(&u, 56., window, cx)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(profile_link("hc-name", user, username(&u, cx)))
+                                            .child(div().type_style(Type::Body).text_color(t.text_secondary).truncate().child(u.name.clone())),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .child(stat(counts.map(|c| c.0), "posts", cx))
+                                    .child(stat(counts.map(|c| c.1), "followers", cx))
+                                    .child(stat(counts.map(|c| c.2), "following", cx)),
+                            )
+                            .children(follow),
+                    ),
+                )
+                .with_priority(2),
+            )
+        });
+        div().id(self.id).relative().on_hover(move |h, _, cx| hover_changed(&trig, user, true, *h, cx)).child(self.child).children(card)
+    }
+}

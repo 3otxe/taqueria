@@ -1,0 +1,769 @@
+//! Home feed (story tray + virtualized posts), plus the simple Notifications and Profile screens.
+
+use std::{collections::{HashMap, HashSet}, time::Duration};
+
+use ui::px;
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, FontFeatures,
+    FontWeight, Hsla, InteractiveElement, IntoElement, ListAlignment, ListState, MouseButton, ParentElement, Pixels,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Task, Transformation, Window, div, list,
+    point, prelude::FluentBuilder, radians, size, svg,
+};
+use mock::{Post, Story};
+use motion::{Animated, Spring};
+use ui::{IconButton, Type, TypeExt, assets::icon_path, emoji_text, radius, skeleton, story_ring, theme};
+
+use crate::{
+    data::{Data, user},
+    widgets::{Sheet, SheetKind, carousel, follow_toggle, hover_card, like_state, profile_link, user_avatar, username},
+};
+
+const COLUMN: f32 = 470.;
+/// Media sits inside a 1 px separator border.
+const MEDIA_W: f32 = COLUMN - 2.;
+const MAX_IMAGE_H: f32 = COLUMN * 4. / 3.;
+const RAIL_W: f32 = 319.;
+/// Content width at which the "Suggested for you" rail appears (column + rail + gutters).
+const RAIL_MIN_W: f32 = COLUMN + RAIL_W + 160.;
+const STORY_AVATAR: f32 = 74.;
+/// Ring outer size for a 74 px avatar: 3.5 gap + 3.2 stroke per side (see `ui::story_ring`).
+const STORY_RING: f32 = STORY_AVATAR + 2. * (3.5 + 3.2);
+const TRAY_PITCH: f32 = 104.;
+const TRAY_PAGE: f32 = 4. * TRAY_PITCH;
+/// Story avatars start this far below the top of the 124 px tray.
+const TRAY_TOP: f32 = 8.;
+
+#[derive(Clone)]
+pub struct OpenStory {
+    pub stories: std::sync::Arc<Vec<Story>>,
+    pub index: usize,
+    /// Screen rect of the avatar the viewer zooms out of (and back into).
+    pub origin: Bounds<Pixels>,
+    /// Avatar rects index-aligned with `stories` (empty: the viewer guesses).
+    pub origins: Vec<Bounds<Pixels>>,
+}
+
+#[derive(Default)]
+struct PostFx {
+    like_pop: Option<Animated<f32>>,
+    burst_scale: Option<Animated<f32>>,
+    burst_fade: Option<Animated<f32>>,
+    /// Heart rotation in degrees, ±30 (varies per double-click).
+    burst_rot: f32,
+    /// (previous count text, roll progress 0 → 1)
+    roll: Option<(String, Animated<f32>)>,
+    _burst_task: Option<Task<()>>,
+}
+
+impl PostFx {
+    fn tick(&mut self) -> bool {
+        let mut moving = false;
+        for a in [&mut self.like_pop, &mut self.burst_scale, &mut self.burst_fade].into_iter().flatten() {
+            moving |= a.tick();
+        }
+        if let Some((_, r)) = &mut self.roll {
+            moving |= r.tick();
+        }
+        moving
+    }
+}
+
+pub struct FeedView {
+    posts: Vec<Post>,
+    stories: std::sync::Arc<Vec<Story>>,
+    loaded: bool,
+    list: ListState,
+    fx: HashMap<u64, PostFx>,
+    /// Posts whose caption "more" was clicked.
+    expanded: HashSet<u64>,
+    bursts: u32,
+    tray: ScrollHandle,
+    /// Tray avatar rects from the last prepaint, index-aligned with `stories`.
+    tray_avatars: std::rc::Rc<std::cell::RefCell<Vec<Bounds<Pixels>>>>,
+    /// Story tray scroll position while an arrow-button page animates (None when idle).
+    tray_x: Option<Animated<f32>>,
+    /// Live "Suggested for you" (mock mode builds its own in `rail`).
+    suggested: Vec<crate::data::Suggestion>,
+    /// Skeleton → feed crossfade.
+    appear: Animated<f32>,
+    /// Next-page request in flight (one at a time).
+    paging: Option<Task<()>>,
+    /// `feed_more` came back empty: no footer row, no more requests.
+    exhausted: bool,
+    /// Likes list or "…" menu over the feed.
+    sheet: Option<Entity<Sheet>>,
+    /// Taken while a sheet is open so Esc reaches this view first.
+    focus: FocusHandle,
+    _load: Task<()>,
+}
+
+impl EventEmitter<OpenStory> for FeedView {}
+
+impl FeedView {
+    /// Zoom changed: every row's height did too.
+    pub fn on_zoom(&mut self) {
+        self.list.remeasure();
+    }
+
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let data = cx.global::<Data>().0.clone();
+        let load = cx.spawn(async move |this, cx| {
+            let (posts, stories, suggested) = cx.background_spawn(async move { (data.feed(), data.stories(), data.suggested()) }).await;
+            this.update(cx, |v, cx| {
+                crate::data::refresh_users(cx);
+                v.suggested = suggested;
+                // Tray, posts, then the loading row for the next page.
+                v.list.reset(posts.len() + 2);
+                v.posts = posts;
+                v.stories = std::sync::Arc::new(stories);
+                v.loaded = true;
+                v.appear.animate_to(1.0);
+                cx.notify();
+            })
+            .ok();
+        });
+        Self {
+            posts: Vec::new(),
+            stories: Default::default(),
+            loaded: false,
+            list: ListState::new(0, ListAlignment::Top, px(800.)),
+            fx: HashMap::new(),
+            expanded: HashSet::new(),
+            bursts: 0,
+            tray: ScrollHandle::new(),
+            tray_avatars: Default::default(),
+            tray_x: None,
+            suggested: Vec::new(),
+            appear: Animated::fade(0.0, Spring::SMOOTH),
+            paging: None,
+            exhausted: false,
+            sheet: None,
+            focus: cx.focus_handle(),
+            _load: load,
+        }
+    }
+
+    /// Fetch the next page on a worker and append it; an empty page ends paging.
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        if !self.loaded || self.exhausted || self.paging.is_some() {
+            return;
+        }
+        let data = cx.global::<Data>().0.clone();
+        self.paging = Some(cx.spawn(async move |this, cx| {
+            let more = cx.background_spawn(async move { data.feed_more() }).await;
+            this.update(cx, |v, cx| {
+                crate::data::refresh_users(cx);
+                v.paging = None;
+                let n = v.posts.len();
+                let seen: HashSet<u64> = v.posts.iter().map(|p| p.id).collect();
+                let more: Vec<Post> = more.into_iter().filter(|p| !seen.contains(&p.id)).collect();
+                if more.is_empty() {
+                    v.exhausted = true;
+                    v.list.splice(n + 1..n + 2, 0);
+                } else {
+                    v.list.splice(n + 1..n + 1, more.len());
+                    v.posts.extend(more);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn open_sheet(&mut self, kind: SheetKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.sheet = Some(cx.new(|cx| Sheet::new(kind, cx)));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn toggle_like(&mut self, ix: usize, force_on: bool, cx: &mut Context<Self>) {
+        let p = self.posts[ix].clone();
+        let (liked, likes) = like_state(cx, &p);
+        if force_on && liked {
+            return;
+        }
+        crate::data::set_liked(cx, &p, !liked);
+        let before = mock::compact_count(likes);
+        let after = if liked { likes.saturating_sub(1) } else { likes + 1 };
+        let fx = self.fx.entry(p.id).or_default();
+        let mut pop = Animated::new(if liked { 0.85 } else { 0.6 }, Spring::BOUNCY);
+        pop.animate_to(1.0);
+        fx.like_pop = Some(pop);
+        if mock::compact_count(after) != before {
+            let mut roll = Animated::new(0.0, Spring::SNAPPY);
+            roll.animate_to(1.0);
+            fx.roll = Some((before, roll));
+        }
+        cx.notify();
+    }
+
+    fn burst(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.toggle_like(ix, true, cx);
+        let id = self.posts[ix].id;
+        self.bursts += 1;
+        let fx = self.fx.entry(id).or_default();
+        // Golden-ratio hop through −30°…30° so consecutive bursts tilt differently.
+        fx.burst_rot = ((self.bursts as f32 * 0.618_034).fract() - 0.5) * 60.;
+        let mut scale = Animated::new(0.0, Spring::JELLY);
+        scale.animate_to(1.0);
+        fx.burst_scale = Some(scale);
+        fx.burst_fade = Some(Animated::fade(1.0, Spring::SMOOTH));
+        fx._burst_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(520)).await;
+            this.update(cx, |v, cx| {
+                // Shrink out while fading, rather than only fading.
+                if let Some(f) = v.fx.get_mut(&id) {
+                    f.burst_fade.as_mut().map(|a| a.animate_to(0.0));
+                    f.burst_scale.as_mut().map(|a| a.animate_to_with(0.0, Spring::SNAPPY));
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Arrow buttons page the tray; wheel scrolling still works as before.
+    fn page_tray(&mut self, dir: f32, cx: &mut Context<Self>) {
+        let max = self.tray.max_offset().x.as_f32();
+        let now = -self.tray.offset().x.as_f32();
+        // Repeated clicks page from where the last click was headed, not from mid-flight.
+        let from = self.tray_x.as_ref().map_or(now, |a| a.target());
+        let mut a = Animated::new(now, Spring::SMOOTH);
+        a.animate_to((from + dir * TRAY_PAGE).clamp(0., max));
+        self.tray_x = Some(a);
+        cx.notify();
+    }
+
+    fn render_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // List items size to content; center the column explicitly.
+        let item = match ix {
+            // No stories right now: Instagram shows no tray, not an empty row.
+            0 if self.stories.is_empty() => return div().h(px(24.)).into_any_element(),
+            0 => self.story_tray(window, cx).into_any_element(),
+            _ if ix > self.posts.len() => {
+                self.load_more(cx);
+                feed_skeleton_row(cx).into_any_element()
+            }
+            _ => {
+                // Ask for the next page a few posts before the end.
+                if ix + 3 > self.posts.len() {
+                    self.load_more(cx);
+                }
+                self.post(ix - 1, window, cx)
+            }
+        };
+        div().w_full().flex().justify_center().child(item).into_any_element()
+    }
+
+    fn story_tray(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme(cx).clone();
+        let stories = self.stories.clone();
+        let avatars = self.tray_avatars.clone();
+        let x = -self.tray.offset().x.as_f32();
+        let max = self.tray.max_offset().x.as_f32();
+        // Arrows fade in/out as the tray reaches either end, instead of popping.
+        let prev_p = crate::widgets::spring_to("tray-prev-p", 0., if x > 1. { 1. } else { 0. }, Spring::SNAPPY, true, window, cx);
+        let next_p = crate::widgets::spring_to("tray-next-p", 1., if x < max - 1. { 1. } else { 0. }, Spring::SNAPPY, true, window, cx);
+        let arrow = |id: &'static str, glyph: &'static str, dir: f32, opacity: f32, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .opacity(opacity)
+                .absolute()
+                .top(px(TRAY_TOP + STORY_RING / 2. - 13.))
+                .when(dir < 0., |d| d.left(px(10.)))
+                .when(dir > 0., |d| d.right(px(10.)))
+                .size(px(26.))
+                .rounded(radius::FULL)
+                .bg(gpui_kit::hsla(0., 0., 0.98, 0.92))
+                .shadow(t.e1())
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| this.page_tray(dir, cx)))
+                .child(ui::icon(glyph, 16., gpui_kit::hsla(0., 0., 0.1, 1.)))
+        };
+        div()
+            .w(px(COLUMN + 32.))
+            .mt_4()
+            .mb_2()
+            .relative()
+            .child(
+                div()
+                    // Each child is a TRAY_PITCH-wide cell; keep the avatar rect inside it.
+                    .on_children_prepainted(move |cells, _, _| {
+                        let inset = (STORY_RING - STORY_AVATAR) / 2.;
+                        *avatars.borrow_mut() = cells
+                            .iter()
+                            .map(|b| Bounds::new(point(b.origin.x + (b.size.width - px(STORY_AVATAR)) / 2., b.origin.y + px(TRAY_TOP + inset)), size(px(STORY_AVATAR), px(STORY_AVATAR))))
+                            .collect();
+                    })
+                    .id("stories")
+                    .track_scroll(&self.tray)
+                    .h(px(124.))
+                    .flex()
+                    .flex_row()
+                    .overflow_x_scroll()
+                    .children(stories.iter().enumerate().map(|(i, s)| StoryBubble { index: i, story: s.clone(), view: cx.entity() })),
+            )
+            .when(prev_p > 0.01, |d| d.child(arrow("tray-prev", "chevron-left", -1., prev_p, cx)))
+            .when(next_p > 0.01, |d| d.child(arrow("tray-next", "chevron-right", 1., next_p, cx)))
+    }
+
+    fn post(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let p = self.posts[ix].clone();
+        let u = user(cx, p.user).clone();
+        let (liked, like_count) = like_state(cx, &p);
+        let saved = crate::data::is_saved(cx, p.id, false);
+        let fx = self.fx.get(&p.id);
+        let like_scale = fx.and_then(|f| f.like_pop.as_ref()).map_or(1.0, |a| a.value());
+        let burst = fx.and_then(|f| Some((f.burst_scale.as_ref()?.value(), f.burst_fade.as_ref()?.value(), f.burst_rot)));
+        let roll = fx.and_then(|f| f.roll.as_ref()).map(|(old, a)| (old.clone(), a.value()));
+        // Instagram clamps media between 3:4 and 1.91:1.
+        let img_h = (MEDIA_W / p.aspect.ratio().clamp(0.75, 1.91)).min(MAX_IMAGE_H);
+        let unseen_story = self.stories.iter().any(|s| s.user == u.id && !crate::data::story_seen(cx, s.user, s.seen));
+        // Mock posts have no "suggested" flag; mark every 4th. Live feed posts come without one.
+        let suggested = !crate::data::is_live(cx) && ix % 4 == 3;
+        let (reposts, shares) = (p.reposts, p.shares);
+
+        let image = div()
+            .id(ElementId::NamedInteger("post-img".into(), p.id))
+            .relative()
+            .rounded(radius::SM)
+            .border_1()
+            .border_color(t.border)
+            // Dots sit in the action row, 23 px below the media (centre of the 46 px row).
+            .child(carousel(ElementId::NamedInteger("post".into(), p.id), &p, MEDIA_W, img_h).radius(px(5.)))
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                if e.click_count() == 2 {
+                    this.burst(ix, cx);
+                }
+            }))
+            .when_some(burst, |d, (s, o, rot)| {
+                // Orange heart with pink and lavender alpha-ramp masks on top: a 3-stop gradient heart.
+                let layer = |name: &'static str, c: Hsla| {
+                    svg()
+                        .path(icon_path(name))
+                        .absolute()
+                        .size(px(128.))
+                        .text_color(c)
+                        .with_transformation(Transformation::scale(size(s.max(0.0), s.max(0.0))).with_rotation(radians(rot.to_radians())))
+                };
+                d.child(
+                    div().absolute().inset_0().flex().items_center().justify_center().opacity(o).child(
+                        div()
+                            .relative()
+                            .size(px(128.))
+                            .child(layer("heart-fill", t.ring_story[1]))
+                            .child(layer("heart-fade-mid", t.ring_story[2]))
+                            .child(layer("heart-fade-end", t.ring_story[3])),
+                    ),
+                )
+            });
+
+        let likes = mock::compact_count(like_count);
+        let action = |name: &'static str| IconButton::new(ElementId::NamedInteger(name.into(), p.id), name).side(24.).color(t.text);
+        let semi = |ty: Type, c: Hsla| div().type_style(ty).font_weight(FontWeight::SEMIBOLD).text_color(c);
+        let count = |n: u32| (n > 0).then(|| semi(Type::Body, t.text).mr_2().child(mock::compact_count(n)));
+        let avatar = user_avatar(&u, 32., window, cx);
+        let avatar = if unseen_story { story_ring(avatar, 32., false, cx) } else { avatar };
+        let clip = (!self.expanded.contains(&p.id)).then(|| clip_caption(&p.caption)).flatten();
+        const MORE: &str = "… more";
+        let caption = match clip {
+            Some(c) => format!("{}  {c}{MORE}", u.username),
+            None => format!("{}  {}", u.username, p.caption),
+        };
+        let caption_text = emoji_text(&caption).bold_prefix(u.username.len());
+        let caption_text = if clip.is_some() { caption_text.color_range(caption.len() - MORE.len()..caption.len(), t.text_secondary) } else { caption_text };
+
+        div()
+            .w(px(COLUMN))
+            .mx_auto()
+            .pb(px(20.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(44.))
+                    .mb_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(profile_link(ElementId::NamedInteger("post-avatar".into(), p.id), u.id, avatar))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(hover_card(
+                                ElementId::NamedInteger("post-hover".into(), p.id),
+                                u.id,
+                                profile_link(ElementId::NamedInteger("post-user".into(), p.id), u.id, username(&u, cx)),
+                            ))
+                            .child(div().type_style(Type::Body).text_color(t.text_secondary).child("•"))
+                            .child(div().type_style(Type::Body).text_color(t.text_secondary).child(mock::relative_time(p.posted_at))),
+                    )
+                    .child(div().flex_1())
+                    .when(suggested, |d| d.child(follow_toggle(ElementId::NamedInteger("follow".into(), p.id), u.id, false, false, false, cx).mr_2()))
+                    .child(div().mr(px(-8.)).child(action("ellipsis").on_click({
+                        let post = p.clone();
+                        cx.listener(move |this, _, window, cx| this.open_sheet(SheetKind::Options(post.clone()), window, cx))
+                    }))),
+            )
+            .child(image)
+            .child(
+                div()
+                    .h(px(46.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .ml(px(-8.))
+                    .mr(px(-8.))
+                    .child(
+                        IconButton::new(ElementId::NamedInteger("like".into(), p.id), if liked { "heart-fill" } else { "heart" })
+                            .side(24. * like_scale)
+                            .color(if liked { t.heart } else { t.text })
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_like(ix, false, cx))),
+                    )
+                    // Counts sit beside their icons, as on Instagram web; the like count opens "Likes".
+                    .when(like_count > 0, |d| {
+                        let post = p.clone();
+                        d.child(
+                            div()
+                                .id(ElementId::NamedInteger("likes".into(), p.id))
+                                .cursor_pointer()
+                                .child(semi(Type::Body, t.text).mr_2().child(rolling_number(&likes, roll)))
+                                .on_click(cx.listener(move |this, _, window, cx| this.open_sheet(SheetKind::Likers(post.clone()), window, cx))),
+                        )
+                    })
+                    .child(action("message-circle").on_click({
+                        let post = p.clone();
+                        move |_, _, cx| crate::shell::open_post(cx, post.clone())
+                    }))
+                    .children(count(p.comments))
+                    .child({
+                        let (post, on) = (p.clone(), crate::data::is_reposted(cx, p.id));
+                        action("repeat-2").color(if on { t.accent } else { t.text }).on_click(move |_, _, cx| crate::data::set_reposted(cx, &post, !on))
+                    })
+                    .children(count(reposts))
+                    .child({
+                        let post = p.clone();
+                        action("send").on_click(cx.listener(move |this, _, window, cx| this.open_sheet(SheetKind::Share(post.clone()), window, cx)))
+                    })
+                    .children(count(shares))
+                    .child(div().flex_1())
+                    .child(
+                        IconButton::new(ElementId::NamedInteger("bookmark".into(), p.id), if saved { "bookmark-fill" } else { "bookmark" }).side(24.).color(t.text).on_click({
+                            let post = p.clone();
+                            move |_, _, cx| crate::widgets::toggle_saved(cx, &post)
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::NamedInteger("caption".into(), p.id))
+                    .type_style(Type::Body)
+                    .text_color(t.text)
+                    .when(clip.is_some(), |d| {
+                        let id = p.id;
+                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.expanded.insert(id);
+                            cx.notify();
+                        }))
+                    })
+                    .child(caption_text),
+            )
+            .when(p.id % 5 == 2, |d| d.child(semi(Type::Caption, t.text_secondary).mt_1().child("See translation")))
+            .into_any_element()
+    }
+
+    pub fn open_story(&mut self, index: usize, origin: Bounds<Pixels>, cx: &mut Context<Self>) {
+        let origins = self.tray_avatars.borrow().clone();
+        let origins = if origins.len() == self.stories.len() { origins } else { Vec::new() };
+        let origin = origins.get(index).copied().unwrap_or(origin);
+        cx.emit(OpenStory { stories: self.stories.clone(), index, origin, origins });
+    }
+}
+
+/// Instagram's feed caption cut: first newline, or 120 chars backed off to a word boundary.
+/// None when the whole caption fits.
+fn clip_caption(s: &str) -> Option<&str> {
+    let mut end = s.find('\n').unwrap_or(s.len());
+    if let Some((b, _)) = s[..end].char_indices().nth(120) {
+        end = s[..b].rfind(' ').unwrap_or(b);
+    }
+    (end < s.len()).then(|| s[..end].trim_end())
+}
+
+#[test]
+fn clip_caption_cuts() {
+    assert_eq!(clip_caption("short"), None);
+    assert_eq!(clip_caption("line one\nline two"), Some("line one"));
+    let long = "word ".repeat(40);
+    let c = clip_caption(&long).unwrap();
+    assert!(c.len() <= 120 && c.ends_with("word"));
+}
+
+/// rolling digits: changed characters leave upward, new ones rise from +12 px.
+fn rolling_number(text: &str, roll: Option<(String, f32)>) -> impl IntoElement {
+    let tnum = FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
+    let Some((old, p)) = roll.filter(|(_, p)| *p < 0.999) else {
+        return div().font_features(tnum).child(SharedString::from(text.to_string()));
+    };
+    let new: Vec<char> = text.chars().collect();
+    let old: Vec<char> = old.chars().collect();
+    // Right-align digit positions so units line up.
+    let n = new.len().max(old.len());
+    let at = |v: &Vec<char>, i: usize| (i + v.len()).checked_sub(n).and_then(|j| v.get(j)).copied();
+    div().font_features(tnum).flex().flex_row().children((0..n).map(|i| {
+        let (o, c) = (at(&old, i), at(&new, i));
+        if o == c {
+            return div().children(c.map(|c| c.to_string()));
+        }
+        div()
+            .relative()
+            .overflow_hidden()
+            .child(div().invisible().child(c.or(o).unwrap_or(' ').to_string()))
+            .children(o.map(|o| div().absolute().left_0().top(px(-12. * p)).opacity(1. - p).child(o.to_string())))
+            .children(c.map(|c| div().absolute().left_0().top(px(12. * (1. - p))).opacity(p).child(c.to_string())))
+    }))
+}
+
+/// Story avatar with ring; presses to 0.95 like Instagram (no hover lift).
+#[derive(IntoElement)]
+struct StoryBubble {
+    index: usize,
+    story: Story,
+    view: Entity<FeedView>,
+}
+
+/// Mouse handler that springs the bubble's press scale to `to`.
+fn press_to<E>(state: Entity<Animated<f32>>, to: f32) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+    move |_, _, cx| {
+        state.update(cx, |a, cx| {
+            a.animate_to(to);
+            cx.notify();
+        })
+    }
+}
+
+impl gpui_kit::RenderOnce for StoryBubble {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = theme(cx).clone();
+        let id = ElementId::NamedInteger("story".into(), self.index as u64);
+        let press = window.use_keyed_state(id.clone(), cx, |_, _| Animated::new(1.0f32, Spring::PRESS));
+        let (moving, s) = press.update(cx, |a, _| (a.tick(), a.value()));
+        motion::drive(window, moving);
+        let u = user(cx, self.story.user).clone();
+        // Image stays keyed at 74 px; only the element shrinks, so pressing never regenerates it.
+        let avatar = user_avatar(&u, STORY_AVATAR, window, cx).size(px(STORY_AVATAR * s));
+        let (index, view) = (self.index, self.view.clone());
+        let seen = crate::data::story_seen(cx, self.story.user, self.story.seen);
+        div()
+            .id(id)
+            .w(px(TRAY_PITCH))
+            .pt(px(TRAY_TOP))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, press_to(press.clone(), 0.95))
+            .on_mouse_up(MouseButton::Left, press_to(press.clone(), 1.))
+            .on_mouse_up_out(MouseButton::Left, press_to(press, 1.))
+            .on_click(move |e, _, cx| {
+                let pos = e.position();
+                let r = STORY_AVATAR / 2.;
+                let origin = Bounds::new(point(pos.x - px(r), pos.y - px(r)), size(px(STORY_AVATAR), px(STORY_AVATAR)));
+                view.update(cx, |v, cx| v.open_story(index, origin, cx));
+            })
+            .child(div().size(px(STORY_RING)).flex().items_center().justify_center().child(story_ring(avatar, STORY_AVATAR * s, seen, cx)))
+            .child(
+                div()
+                    .max_w(px(66.))
+                    .type_style(Type::Caption)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(if seen { t.text_secondary } else { t.text })
+                    .truncate()
+                    .child(u.username.clone()),
+            )
+    }
+}
+
+impl Render for FeedView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut moving = false;
+        self.fx.retain(|_, f| {
+            let m = f.tick();
+            moving |= m;
+            m || f._burst_task.is_some() && f.burst_fade.as_ref().is_some_and(|a| a.value() > 0.0)
+        });
+        if let Some(a) = &mut self.tray_x {
+            let still = a.tick();
+            self.tray.set_offset(point(px(-a.value()), px(0.)));
+            moving |= still;
+            if !still {
+                self.tray_x = None;
+            }
+        }
+        moving |= self.appear.tick();
+        motion::drive(window, moving);
+        if self.sheet.as_ref().is_some_and(|s| s.read(cx).is_closed()) {
+            self.sheet = None;
+        }
+        // Skeleton until loaded, then it crossfades into the feed.
+        let a = self.appear.value().clamp(0., 1.);
+        let placeholder = div()
+            .absolute()
+            .inset_0()
+            .pt(px(24.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_4()
+            .opacity(1. - a)
+            .child(div().flex().flex_row().gap_3().children((0..5).map(|_| skeleton(cx).size(px(STORY_RING)).rounded(radius::FULL))))
+            .child(skeleton(cx).w(px(COLUMN)).h(px(COLUMN)).rounded(radius::LG));
+        let wide = window.viewport_size().width.as_f32() - crate::shell::SIDEBAR_W >= RAIL_MIN_W;
+        div()
+            .size_full()
+            .relative()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &crate::shell::Dismiss, _, cx| match this.sheet.clone() {
+                Some(s) if !s.read(cx).is_closed() => s.update(cx, |s, cx| s.close(cx)),
+                _ => cx.propagate(),
+            }))
+            .when(self.loaded, |d| {
+                d.child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_row()
+                        .opacity(a)
+                        .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_item(ix, window, cx))).flex_1().h_full())
+                        .when(wide, |d| d.child(self.rail(window, cx))),
+                )
+            })
+            .when(a < 0.999, |d| d.child(placeholder))
+            .when_some(self.sheet.clone(), |d, s| d.child(s))
+    }
+}
+
+/// Loading row under the last post while the next page is fetched.
+fn feed_skeleton_row(cx: &App) -> impl IntoElement {
+    div()
+        .w(px(COLUMN))
+        .pb(px(20.))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(skeleton(cx).size(px(32.)).rounded(radius::FULL))
+                .child(div().flex().flex_col().gap_2().child(skeleton(cx).w(px(140.)).h(px(12.))).child(skeleton(cx).w(px(90.)).h(px(10.)))),
+        )
+        .child(skeleton(cx).w(px(COLUMN)).h(px(120.)).rounded(radius::SM))
+}
+
+impl FeedView {
+    /// Right column: your account and follow suggestions.
+    fn rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme(cx).clone();
+        let me = user(cx, 0).clone();
+        let semi = |ty: Type, c: Hsla| div().type_style(ty).font_weight(FontWeight::SEMIBOLD).text_color(c);
+        let small = |c: Hsla| div().type_style(Type::Caption).font_weight(FontWeight::NORMAL).text_color(c);
+        let row = |u: &mock::User, sub: AnyElement, action: AnyElement, window: &mut Window, cx: &mut Context<Self>| {
+            div()
+                .py_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(profile_link(ElementId::NamedInteger("rail-avatar".into(), u.id), u.id, user_avatar(u, 44., window, cx)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(profile_link(ElementId::NamedInteger("rail-name".into(), u.id), u.id, username(u, cx)))
+                        .child(sub),
+                )
+                .child(action)
+        };
+        let name = div().type_style(Type::Body).text_color(t.text_secondary).truncate().child(me.name.clone()).into_any_element();
+        let switch = semi(Type::Caption, t.accent).cursor_pointer().child("Switch").into_any_element();
+        let live = crate::data::is_live(cx);
+        let mut col = div()
+            .w(px(64. + RAIL_W + 32.))
+            .flex_shrink_0()
+            .pt(px(36.))
+            .pl(px(64.))
+            .pr(px(32.))
+            .flex()
+            .flex_col()
+            .child(row(&me, name, switch, window, cx))
+            .when(!live || !self.suggested.is_empty(), |d| d.child(
+                div()
+                    .mt_6()
+                    .mb_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(semi(Type::Body, t.text).child("Suggested for you"))
+                    .child(semi(Type::Caption, t.text).cursor_pointer().child("See all")),
+            ));
+        // Live: Instagram's own suggestions (none of them followed yet).
+        for s in self.suggested.iter().take(5) {
+            let u = user(cx, s.user).clone();
+            let mut pile = div().flex().flex_row().flex_shrink_0();
+            for (i, &seed) in s.facepile.iter().take(2).enumerate() {
+                let face = mock::User { id: u64::MAX, name: String::new(), username: String::new(), avatar_seed: seed, hue: 0., verified: false, you_follow: None };
+                pile = pile.child(div().when(i > 0, |d| d.ml(px(-6.))).p(px(2.)).rounded(radius::FULL).bg(t.bg_app).child(user_avatar(&face, 14., window, cx)));
+            }
+            let sub = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .when(!s.facepile.is_empty(), |d| d.child(pile))
+                .child(small(t.text_secondary).min_w_0().truncate().child(if s.context.is_empty() { u.name.clone() } else { s.context.clone() }))
+                .into_any_element();
+            let btn = follow_toggle(ElementId::NamedInteger("suggest".into(), s.user), s.user, false, true, false, cx).into_any_element();
+            col = col.child(row(&u, sub, btn, window, cx));
+        }
+        for id in [41u64, 52, 63, 74, 85].into_iter().filter(|_| !live) {
+            let u = user(cx, id).clone();
+            let friends = [user(cx, id + 7).clone(), user(cx, id + 11).clone()];
+            // 14 px facepile: 2 px app-colored border, overlapping.
+            let mut pile = div().flex().flex_row().flex_shrink_0();
+            for (i, f) in friends.iter().enumerate() {
+                pile = pile.child(div().when(i > 0, |d| d.ml(px(-6.))).p(px(2.)).rounded(radius::FULL).bg(t.bg_app).child(user_avatar(f, 14., window, cx)));
+            }
+            let more = id * 7 % 20 + 1;
+            let sub = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(pile)
+                .child(small(t.text_secondary).min_w_0().truncate().child(format!("Followed by {} + {more} more", friends[0].username)))
+                .into_any_element();
+            let btn = follow_toggle(ElementId::NamedInteger("suggest".into(), id), id, false, true, false, cx).into_any_element();
+            col = col.child(row(&u, sub, btn, window, cx));
+        }
+        col.child(small(t.text_secondary).mt_6().child("About · Help · Privacy · Terms · Language"))
+            .child(small(t.text_secondary).mt_4().child("© 2026 LUMEN"))
+    }
+}

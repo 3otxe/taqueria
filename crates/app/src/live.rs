@@ -1,0 +1,811 @@
+//! `DataSource` backed by the user's real Instagram account through `net`. Real ids, users and image
+//! URLs are mapped onto the mock types the screens already render: users get stable small ids in a
+//! growing table (index 0 is you), images get URL-backed seeds (`images::url_seed`).
+//!
+//! Account actions (like, save, comment, follow, DMs, seen marks) are real Instagram mutations; the
+//! ids they need are kept in the registry as content loads.
+
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    sync::{Arc, Mutex},
+};
+
+use mock::{Aspect, Message, MessageBody, Post, Story, Thread, User};
+use net::api::{self, Client};
+
+use crate::{
+    data::{ActivityItem, CollectionKey, CommentData, DataSource, GifItem, HighlightData, ProfileData, SearchHits, Suggestion},
+    images::url_seed,
+};
+
+/// Instagram ids of one inbox thread.
+#[derive(Clone, Default)]
+struct ThreadIds {
+    fbid: String,
+    viewer_fbid: String,
+    /// `thread_id`, for mark-as-read.
+    thread_id: String,
+    /// Newest message id seen (mark-as-read takes it).
+    newest: String,
+    /// The other person, for 1:1 threads.
+    one_to_one: Option<u64>,
+}
+
+#[derive(Default)]
+struct Registry {
+    users: Vec<User>,
+    by_username: HashMap<String, u64>,
+    threads: HashMap<u64, ThreadIds>,
+    /// Lumen user id → Instagram numeric user id, needed to open a profile.
+    pks: HashMap<u64, String>,
+    /// Lumen post id → Instagram media pk, needed for comments and actions.
+    media: HashMap<u64, String>,
+    /// Lumen post id → shortcode, for the post's link.
+    codes: HashMap<u64, String>,
+    /// Lumen message id → Instagram message id (reactions).
+    msgs: HashMap<u64, String>,
+    /// (story user, segment) → (reel id, frame), for the seen mutation.
+    frames: HashMap<(u64, usize), (String, api::Post)>,
+    /// Where the feed continues; `None` once Instagram says there's no more.
+    feed_cursor: Option<String>,
+    /// Instagram user id → (fetched at, note and music preview). Notes change rarely; the inbox refreshes every 20 s.
+    notes: HashMap<String, (std::time::Instant, Option<(String, Option<String>)>)>,
+}
+
+impl Registry {
+    /// `user`, also remembering their numeric id when known.
+    fn user_pk(&mut self, username: &str, name: &str, avatar_url: &str, pk: &str) -> u64 {
+        let id = self.user(username, name, avatar_url);
+        if !pk.is_empty() {
+            self.pks.insert(id, pk.to_owned());
+        }
+        id
+    }
+
+    fn user_ref(&mut self, u: &api::UserRef) -> u64 {
+        let id = self.user_pk(&u.username, &u.full_name, &u.avatar_url, &u.pk);
+        self.users[id as usize].verified |= u.is_verified;
+        if u.you_follow.is_some() {
+            self.users[id as usize].you_follow = u.you_follow;
+        }
+        id
+    }
+
+    fn user(&mut self, username: &str, name: &str, avatar_url: &str) -> u64 {
+        if let Some(&id) = self.by_username.get(username) {
+            let u = &mut self.users[id as usize];
+            if !avatar_url.is_empty() {
+                u.avatar_seed = url_seed(avatar_url);
+            }
+            return id;
+        }
+        let id = self.users.len() as u64;
+        self.users.push(User {
+            id,
+            name: if name.is_empty() { username.to_owned() } else { name.to_owned() },
+            username: username.to_owned(),
+            avatar_seed: if avatar_url.is_empty() { hash(username) & !(1 << 63) } else { url_seed(avatar_url) },
+            hue: (hash(username) % 360) as f32 / 360.0,
+            verified: false,
+            you_follow: None,
+        });
+        self.by_username.insert(username.to_owned(), id);
+        id
+    }
+}
+
+pub struct InstagramDataSource {
+    client: Arc<Client>,
+    reg: Mutex<Registry>,
+}
+
+impl InstagramDataSource {
+    pub fn new(client: Arc<Client>) -> Self {
+        let mut reg = Registry::default();
+        // Index 0 is always the viewer; the real username fills in once tokens load.
+        reg.user("you", "You", "");
+        InstagramDataSource { client, reg: Mutex::new(reg) }
+    }
+
+    fn me(&self) {
+        let Ok(t) = self.client.tokens() else { return };
+        let Some(name) = t.username else { return };
+        let mut reg = self.reg.lock().unwrap();
+        if let Some(pk) = &t.user_pk {
+            reg.pks.insert(0, pk.clone());
+        }
+        if reg.users[0].username == "you" {
+            reg.by_username.remove("you");
+            reg.users[0].username = name.clone();
+            reg.users[0].name = name.clone();
+            reg.by_username.insert(name, 0);
+            if let Some(url) = &t.avatar_url {
+                reg.users[0].avatar_seed = url_seed(url);
+            }
+        }
+    }
+
+    fn post(&self, p: &api::Post) -> Option<Post> {
+        let img = p.image.as_ref()?;
+        let user = {
+            let mut reg = self.reg.lock().unwrap();
+            reg.media.insert(hash(&p.id), p.pk.clone());
+            if !p.code.is_empty() {
+                reg.codes.insert(hash(&p.id), p.code.clone());
+            }
+            let user = reg.user_pk(&p.username, "", &p.avatar_url, &p.user_id);
+            reg.users[user as usize].verified = p.is_verified;
+            user
+        };
+        Some(Post {
+            id: hash(&p.id),
+            user,
+            image_seed: url_seed(&img.url),
+            aspect: Aspect::Exact(img.width as f32 / img.height.max(1) as f32),
+            caption: p.caption.clone(),
+            likes: p.like_count.min(u32::MAX as u64) as u32,
+            liked: p.has_liked,
+            comments: p.comment_count.min(u32::MAX as u64) as u32,
+            reposts: p.repost_count.min(u32::MAX as u64) as u32,
+            shares: p.share_count.min(u32::MAX as u64) as u32,
+            posted_at: p.taken_at,
+            slides: p.slides.iter().skip(1).map(|i| url_seed(&i.url)).collect(),
+            video: p.video_url.clone(),
+        })
+    }
+
+    pub fn thread_from(&self, t: &api::InboxThread) -> Thread {
+        let mut reg = self.reg.lock().unwrap();
+        // A 1:1 thread's title is the other person's name; a group's is the group's (handled by the caller).
+        let name = |u: &str| if t.is_group || t.title.is_empty() { u.to_owned() } else { t.title.clone() };
+        let at = |v: &Vec<String>, i: usize| v.get(i).cloned().unwrap_or_default();
+        let members: Vec<u64> = t.usernames.iter().enumerate().map(|(i, u)| reg.user_pk(u, &name(u), &at(&t.avatar_urls, i), &at(&t.user_ids, i))).collect();
+        let other = members.first().copied().unwrap_or(0);
+        let id = hash(&t.id);
+        let ids = ThreadIds {
+            fbid: t.id.clone(),
+            viewer_fbid: t.viewer_fbid.clone(),
+            thread_id: reg.threads.get(&id).map(|x| x.thread_id.clone()).unwrap_or_default(),
+            newest: t.last_message.as_ref().map(|m| m.id.clone()).unwrap_or_default(),
+            one_to_one: (!t.is_group && t.usernames.len() == 1).then_some(other),
+        };
+        reg.threads.insert(id, ids);
+        let last_from_me = t.last_message.as_ref().is_some_and(|m| m.sender_fbid == t.viewer_fbid);
+        Thread {
+            id,
+            user: other,
+            members,
+            title: (t.is_group && !t.title.is_empty()).then(|| t.title.clone()),
+            last_from_me,
+            seen_at: Some(t.seen_by_others_ms / 1000),
+            preview: match &t.last_message {
+                Some(m) => {
+                    let text = m.text.clone().unwrap_or_else(|| if m.snippet.is_empty() { "Sent an attachment".into() } else { m.snippet.clone() });
+                    if last_from_me && m.text.is_some() { format!("You: {text}") } else { text }
+                }
+                None => String::new(),
+            },
+            last_at: t.last_activity_ms / 1000,
+            unread: t.unread,
+            message_count: 0,
+            muted: t.muted,
+            active_ago: None,
+            unread_count: t.unread as u32,
+            note: None,
+            note_audio: None,
+        }
+    }
+
+    /// `other`: who to credit when a message carries no sender details (the 1:1 partner).
+    pub fn messages_from(&self, thread: u64, other: u64, viewer_fbid: &str, msgs: &[api::DirectMessage]) -> Vec<Message> {
+        let msgs: Vec<&api::DirectMessage> = msgs.iter().filter(|m| !m.log).collect();
+        {
+            let mut reg = self.reg.lock().unwrap();
+            reg.msgs.extend(msgs.iter().map(|m| (msg_id(&m.id), m.id.clone())));
+            if let (Some(t), Some(m)) = (reg.threads.get_mut(&thread), msgs.iter().max_by_key(|m| m.timestamp_ms)) {
+                t.newest = m.id.clone();
+            }
+        }
+        let mut reg = self.reg.lock().unwrap();
+        // Messaging id → user, from the senders of these messages (reactions only carry the id).
+        let mut by_fbid: HashMap<String, u64> = HashMap::from([(viewer_fbid.to_owned(), 0)]);
+        for m in &msgs {
+            if !m.sender_username.is_empty() && m.sender_fbid != viewer_fbid {
+                let u = reg.user_pk(&m.sender_username, "", &m.sender_avatar, &m.sender_id);
+                by_fbid.insert(m.sender_fbid.clone(), u);
+            }
+        }
+        let mut out: Vec<Message> = msgs
+            .iter()
+            .map(|m| {
+                let from_me = m.sender_fbid == viewer_fbid;
+                let sender = match () {
+                    _ if from_me => 0,
+                    _ if m.sender_username.is_empty() => other,
+                    _ => reg.user_pk(&m.sender_username, "", &m.sender_avatar, &m.sender_id),
+                };
+                let aspect = |w: u32, h: u32| if w > 0 && h > 0 { mock::Aspect::Exact(w as f32 / h as f32) } else { mock::Aspect::Square };
+                let body = match (&m.media, m.audio_ms, &m.text) {
+                    _ if m.view_once.is_some() => MessageBody::ViewOnce { replayable: m.view_once == Some(true) },
+                    _ if m.share.is_some() => {
+                        let x = m.share.clone().unwrap_or_default();
+                        MessageBody::Share {
+                            seed: (!x.preview_url.is_empty()).then(|| url_seed(&x.preview_url)),
+                            aspect: aspect(x.width, x.height),
+                            title: x.title,
+                            text: x.text,
+                            avatar: (!x.author_avatar.is_empty()).then(|| url_seed(&x.author_avatar)),
+                            reel: x.decoration == "REEL",
+                            media_id: x.target_id,
+                        }
+                    }
+                    (Some(x), _, _) if m.sticker => MessageBody::Sticker { seed: url_seed(&x.url), aspect: aspect(x.width, x.height) },
+                    (Some(x), _, _) if x.video => MessageBody::Video { seed: url_seed(&x.url), aspect: aspect(x.width, x.height), url: x.video_url.clone() },
+                    (Some(x), _, _) => MessageBody::Image { seed: url_seed(&x.url), aspect: aspect(x.width, x.height) },
+                    (None, Some(ms), _) => MessageBody::Voice { ms, url: m.audio_url.clone() },
+                    (None, None, Some(text)) => MessageBody::Text(text.clone()),
+                    _ => MessageBody::Notice(if m.snippet.is_empty() { "Sent an attachment".into() } else { m.snippet.clone() }),
+                };
+                Message {
+                    id: msg_id(&m.id),
+                    thread,
+                    from_me,
+                    sender,
+                    sent_at: m.timestamp_ms / 1000,
+                    body,
+                    reactions: m.reactions.iter().filter_map(|(r, _)| r.chars().next()).collect(),
+                    reactors: m.reactions.iter().filter(|(r, _)| !r.is_empty()).map(|(_, who)| by_fbid.get(who).copied().unwrap_or(other)).collect(),
+                }
+            })
+            .collect();
+        drop(reg);
+        out.sort_by_key(|m| m.sent_at);
+        out
+    }
+
+    /// Instagram's id and your fbid for a Lumen thread id (from the last inbox load).
+    pub fn thread_ids(&self, thread: u64) -> Option<(String, String)> {
+        self.reg.lock().unwrap().threads.get(&thread).map(|t| (t.fbid.clone(), t.viewer_fbid.clone()))
+    }
+
+    fn media_pk(&self, post: &Post) -> Result<String, String> {
+        self.reg.lock().unwrap().media.get(&post.id).cloned().ok_or_else(|| "post not loaded from Instagram".to_owned())
+    }
+
+    fn user_pk_of(&self, user: u64) -> Result<String, String> {
+        self.reg.lock().unwrap().pks.get(&user).cloned().ok_or_else(|| "unknown Instagram user".to_owned())
+    }
+
+    fn thread(&self, thread: u64) -> Result<ThreadIds, String> {
+        self.reg.lock().unwrap().threads.get(&thread).cloned().ok_or_else(|| "thread not loaded from Instagram".to_owned())
+    }
+
+    /// Register a list of people; logs and returns nothing on failure.
+    fn people(&self, what: &str, r: Result<Vec<api::UserRef>, String>) -> Vec<u64> {
+        let rows = r.unwrap_or_else(|e| {
+            eprintln!("[live] {what}: {e}");
+            Vec::new()
+        });
+        let mut reg = self.reg.lock().unwrap();
+        rows.iter().map(|u| reg.user_ref(u)).collect()
+    }
+
+    /// Notes of these people (Instagram user ids), from the cache when fresher than 5 minutes;
+    /// stale ones are fetched in parallel. A failed fetch counts as "no note" until the next refresh.
+    fn notes(&self, ids: &[String]) -> HashMap<String, Option<(String, Option<String>)>> {
+        const FRESH: std::time::Duration = std::time::Duration::from_secs(300);
+        let stale: Vec<String> = {
+            let reg = self.reg.lock().unwrap();
+            ids.iter().filter(|id| reg.notes.get(*id).is_none_or(|(at, _)| at.elapsed() > FRESH)).cloned().collect()
+        };
+        let fetched: Vec<(String, Option<(String, Option<String>)>)> = std::thread::scope(|s| {
+            let jobs: Vec<_> = stale.iter().map(|id| s.spawn(move || (id.clone(), self.client.note_with_audio(id).unwrap_or_else(|e| {
+                eprintln!("[live] note: {e}");
+                None
+            })))).collect();
+            jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+        });
+        let mut reg = self.reg.lock().unwrap();
+        let now = std::time::Instant::now();
+        for (id, note) in fetched {
+            reg.notes.insert(id, (now, note));
+        }
+        ids.iter().map(|id| (id.clone(), reg.notes.get(id).and_then(|(_, n)| n.clone()))).collect()
+    }
+
+    fn posts_or_log(&self, what: &str, r: Result<Vec<api::Post>, String>) -> Vec<Post> {
+        match r {
+            Ok(p) => p.iter().filter_map(|p| self.post(p)).collect(),
+            Err(e) => {
+                eprintln!("[live] {what}: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn feed_page(&self, cursor: Option<&str>) -> Result<Vec<Post>, String> {
+        let page = self.client.feed(cursor)?;
+        self.reg.lock().unwrap().feed_cursor = page.next_cursor.clone();
+        Ok(page.items.iter().filter_map(|p| self.post(p)).collect())
+    }
+}
+
+impl DataSource for InstagramDataSource {
+    fn is_live(&self) -> bool {
+        true
+    }
+
+    fn activity(&self) -> Vec<ActivityItem> {
+        let rows = self.client.activity().unwrap_or_else(|e| {
+            eprintln!("[live] activity: {e}");
+            Vec::new()
+        });
+        let mut reg = self.reg.lock().unwrap();
+        rows.iter()
+            .map(|a| ActivityItem {
+                user: if a.username.is_empty() { 0 } else { reg.user_pk(&a.username, "", &a.avatar_url, &a.user_id) },
+                text: a.text.clone(),
+                at: a.timestamp,
+                thumb: a.thumbnail_url.as_deref().map(url_seed),
+                following: a.following,
+            })
+            .collect()
+    }
+
+    fn profile(&self, user: u64) -> Option<ProfileData> {
+        if user == 0 {
+            self.me();
+        }
+        let (pk, username) = {
+            let reg = self.reg.lock().unwrap();
+            (reg.pks.get(&user).cloned()?, reg.users.get(user as usize)?.username.clone())
+        };
+        let p = self.client.profile(&pk).map_err(|e| eprintln!("[live] profile: {e}")).ok()?;
+        {
+            // The profile has the full name and the large photo; update the table.
+            let mut reg = self.reg.lock().unwrap();
+            let u = &mut reg.users[user as usize];
+            u.verified = p.is_verified;
+            if !p.full_name.is_empty() {
+                u.name = p.full_name.clone();
+            }
+            if !p.avatar_url.is_empty() {
+                u.avatar_seed = url_seed(&p.avatar_url);
+            }
+        }
+        let locked = p.is_private && !p.you_follow && user != 0;
+        let grid = if locked {
+            Vec::new()
+        } else {
+            self.client.user_posts(&username, None).map(|page| page.items.iter().filter_map(|x| self.post(x)).collect()).unwrap_or_else(|e| {
+                eprintln!("[live] posts: {e}");
+                Vec::new()
+            })
+        };
+        let highlights = if locked {
+            Vec::new()
+        } else {
+            self.client.highlights(&pk).unwrap_or_default().into_iter().map(|h| HighlightData { cover: url_seed(&h.cover_url), key: h.id, title: h.title }).collect()
+        };
+        Some(ProfileData {
+            bio: p.biography,
+            posts: p.posts,
+            followers: p.followers,
+            following: p.following,
+            is_private: p.is_private,
+            verified: p.is_verified,
+            you_follow: p.you_follow,
+            requested: p.requested,
+            grid,
+            highlights,
+        })
+    }
+
+    fn comments(&self, post: &Post) -> Vec<CommentData> {
+        let Some(pk) = self.reg.lock().unwrap().media.get(&post.id).cloned() else { return Vec::new() };
+        let rows = self.client.comments(&pk).unwrap_or_else(|e| {
+            eprintln!("[live] comments: {e}");
+            Vec::new()
+        });
+        let mut reg = self.reg.lock().unwrap();
+        rows.iter()
+            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, replies: c.replies })
+            .collect()
+    }
+
+    fn replies(&self, post: &Post, comment: &CommentData) -> Vec<CommentData> {
+        let Some(pk) = self.reg.lock().unwrap().media.get(&post.id).cloned() else { return Vec::new() };
+        let rows = self.client.replies(&pk, &comment.key).unwrap_or_else(|e| {
+            eprintln!("[live] replies: {e}");
+            Vec::new()
+        });
+        let mut reg = self.reg.lock().unwrap();
+        rows.iter()
+            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, replies: 0 })
+            .collect()
+    }
+
+    fn highlight_frames(&self, key: &str) -> Vec<u64> {
+        self.client.highlight_frames(key).map(|f| f.iter().map(|i| url_seed(&i.url)).collect()).unwrap_or_else(|e| {
+            eprintln!("[live] highlight: {e}");
+            Vec::new()
+        })
+    }
+
+    fn suggested(&self) -> Vec<Suggestion> {
+        let rows = self.client.suggested(5).unwrap_or_else(|e| {
+            eprintln!("[live] suggested: {e}");
+            Vec::new()
+        });
+        let mut reg = self.reg.lock().unwrap();
+        rows.iter()
+            .map(|s| Suggestion {
+                user: reg.user_pk(&s.username, &s.full_name, &s.avatar_url, &s.user_id),
+                context: s.context.clone(),
+                facepile: s.facepile_urls.iter().filter(|u| !u.is_empty()).map(|u| url_seed(u)).collect(),
+            })
+            .collect()
+    }
+
+    fn users(&self) -> Vec<User> {
+        self.reg.lock().unwrap().users.clone()
+    }
+
+    fn threads(&self) -> Vec<Thread> {
+        self.me();
+        match self.client.inbox_raw() {
+            Ok(v) => {
+                let inbox = api::parse_inbox(&v).items;
+                let mut threads: Vec<Thread> = inbox.iter().map(|t| self.thread_from(t)).collect();
+                // 1:1 partners' notes, refetched at most every 5 minutes each.
+                let partners: Vec<String> = inbox.iter().filter(|t| !t.is_group).filter_map(|t| t.user_ids.first().cloned()).filter(|id| !id.is_empty()).collect();
+                let notes = self.notes(&partners);
+                for (t, raw) in threads.iter_mut().zip(&inbox) {
+                    if !raw.is_group
+                        && let Some((text, audio)) = raw.user_ids.first().and_then(|id| notes.get(id).cloned().flatten())
+                    {
+                        t.note = Some(text);
+                        t.note_audio = audio;
+                    }
+                }
+                let mut reg = self.reg.lock().unwrap();
+                for (fbid, tid) in api::parse_thread_ids(&v) {
+                    if let Some(x) = reg.threads.get_mut(&hash(&fbid)) {
+                        x.thread_id = tid;
+                    }
+                }
+                threads
+            }
+            Err(e) => {
+                eprintln!("[live] inbox: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn messages(&self, thread: &Thread) -> Vec<Message> {
+        let Some((fbid, viewer)) = self.thread_ids(thread.id) else { return Vec::new() };
+        match self.client.messages(&fbid, 40) {
+            Ok(m) => self.messages_from(thread.id, thread.user, &viewer, &m),
+            Err(e) => {
+                eprintln!("[live] messages: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn feed(&self) -> Vec<Post> {
+        self.me();
+        // Two pages up front (~10–20 posts); `feed_more` continues from the stored cursor.
+        self.reg.lock().unwrap().feed_cursor = None;
+        let mut posts = Vec::new();
+        for i in 0..2 {
+            let cursor = if i == 0 { None } else { self.reg.lock().unwrap().feed_cursor.clone() };
+            if i > 0 && cursor.is_none() {
+                break;
+            }
+            match self.feed_page(cursor.as_deref()) {
+                Ok(p) => posts.extend(p),
+                Err(e) => {
+                    eprintln!("[live] feed: {e}");
+                    break;
+                }
+            }
+        }
+        posts
+    }
+
+    fn feed_more(&self) -> Vec<Post> {
+        let Some(cursor) = self.reg.lock().unwrap().feed_cursor.clone() else { return Vec::new() };
+        self.feed_page(Some(&cursor)).unwrap_or_else(|e| {
+            eprintln!("[live] feed more: {e}");
+            Vec::new()
+        })
+    }
+
+    fn likers(&self, post: &Post) -> Vec<u64> {
+        self.people("likers", self.media_pk(post).and_then(|pk| self.client.likers(&pk)))
+    }
+
+    fn followers(&self, user: u64) -> Vec<u64> {
+        self.people("followers", self.user_pk_of(user).and_then(|pk| self.client.follow_list(&pk, true)))
+    }
+
+    fn following(&self, user: u64) -> Vec<u64> {
+        self.people("following", self.user_pk_of(user).and_then(|pk| self.client.follow_list(&pk, false)))
+    }
+
+    fn search_users(&self, query: &str) -> Vec<u64> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        self.people("search", self.client.search_users(q))
+    }
+
+    fn my_note(&self) -> Option<String> {
+        self.me();
+        let pk = self.reg.lock().unwrap().pks.get(&0).cloned()?;
+        self.notes(&[pk.clone()]).remove(&pk).flatten().map(|(text, _)| text)
+    }
+
+    fn thread_for_user(&self, user: u64) -> Option<u64> {
+        self.reg.lock().unwrap().threads.iter().find(|(_, t)| t.one_to_one == Some(user)).map(|(&id, _)| id)
+    }
+
+    fn set_like(&self, post: &Post, on: bool) -> Result<(), String> {
+        self.client.set_like(&self.media_pk(post)?, on)
+    }
+
+    fn set_saved(&self, post: &Post, on: bool) -> Result<(), String> {
+        self.client.set_saved(&self.media_pk(post)?, on)
+    }
+
+    fn add_comment(&self, post: &Post, text: &str, reply_to: Option<&str>) -> Result<CommentData, String> {
+        let c = self.client.add_comment(&self.media_pk(post)?, text, reply_to.filter(|k| !k.is_empty()))?;
+        let user = if c.username.is_empty() { 0 } else { self.reg.lock().unwrap().user_pk(&c.username, "", &c.avatar_url, &c.user_id) };
+        Ok(CommentData { key: c.id, user, text: c.text, at: c.created_at, likes: 0, replies: 0 })
+    }
+
+    fn set_follow(&self, user: u64, on: bool) -> Result<bool, String> {
+        self.client.set_follow(&self.user_pk_of(user)?, on)
+    }
+
+    fn send_message(&self, thread: &Thread, text: &str) -> Result<(), String> {
+        // A new chat (no thread on Instagram yet): address the person; the thread appears on send.
+        let id = match self.thread(thread.id) {
+            Ok(t) => self.client.send_text(&t.fbid, text)?,
+            Err(_) => {
+                let pks: Vec<String> = thread.members.iter().map(|&u| self.user_pk_of(u)).collect::<Result<_, _>>()?;
+                self.client.send_text_to(None, &pks.iter().map(String::as_str).collect::<Vec<_>>(), text, None)?
+            }
+        };
+        if let Some(t) = self.reg.lock().unwrap().threads.get_mut(&thread.id).filter(|_| !id.is_empty()) {
+            t.newest = id;
+        }
+        Ok(())
+    }
+
+    fn react_message(&self, thread: &Thread, message: &Message, emoji: char, on: bool) -> Result<(), String> {
+        let t = self.thread(thread.id)?;
+        let mid = self.reg.lock().unwrap().msgs.get(&message.id).cloned().ok_or("message not loaded from Instagram")?;
+        self.client.react(&t.fbid, &mid, &emoji.to_string(), on)
+    }
+
+    fn mark_thread_read(&self, thread: &Thread) {
+        let Ok(t) = self.thread(thread.id) else { return };
+        if t.newest.is_empty() || t.thread_id.is_empty() {
+            return;
+        }
+        if let Err(e) = self.client.mark_thread_read(&t.thread_id, &t.newest) {
+            eprintln!("[live] mark read: {e}");
+        }
+    }
+
+    fn send_reply(&self, thread: &Thread, text: &str, reply_to: &Message) -> Result<(), String> {
+        let t = self.thread(thread.id)?;
+        let mid = self.reg.lock().unwrap().msgs.get(&reply_to.id).cloned();
+        let id = self.client.send_text_to(Some(&t.fbid), &[], text, mid.as_deref())?;
+        if let Some(t) = self.reg.lock().unwrap().threads.get_mut(&thread.id).filter(|_| !id.is_empty()) {
+            t.newest = id;
+        }
+        Ok(())
+    }
+
+    fn accept_request(&self, thread: &Thread) -> Result<(), String> {
+        self.client.accept_request(&self.thread(thread.id)?.fbid)
+    }
+
+    fn requests(&self) -> Vec<Thread> {
+        match self.client.requests() {
+            Ok(p) => p.items.iter().map(|t| self.thread_from(t)).collect(),
+            Err(e) => {
+                eprintln!("[live] requests: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn set_comment_like(&self, _post: &Post, comment: &CommentData, on: bool) -> Result<(), String> {
+        if comment.key.is_empty() {
+            return Err("comment not confirmed yet".into());
+        }
+        self.client.set_comment_like(&comment.key, on)
+    }
+
+    fn delete_comment(&self, post: &Post, comment: &CommentData) -> Result<(), String> {
+        if comment.key.is_empty() {
+            return Err("comment not confirmed yet".into());
+        }
+        self.client.delete_comment(&self.media_pk(post)?, &comment.key)
+    }
+
+    fn set_story_like(&self, story: &Story, segment: usize, on: bool) -> Result<(), String> {
+        let (_, frame) = self.reg.lock().unwrap().frames.get(&(story.user, segment)).cloned().ok_or("story frame not loaded from Instagram")?;
+        self.client.set_story_like(&frame.pk, on)
+    }
+
+    fn story_reply(&self, story: &Story, segment: usize, text: &str) -> Result<(), String> {
+        let (reel, frame) = self.reg.lock().unwrap().frames.get(&(story.user, segment)).cloned().ok_or("story frame not loaded from Instagram")?;
+        let owner = self.user_pk_of(story.user)?;
+        let thread = self.thread_for_user(story.user).and_then(|id| self.thread(id).ok()).map(|t| t.fbid);
+        self.client.story_reply(&frame.pk, &reel, text, thread.as_deref(), &owner)
+    }
+
+    fn search(&self, query: &str) -> SearchHits {
+        let r = self.client.search_all(query).unwrap_or_else(|e| {
+            eprintln!("[live] search: {e}");
+            Default::default()
+        });
+        let mut reg = self.reg.lock().unwrap();
+        SearchHits { users: r.users.iter().map(|u| reg.user_ref(u)).collect(), hashtags: r.hashtags, places: r.places }
+    }
+
+    fn collection(&self, key: &CollectionKey) -> Vec<Post> {
+        let r = match key {
+            CollectionKey::Hashtag(tag) => self.client.keyword_posts(&format!("#{tag}")),
+            CollectionKey::Place { id, .. } => self.client.location_posts(id),
+        };
+        self.posts_or_log("collection", r)
+    }
+
+    fn gifs(&self, query: &str, stickers: bool) -> Vec<GifItem> {
+        match self.client.gifs(query, stickers) {
+            Ok(g) => g.into_iter().map(|g| GifItem { id: g.id, still: (!g.webp_url.is_empty()).then(|| g.webp_url.clone()), url: g.mp4_url, width: g.width, height: g.height }).collect(),
+            Err(e) => {
+                eprintln!("[live] gifs: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn send_gif(&self, thread: &Thread, gif: &GifItem, sticker: bool) -> Result<(), String> {
+        let t = self.thread(thread.id).map_err(|_| "Send a text message first to start this chat".to_owned())?;
+        self.client.send_gif(&t.fbid, &gif.id, sticker)
+    }
+
+    fn send_photo(&self, thread: &Thread, bytes: &[u8], filename: &str, mime: &str) -> Result<(), String> {
+        let t = self.thread(thread.id).map_err(|_| "Send a text message first to start this chat".to_owned())?;
+        let id = self.client.upload_attachment(bytes, filename, mime, None)?;
+        self.client.send_attachment(&t.fbid, &id, None).map(drop)
+    }
+
+    fn send_voice(&self, thread: &Thread, m4a: &[u8], amplitudes: &[f32]) -> Result<(), String> {
+        let t = self.thread(thread.id).map_err(|_| "Send a text message first to start this chat".to_owned())?;
+        let id = self.client.upload_attachment(m4a, "voice.m4a", "audio/mp4", Some((amplitudes.to_vec(), net::capture::WAVE_RATE)))?;
+        self.client.send_attachment(&t.fbid, &id, None).map(drop)
+    }
+
+    fn set_repost(&self, post: &Post, on: bool) -> Result<(), String> {
+        self.client.set_repost(&self.media_pk(post)?, on)
+    }
+
+    fn share_post(&self, post: &Post, thread: &Thread) -> Result<(), String> {
+        let pk = self.media_pk(post)?;
+        match self.thread(thread.id) {
+            Ok(t) => self.client.share_media(&pk, Some(&t.fbid), ""),
+            Err(_) => self.client.share_media(&pk, None, &self.user_pk_of(thread.user)?),
+        }
+    }
+
+    fn post_link(&self, post: &Post) -> Option<String> {
+        self.reg.lock().unwrap().codes.get(&post.id).map(|c| format!("https://www.instagram.com/p/{c}/"))
+    }
+
+    fn media_post(&self, media_id: &str) -> Option<Post> {
+        let p = self.client.media(media_id).map_err(|e| eprintln!("[live] media: {e}")).ok()?;
+        self.post(&p)
+    }
+
+    fn tagged(&self, user: u64) -> Vec<Post> {
+        let Ok(pk) = self.user_pk_of(user) else { return Vec::new() };
+        self.posts_or_log("tagged", self.client.tagged(&pk))
+    }
+
+    fn reposts(&self, user: u64) -> Vec<Post> {
+        let Ok(pk) = self.user_pk_of(user) else { return Vec::new() };
+        self.posts_or_log("reposts", self.client.reposts(&pk))
+    }
+
+    fn mark_story_seen(&self, story: &Story, segment: usize) {
+        let Some((reel, frame)) = self.reg.lock().unwrap().frames.get(&(story.user, segment)).cloned() else { return };
+        if let Err(e) = self.client.mark_story_seen(&reel, &frame) {
+            eprintln!("[live] story seen: {e}");
+        }
+    }
+
+    fn stories(&self) -> Vec<Story> {
+        let tray = match self.client.story_tray() {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[live] stories: {e}");
+                return Vec::new();
+            }
+        };
+        // One request per person, in parallel (the bridge runs them concurrently in the page).
+        let frames: HashMap<String, Vec<api::Post>> = std::thread::scope(|sc| {
+            let jobs: Vec<_> = tray.iter().map(|r| (r.id.clone(), sc.spawn(|| self.client.story_reel(&r.id)))).collect();
+            jobs.into_iter()
+                .filter_map(|(id, j)| match j.join() {
+                    Ok(Ok(f)) => Some((id, f)),
+                    Ok(Err(e)) => {
+                        eprintln!("[live] story frames: {e}");
+                        None
+                    }
+                    Err(_) => None,
+                })
+                .collect()
+        });
+        let mut reg = self.reg.lock().unwrap();
+        tray.iter()
+            .map(|r| {
+                // A user's reel id is their numeric id.
+                let user = reg.user_pk(&r.username, "", &r.avatar_url, &r.id);
+                // Without frames, show the avatar so the viewer still opens.
+                let (segments, videos) = match frames.get(&r.id).filter(|f| !f.is_empty()) {
+                    Some(f) => {
+                        for (i, p) in f.iter().enumerate() {
+                            reg.frames.insert((user, i), (r.id.clone(), p.clone()));
+                        }
+                        let shown: Vec<&api::Post> = f.iter().filter(|p| p.image.is_some()).collect();
+                        (shown.iter().filter_map(|p| p.image.as_ref()).map(|i| url_seed(&i.url)).collect(), shown.iter().map(|p| p.video_url.clone()).collect())
+                    }
+                    None => (vec![reg.users[user as usize].avatar_seed], Vec::new()),
+                };
+                Story { user, seen: r.seen, segments, videos }
+            })
+            .collect()
+    }
+}
+
+fn hash(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+/// Message ids stay at or below `u64::MAX / 2`: the Messages view keeps ids above that for your
+/// unsent bubbles, and would re-append any server message hashed up there on every poll.
+fn msg_id(s: &str) -> u64 {
+    hash(s) >> 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_ids_never_look_like_unsent_bubbles() {
+        assert!((0..10_000).all(|i| msg_id(&format!("mid.$cAAA{i}")) <= u64::MAX / 2));
+    }
+
+    #[test]
+    fn registry_ids_are_stable() {
+        let mut r = Registry::default();
+        let a = r.user("alice", "Alice A", "");
+        let b = r.user("bob", "", "");
+        assert_eq!((a, b, r.user("alice", "", "")), (0, 1, 0));
+        assert_eq!(r.users[1].name, "bob");
+    }
+}
