@@ -1,0 +1,45 @@
+[package]
+name = "net"
+edition.workspace = true
+version.workspace = true
+description = "Network layer: a hidden WebView2 page on instagram.com that makes same-origin requests for Lumen."
+
+[dependencies]
+serde_json = "1"
+webview2-com = "=0.39.1"
+windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "Foundation_Collections",
+    "Graphics_DirectX_Direct3D11",
+    "Graphics_Imaging",
+    "Media_Capture",
+    "Media_Editing",
+    "Media_MediaProperties",
+    "Media_Transcoding",
+    "Storage",
+    "Storage_Search",
+    "Storage_Streams",
+    "Media_Core",
+    "Media_Playback",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.62"

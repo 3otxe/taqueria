@@ -1,0 +1,1594 @@
+//! Typed Instagram web calls on top of [`Net`]. Operation ids come from the web app's own bundles in
+//! Instagram's web bundles (`__d("<Name>_instagramRelayOperation",…a.exports="<id>")`).
+//! They change when Instagram deploys; a stale id shows up as a GraphQL error from `call`.
+//!
+//! Every method blocks the calling thread until the reply arrives: call them from a background task.
+
+use std::sync::Mutex;
+
+use serde_json::{Value, json};
+
+use crate::{IG_APP_ID, Method, Net, session::{Tokens, form}};
+
+/// `X-ASBD-ID`, a constant in the web app's JS (`__d("BDHeaderConfig",…var e="359341"`).
+const ASBD_ID: &str = "359341";
+
+/// (friendly name, doc id, goes to /graphql/query instead of /api/graphql)
+pub type Op = (&'static str, &'static str, bool);
+pub const FEED: Op = ("PolarisFeedTimelineRootV2Query", "29376573852004086", true);
+pub const STORY_TRAY: Op = ("PolarisStoriesV3TrayContainerQuery", "38657722893875056", false);
+pub const STORY_REEL: Op = ("PolarisStoriesV3ReelPageStandaloneQuery", "39989351314045574", false);
+pub const INBOX: Op = ("PolarisDirectInboxQuery", "28881837051457834", false);
+pub const THREAD_MESSAGES: Op = ("IGDMessageListOffMsysQuery", "29008944932098151", false);
+pub const PROFILE_POSTS: Op = ("PolarisProfilePostsQuery", "29193435673644836", false);
+/// Someone's note (`variables: {user_id}` → `xdt_get_inbox_tray_items`), from the profile's note bubble.
+pub const NOTE: Op = ("PolarisProfileNoteBubbleQuery", "29225111580494134", false);
+pub const COMMENT_LIKE: Op = ("usePolarisCommentLikeMutation", "25746541371686622", false);
+pub const COMMENT_UNLIKE: Op = ("usePolarisCommentUnlikeMutation", "26466515576331833", false);
+pub const COMMENT_DELETE: Op = ("PolarisCommentActionsDeleteMutation", "28973546118903529", false);
+pub const STORY_LIKE: Op = ("usePolarisStoryLikesLikeMutation", "27194476610243621", false);
+pub const STORY_UNLIKE: Op = ("usePolarisStoryLikesUnlikeMutation", "28216363747963539", false);
+/// Reply to a story in DMs (`IGDMAPISendStoryShareReply`: `data` + `send_data`).
+pub const STORY_REPLY: Op = ("IGDirectStoryShareReplyMutation", "29327482173525974", false);
+/// The "Requests" folder; same mailbox shape as the inbox, root `get_slide_mailbox`.
+pub const REQUESTS: Op = ("IGDMessageRequestLeftRailStandaloneQuery", "29465219153087649", false);
+pub const ACCEPT_REQUEST: Op = ("useIGDirectAcceptMessageRequestMutation", "36571001125823973", false);
+pub const TAGGED: Op = ("PolarisProfileTaggedTabContentQuery", "29462508743399625", false);
+pub const REPOSTS: Op = ("PolarisProfileRepostsTabContentQuery", "30011118555161182", false);
+/// Search results grid (hashtags: `query: "#tag"`), `xdt_fbsearch__top_serp_graphql.edges[].node.items[]`.
+pub const KEYWORD_POSTS: Op = ("PolarisKeywordSearchExplorePageRelayPaginationQuery", "28175842718758182", false);
+pub const LOCATION_POSTS: Op = ("PolarisLocationPageTabContentQuery", "29385585161069519", false);
+/// Repost to your profile (`audience: 7, note_style: 13` as the web sends) and undo it.
+pub const REPOST: Op = ("usePolarisCreateMediaRepostMutation", "27933176649688558", false);
+pub const UNREPOST: Op = ("usePolarisDeleteMediaRepostByMediaIDMutation", "40277763751837685", false);
+/// Send a post to a chat (`IGDMAPISendMediaShare`: `data.media_id` + `send_data`).
+pub const MEDIA_SHARE: Op = ("IGDirectMediaShareMutation", "29164221929874709", false);
+/// Send an uploaded photo / video / voice clip (`attachment_fbid` from `/ajax/mercury/upload.php`).
+pub const MEDIA_SEND: Op = ("IGDirectMediaSendMutation", "28887524104237595", false);
+/// GIF / sticker search (`search_query`) → `xig_igd_stickers_query.sections.edges[].node.stickers`.
+pub const GIFS: Op = ("IGDComposerRichContentGifsV2Query", "26614196041607789", false);
+pub const STICKERS: Op = ("IGDComposerRichContentStickersV2Query", "27793508156903587", false);
+/// Send a GIF or sticker by id (`IGDMAPISendThirdPartyGIF` / `…Sticker`).
+pub const ANIMATED_SEND: Op = ("IGDirectAnimatedMediaSendMutation", "28875993872054115", false);
+pub const SEND_TEXT: Op = ("IGDirectTextSendMutation", "28737274835943013", false);
+/// Comments under a post (`variables: {media_id}`, from PolarisFeedCommentsDialog.entrypoint).
+pub const COMMENTS: Op = ("PolarisPostCommentsContainerQuery", "28967752479583802", false);
+pub const PROFILE: Op = ("PolarisProfilePageContentQuery", "29609640381972919", false);
+pub const HIGHLIGHTS: Op = ("PolarisProfileStoryHighlightsTrayContentQuery", "26970053832668570", false);
+pub const ACTIVITY: Op = ("PolarisActivityFeedStoriesViewQuery", "29714830424787173", false);
+pub const SUGGESTED: Op = ("PolarisSuggestedUserListQuery", "26631847903179252", false);
+/// "Liked by" dialog (`PolarisLikedByListDialogRoot.entrypoint`: `{media_id, show_story_rings}`).
+pub const LIKERS: Op = ("PolarisPostLikedByListDialogQuery", "28992206833783970", false);
+/// Followers / following modal (`PolarisFollowListModal.entrypoint`: `{isFollowerList, query, userID}`).
+pub const FOLLOW_LIST: Op = ("usePolarisGetFollowListQuery", "40819242737691319", false);
+/// The search box (`PolarisSearchBoxContainer.next.react` refetch).
+pub const SEARCH: Op = ("PolarisSearchBoxRefetchableQuery", "27706427925724183", false);
+// Account actions. All are `is_fully_www_executable` (→ /api/graphql); variables as the web app sends them.
+pub const LIKE: Op = ("usePolarisLikeMediaXIGLikeMutation", "27182485238052618", false);
+pub const UNLIKE: Op = ("usePolarisLikeMediaXIGUnlikeMutation", "27345296031770102", false);
+pub const SAVE: Op = ("usePolarisSaveMediaSaveMutation", "27365486596441074", false);
+pub const UNSAVE: Op = ("usePolarisSaveMediaUnsaveMutation", "27371251859134880", false);
+pub const COMMENT: Op = ("usePolarisCommentCreateMutation", "39617891021192323", false);
+pub const FOLLOW: Op = ("usePolarisFollowUserFollowMutation", "30480713304862233", false);
+pub const UNFOLLOW: Op = ("usePolarisFollowUserUnfollowMutation", "25174972798866458", false);
+pub const REACT: Op = ("IGDirectReactionSendMutation", "28788023287533800", false);
+pub const MARK_READ: Op = ("useIGDMarkThreadAsReadMutation", "27399783383056109", false);
+pub const STORY_SEEN: Op = ("PolarisStoriesV3SeenMutation", "26234228992942885", false);
+
+/// Relay "provided variables": values the web app's `*.relayprovider` modules return. Constants are
+/// copied from those modules / the SSR preloader; gate-backed ones come from the live page.
+fn feed_flags(v: &mut Value) {
+    for (k, on) in [
+        ("PolarisAdDebugToolEnabled", false),
+        ("PolarisDSA16EntrypointEnabled", false),
+        ("PolarisMultiCaptionCarouselEnabled", false),
+        ("PolarisProductTagIndicatorEnabled", false),
+        ("PolarisReelsRecoDebugOverlayEnabled", false),
+        ("PolarisShortDramaEnabled", true),
+        ("PolarisSuggestedUserFeedUnitCardsEnabled", true),
+        ("PolarisThreadsStyleCommentsEnabled", false),
+    ] {
+        v[format!("__relay_internal__pv__{k}relayprovider")] = on.into();
+    }
+}
+
+fn profile_flags(v: &mut Value, t: &Tokens) {
+    for (k, on) in [
+        ("PolarisMultiCaptionCarouselEnabled", false),
+        ("PolarisProductTagIndicatorEnabled", false),
+        ("PolarisReelsRecoDebugOverlayEnabled", false),
+        ("PolarisSEOIsCrawler", t.gate("27688")),
+        ("PolarisShortDramaEnabled", true),
+        ("PolarisThreadsStyleCommentsEnabled", false),
+    ] {
+        v[format!("__relay_internal__pv__{k}relayprovider")] = on.into();
+    }
+}
+
+fn inbox_flags(v: &mut Value, t: &Tokens) {
+    v["__relay_internal__pv__IGDIsProfessionalAccountGKrelayprovider"] = t.gate("10037").into();
+    v["__relay_internal__pv__IGDMaxUnreadMessagesCountrelayprovider"] = 5.into();
+    v["__relay_internal__pv__IGDPinnedThreadsRenderEnabledGKrelayprovider"] = t.gate("784").into();
+    v["__relay_internal__pv__IGDThreadListActionsEnabledGKrelayprovider"] = t.gate("17816").into();
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Post {
+    pub id: String,
+    /// Numeric media id (`pk`), which the comments query takes.
+    pub pk: String,
+    pub code: String,
+    pub username: String,
+    /// The author's numeric id (`user.pk`), needed to open their profile.
+    pub user_id: String,
+    pub avatar_url: String,
+    pub caption: String,
+    pub like_count: u64,
+    pub comment_count: u64,
+    /// `media_repost_count`
+    pub repost_count: u64,
+    /// `reshare_count` (sends to DMs/stories)
+    pub share_count: u64,
+    pub has_liked: bool,
+    pub taken_at: i64,
+    /// 1 image, 2 video, 8 carousel.
+    pub media_type: u8,
+    /// Largest candidate; for carousels, the first slide's.
+    pub image: Option<Image>,
+    pub carousel_count: u32,
+    /// Carousel: every slide's uncropped image, the first included. Empty for a single photo/video.
+    pub slides: Vec<Image>,
+    /// The author's blue check (`user.is_verified`).
+    pub is_verified: bool,
+    /// Playable MP4 for videos and reels (`video_versions[0]`; a carousel's first video slide).
+    pub video_url: Option<String>,
+}
+
+/// A person in a list (likers, followers, search results).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UserRef {
+    pub pk: String,
+    pub username: String,
+    pub full_name: String,
+    pub avatar_url: String,
+    pub is_verified: bool,
+    /// `friendship_status.following`, when the response includes it.
+    pub you_follow: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrayReel {
+    pub id: String,
+    pub username: String,
+    pub avatar_url: String,
+    pub seen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxThread {
+    /// `thread_fbid`, the id the message queries take.
+    pub id: String,
+    /// Instagram's own thread id (`thread_key`).
+    pub thread_key: String,
+    pub title: String,
+    pub usernames: Vec<String>,
+    /// Profile photo URL per entry of `usernames`.
+    pub avatar_urls: Vec<String>,
+    /// Numeric user id per entry of `usernames`.
+    pub user_ids: Vec<String>,
+    pub last_activity_ms: i64,
+    pub unread: bool,
+    pub muted: bool,
+    /// Your own messaging id in this thread; messages with this `sender_fbid` are yours.
+    pub viewer_fbid: String,
+    /// The newest message the inbox query includes, for the row preview.
+    pub last_message: Option<DirectMessage>,
+    pub is_group: bool,
+    /// Newest read-receipt watermark (ms) of anyone in the thread but you; 0 when unknown.
+    pub seen_by_others_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DirectMessage {
+    pub id: String,
+    pub sender_fbid: String,
+    /// Typed text; `None` for photos, voice notes and the like.
+    pub text: Option<String>,
+    pub timestamp_ms: i64,
+    /// Photo, video (its still) or sticker.
+    pub media: Option<DmMedia>,
+    /// Voice note length.
+    pub audio_ms: Option<u64>,
+    /// Voice note file.
+    pub audio_url: Option<String>,
+    /// Instagram's own one-line description (`igd_snippet`), for anything Lumen doesn't draw.
+    pub snippet: String,
+    /// (emoji, reactor's messaging id), one per person who reacted.
+    pub reactions: Vec<(String, String)>,
+    /// A GIF / cutout sticker (drawn without a bubble).
+    pub sticker: bool,
+    /// A shared post, reel or profile card.
+    pub share: Option<DmShare>,
+    /// View-once (`Some(false)`) or view-twice / replayable (`Some(true)`) photo or video.
+    pub view_once: Option<bool>,
+    pub sender_username: String,
+    pub sender_avatar: String,
+    pub sender_id: String,
+    /// "Reacted ❤ to your message" log entries; Instagram doesn't show them as bubbles.
+    pub log: bool,
+}
+
+/// A GIF or sticker search result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gif {
+    pub id: String,
+    /// GIFs come as MP4; stickers as animated WebP (`webp_url`, which also decodes as a still).
+    pub mp4_url: String,
+    pub webp_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub alt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DmShare {
+    /// Author / account name (`header_title_text`).
+    pub title: String,
+    /// Caption or description under the card.
+    pub text: String,
+    pub preview_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub author_avatar: String,
+    /// `REEL`, `INSTAGRAM_ICON`, … (`preview_image_decoration_type`).
+    pub decoration: String,
+    /// Media id of the shared post / reel, when it is one.
+    pub target_id: String,
+    pub target_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DmMedia {
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
+    pub video: bool,
+    /// The playable file, for videos.
+    pub video_url: Option<String>,
+}
+
+/// A profile header, for you or anyone else.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Profile {
+    pub user_id: String,
+    pub username: String,
+    pub full_name: String,
+    pub biography: String,
+    pub avatar_url: String,
+    pub posts: u64,
+    pub followers: u64,
+    pub following: u64,
+    pub is_private: bool,
+    /// Your follow request to this private account is pending.
+    pub requested: bool,
+    pub is_verified: bool,
+    /// You follow them.
+    pub you_follow: bool,
+}
+
+/// A story highlight on a profile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Highlight {
+    /// `highlight:<id>`, the reel id the story query takes.
+    pub id: String,
+    pub title: String,
+    pub cover_url: String,
+}
+
+/// A comment under a post.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Comment {
+    pub id: String,
+    pub username: String,
+    pub user_id: String,
+    pub avatar_url: String,
+    pub text: String,
+    pub created_at: i64,
+    pub likes: u64,
+    pub replies: u64,
+}
+
+/// One notification row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Activity {
+    pub id: String,
+    pub username: String,
+    /// The person's numeric id, when the notification is about a person.
+    pub user_id: String,
+    pub avatar_url: String,
+    /// Full sentence as Instagram writes it, usually starting with the username.
+    pub text: String,
+    pub timestamp: i64,
+    pub thumbnail_url: Option<String>,
+    /// For follow notifications: whether you follow them back.
+    pub following: Option<bool>,
+    /// In Instagram's "new" section (unseen).
+    pub is_new: bool,
+}
+
+/// One "Suggested for you" entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Suggestion {
+    pub user_id: String,
+    pub username: String,
+    pub full_name: String,
+    pub avatar_url: String,
+    /// "Followed by x + 2 more", as Instagram phrases it.
+    pub context: String,
+    pub facepile_urls: Vec<String>,
+    pub following: bool,
+}
+
+pub struct Client {
+    net: Net,
+    tokens: Mutex<Option<Tokens>>,
+    doc_ids: std::sync::Arc<crate::docids::DocIds>,
+}
+
+impl Client {
+    pub fn new(net: Net) -> Self {
+        Client { net, tokens: Mutex::new(None), doc_ids: Default::default() }
+    }
+
+    pub fn net(&self) -> &Net {
+        &self.net
+    }
+
+    /// Current tokens, fetching the home page HTML when missing or older than 12 h.
+    pub fn tokens(&self) -> Result<Tokens, String> {
+        if let Some(t) = self.tokens.lock().unwrap().as_ref().filter(|t| !t.stale()) {
+            return Ok(t.clone());
+        }
+        self.refresh_tokens()
+    }
+
+    fn refresh_tokens(&self) -> Result<Tokens, String> {
+        let r = recv(self.net.request(Method::Get, "/", None, &[("accept", "text/html")]))?;
+        let t = Tokens::parse(&r.body).ok_or_else(|| format!("home page had no session tokens (HTTP {}); signed out?", r.status))?;
+        *self.tokens.lock().unwrap() = Some(t.clone());
+        // Instagram's deploys rotate doc ids; refresh them (cached per build) in the background.
+        self.doc_ids.ensure(&t.revision(), t.page());
+        Ok(t)
+    }
+
+    /// One GraphQL operation. On an auth-looking failure the tokens are refreshed and it retries once.
+    pub fn call(&self, op: Op, variables: &Value) -> Result<Value, String> {
+        match self.call_once(op, variables, &self.tokens()?) {
+            Err(e) if e.starts_with("auth:") => self.call_once(op, variables, &self.refresh_tokens()?),
+            // Instagram just shipped a build and its new variables are still being resolved:
+            // wait for that, then try once more.
+            Err(e) if e.contains("missing_required_variable_value") && self.doc_ids.wait_ready(std::time::Duration::from_secs(30)) => self.call_once(op, variables, &self.tokens()?),
+            r => r,
+        }
+    }
+
+    fn call_once(&self, (name, captured_doc, distillery): Op, variables: &Value, t: &Tokens) -> Result<Value, String> {
+        // Current doc id: resolved from the live bundles, else preloaded by the page, else the Dec 1 capture.
+        let live_doc = self.doc_ids.get(name).or_else(|| t.preloaded(name).map(|(d, _)| d));
+        let doc_id = live_doc.as_deref().unwrap_or(captured_doc);
+        // Provided variables are feature flags shared across queries; the live page's feed preload
+        // carries their current values (Instagram flips them between deploys), so they win for any query.
+        let mut variables = variables.clone();
+        if let (Some(vars), Some((_, page))) = (variables.as_object_mut(), t.preloaded(FEED.0)) {
+            for (k, v) in page.as_object().into_iter().flatten().filter(|(k, _)| k.starts_with("__relay_internal__pv__")) {
+                if let Some(slot) = vars.get_mut(k) {
+                    *slot = v.clone();
+                }
+            }
+        }
+        // Required provided variables of this build that the caller didn't set (new flags appear
+        // between deploys): value them from the live page's gates/knobs.
+        if let Some(vars) = variables.as_object_mut() {
+            for (key, rule) in self.doc_ids.provided(name) {
+                if !vars.contains_key(&key) {
+                    let value = match rule.split_once(':') {
+                        Some(("gkx", id)) => Value::Bool(t.gate(id)),
+                        Some(("knob", id)) => Value::Bool(t.knob(id)),
+                        Some(("const", v)) => serde_json::from_str(v).unwrap_or(Value::Bool(false)),
+                        _ => Value::Bool(false),
+                    };
+                    vars.insert(key, value);
+                }
+            }
+        }
+        let variables = &variables;
+        let vars = variables.to_string();
+        let jazoest = t.jazoest();
+        let body = form(&[
+            ("av", &t.actor_id),
+            ("__user", "0"),
+            ("__a", "1"),
+            ("fb_dtsg", &t.fb_dtsg),
+            ("jazoest", &jazoest),
+            ("lsd", &t.lsd),
+            ("fb_api_caller_class", "RelayModern"),
+            ("fb_api_req_friendly_name", name),
+            ("server_timestamps", "true"),
+            ("variables", &vars),
+            ("doc_id", doc_id),
+        ]);
+        let path = if distillery { "/graphql/query" } else { "/api/graphql" };
+        let headers = [
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("x-fb-friendly-name", name),
+            ("x-fb-lsd", t.lsd.as_str()),
+            ("x-asbd-id", ASBD_ID),
+            ("x-ig-app-id", IG_APP_ID),
+            ("x-ig-d", "www"),
+        ];
+        let r = recv(self.net.request(Method::Post, path, Some(body), &headers))?;
+        // Some endpoints prefix JSON with an anti-hijacking guard.
+        let text = r.body.trim_start_matches("for (;;);");
+        let v: Value = serde_json::from_str(text).map_err(|_| format!("{name}: HTTP {} with a non-JSON body ({} bytes)", r.status, r.body.len()))?;
+        if r.status == 401 || r.status == 403 || v["error"].as_i64().is_some_and(|c| (1357001..=1357004).contains(&c)) {
+            return Err(format!("auth: {name}: HTTP {}", r.status));
+        }
+        if let Some(errs) = v["errors"].as_array().filter(|e| !e.is_empty()) {
+            let msg = errs[0]["message"].as_str().or(errs[0]["summary"].as_str()).unwrap_or("unknown error");
+            return Err(format!("{name}: {msg}"));
+        }
+        if !(200..300).contains(&r.status) {
+            return Err(format!("{name}: HTTP {}", r.status));
+        }
+        Ok(v)
+    }
+
+    pub fn feed(&self, after: Option<&str>) -> Result<Page<Post>, String> {
+        Ok(parse_feed(&self.feed_raw(after)?))
+    }
+
+    pub fn feed_raw(&self, after: Option<&str>) -> Result<Value, String> {
+        let t = self.tokens()?;
+        let data = json!({
+            "device_id": t.analytics_device_id.clone().unwrap_or_default(),
+            "is_async_ads_double_request": "0",
+            "is_async_ads_in_headload_enabled": "0",
+            "is_async_ads_rti": "0",
+            "rti_delivery_backend": "0",
+        });
+        let (op, mut vars) = match after {
+            None => (FEED, json!({ "data": data, "first": 12, "variant": "home" })),
+            // The root query takes `after` too, and its doc id stays fresh via the page preloader; the
+            // separate pagination query isn't preloaded on the home page, so its captured id went stale.
+            Some(c) => (FEED, json!({ "after": c, "before": null, "data": data, "first": 12, "last": null, "variant": "home" })),
+        };
+        feed_flags(&mut vars);
+        // The live page's preloaded feed variables are authoritative: Instagram changes the provided
+        // variables between deploys. Both feed queries take the same ones.
+        if let Some((_, page_vars)) = t.preloaded(FEED.0) {
+            if let Some(m) = page_vars.as_object() {
+                for (k, v) in m.iter().filter(|(k, _)| k.starts_with("__relay_internal__pv__")) {
+                    vars[k] = v.clone();
+                }
+                if after.is_none() {
+                    vars["data"] = page_vars["data"].clone();
+                }
+            }
+        }
+        self.call(op, &vars)
+    }
+
+    pub fn story_tray(&self) -> Result<Vec<TrayReel>, String> {
+        let v = self.call(STORY_TRAY, &json!({ "data": { "is_following_feed": false, "reason": "web_home" } }))?;
+        Ok(parse_tray(&v))
+    }
+
+    pub fn inbox(&self) -> Result<Page<InboxThread>, String> {
+        Ok(parse_inbox(&self.inbox_raw()?))
+    }
+
+    pub fn comments_raw(&self, media_pk: &str) -> Result<Value, String> {
+        let t = self.tokens()?;
+        let mut vars = json!({ "media_id": media_pk });
+        // Provided variables from PolarisPostCommentsContainerQuery$Parameters. The two `qex` ones
+        // aren't in the page HTML (loaded later), and a missing qex value reads as false.
+        for (k, on) in [
+            ("PolarisIsLoggedIn", t.gate("4150")),
+            ("PolarisIsMobileWeb", t.gate("10887")),
+            ("PolarisLikedByAuthorBadgeEnabled", false),
+            ("PolarisPinnedCommentsEnabled", false),
+            ("PolarisThreadsStyleCommentsEnabled", t.gate("23962")),
+        ] {
+            vars[format!("__relay_internal__pv__{k}relayprovider")] = on.into();
+        }
+        self.call(COMMENTS, &vars)
+    }
+
+    /// Replies under one comment, oldest first — the web app's `PolarisAPIGetChildComments`.
+    pub fn replies(&self, media_pk: &str, comment_pk: &str) -> Result<Vec<Comment>, String> {
+        // Both ids are numeric; refuse anything else rather than build an odd path.
+        if !media_pk.bytes().all(|b| b.is_ascii_digit()) || !comment_pk.bytes().all(|b| b.is_ascii_digit()) || comment_pk.is_empty() {
+            return Err("bad media or comment id".into());
+        }
+        let r = self.net.api_get(&format!("/api/v1/media/{media_pk}/comments/{comment_pk}/child_comments/")).recv().map_err(|_| "network thread is gone".to_owned())??;
+        if r.status != 200 {
+            return Err(format!("replies: HTTP {}", r.status));
+        }
+        let v: Value = serde_json::from_str(&r.body).map_err(|_| "replies: non-JSON body".to_owned())?;
+        Ok(parse_replies(&v))
+    }
+
+    pub fn comments(&self, media_pk: &str) -> Result<Vec<Comment>, String> {
+        Ok(parse_comments(&self.comments_raw(media_pk)?))
+    }
+
+    /// Notifications. `mark_as_seen` is always false: reading them in Lumen leaves Instagram's
+    /// unread state alone.
+    pub fn activity_raw(&self) -> Result<Value, String> {
+        self.call(ACTIVITY, &json!({ "inbox_request_data": {}, "pending_request_data": {}, "mark_as_seen": false }))
+    }
+
+    pub fn activity(&self) -> Result<Vec<Activity>, String> {
+        Ok(parse_activity(&self.activity_raw()?))
+    }
+
+    pub fn suggested(&self, count: u32) -> Result<Vec<Suggestion>, String> {
+        Ok(parse_suggested(&self.suggested_raw(count)?))
+    }
+
+    /// "Suggested for you", as the home page's right rail requests it.
+    pub fn suggested_raw(&self, count: u32) -> Result<Value, String> {
+        self.call(SUGGESTED, &json!({
+            "data": { "max_id": "", "max_number_to_display": count, "module": "discover_people", "paginate": true },
+            "showMutualFollowersContext": true,
+        }))
+    }
+
+    /// The inbox response as JSON (for debugging shape changes).
+    pub fn inbox_raw(&self) -> Result<Value, String> {
+        let t = self.tokens()?;
+        let device = t.device_id.clone().ok_or("home page had no IGDMqttWebDeviceID")?;
+        let mut vars = json!({ "device_id_for_iris_subscription": device });
+        inbox_flags(&mut vars, &t);
+        self.call(INBOX, &vars)
+    }
+
+    /// Frames of one person's story, in order, as posts (`pk`, `taken_at`, `user_id` are what the
+    /// seen mutation takes). The web app asks for one reel per request
+    /// (`variables:{media_id, reel_ids_arr:[user_id]}`); several ids at once is rejected.
+    pub fn story_reel(&self, reel_id: &str) -> Result<Vec<Post>, String> {
+        let t = self.tokens()?;
+        let vars = json!({
+            "reel_ids_arr": [reel_id],
+            "__relay_internal__pv__PolarisCommunityNoteStoriesLabelEnabledrelayprovider": t.gate("19422"),
+        });
+        let v = self.call(STORY_REEL, &vars)?;
+        Ok(v["data"]["xdt_api__v1__feed__reels_media"]["reels_media"][0]["items"].as_array().into_iter().flatten().filter_map(parse_post).filter(|p| p.image.is_some()).collect())
+    }
+
+    pub fn likers_raw(&self, media_pk: &str) -> Result<Value, String> {
+        self.call(LIKERS, &json!({ "media_id": media_pk, "show_story_rings": false }))
+    }
+
+    pub fn likers(&self, media_pk: &str) -> Result<Vec<UserRef>, String> {
+        Ok(parse_user_list(&self.likers_raw(media_pk)?))
+    }
+
+    pub fn follow_list_raw(&self, user_pk: &str, followers: bool) -> Result<Value, String> {
+        self.call(FOLLOW_LIST, &json!({ "isFollowerList": followers, "query": "", "userID": user_pk }))
+    }
+
+    /// The first page of someone's followers (`followers`) or of who they follow.
+    pub fn follow_list(&self, user_pk: &str, followers: bool) -> Result<Vec<UserRef>, String> {
+        Ok(parse_user_list(&self.follow_list_raw(user_pk, followers)?))
+    }
+
+    pub fn search_raw(&self, query: &str) -> Result<Value, String> {
+        self.call(SEARCH, &json!({
+            "data": { "context": "blended", "include_reel": "true", "query": query, "rank_token": "", "search_session_id": "", "search_surface": "web_top_search" },
+            "hasQuery": true,
+        }))
+    }
+
+    /// People, hashtags and places for a search-box query.
+    pub fn search_all(&self, query: &str) -> Result<SearchResults, String> {
+        Ok(parse_search_all(&self.search_raw(query)?))
+    }
+
+    /// Posts for a hashtag (`#tag`) or keyword, the web's search results grid.
+    pub fn keyword_posts(&self, query: &str) -> Result<Vec<Post>, String> {
+        let v = self.call(KEYWORD_POSTS, &json!({ "query": query, "first": 24, "search_session_id": "", "serp_session_id": "" }))?;
+        Ok(edges(&v["data"]["xdt_fbsearch__top_serp_graphql"]).flat_map(|n| n["items"].as_array().cloned().unwrap_or_default()).filter_map(|m| parse_post(&m)).collect())
+    }
+
+    /// Top posts at a place.
+    pub fn location_posts(&self, location_id: &str) -> Result<Vec<Post>, String> {
+        let v = self.call(LOCATION_POSTS, &json!({ "location_id": location_id, "tab": "ranked", "first": 24, "page_size_override": 24 }))?;
+        Ok(edges(&v["data"]["xdt_location_get_web_info_tab"]).filter_map(|n| parse_post(if n["media"].is_object() { &n["media"] } else { n })).collect())
+    }
+
+    /// One post or reel by media id (a shared post in DMs).
+    pub fn media(&self, media_id: &str) -> Result<Post, String> {
+        if media_id.is_empty() || !media_id.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
+            return Err("bad media id".into());
+        }
+        let r = recv(self.net.api_get(&format!("/api/v1/media/{media_id}/info/")))?;
+        if r.status != 200 {
+            return Err(format!("media info: HTTP {}", r.status));
+        }
+        let v: Value = serde_json::from_str(&r.body).map_err(|_| "media info: non-JSON body".to_owned())?;
+        v["items"].get(0).and_then(parse_post).ok_or_else(|| "media info: no item".to_owned())
+    }
+
+    /// Posts someone is tagged in.
+    pub fn tagged(&self, user_id: &str) -> Result<Vec<Post>, String> {
+        let v = self.call(TAGGED, &json!({ "user_id": user_id, "count": 12 }))?;
+        Ok(edges(&v["data"]["xdt_api__v1__usertags__user_id__feed_connection"]).filter_map(parse_post).collect())
+    }
+
+    /// Someone's reposts grid.
+    pub fn reposts(&self, user_id: &str) -> Result<Vec<Post>, String> {
+        let v = self.call(REPOSTS, &json!({ "user_id": user_id }))?;
+        let items = v["data"]["fetch__XDTUserDict"]["user_reposts_timeline"]["repost_grid_items"].as_array().cloned().unwrap_or_default();
+        Ok(items.iter().filter_map(|i| parse_post(if i["media"].is_object() { &i["media"] } else { i })).collect())
+    }
+
+    /// Upload a photo, video or voice clip for DMs (`FileMercuryUploadService`). Returns the
+    /// attachment id `MEDIA_SEND` takes. Nothing is sent to anyone by this step.
+    /// `voice`: (waveform amplitudes 0..1, samples per second) marks it a voice clip.
+    pub fn upload_attachment(&self, bytes: &[u8], filename: &str, mime: &str, voice: Option<(Vec<f32>, f32)>) -> Result<String, String> {
+        if bytes.is_empty() || bytes.len() > 25 * 1024 * 1024 {
+            return Err("file is empty or over 25 MB".into());
+        }
+        let t = self.tokens()?;
+        let mut fields = json!({ "fb_dtsg": t.fb_dtsg, "lsd": t.lsd, "jazoest": t.jazoest(), "__a": "1", "__d": "www", "__user": "0", "__comet_req": "7" });
+        if let Some((amps, freq)) = &voice {
+            fields["voice_clip"] = "true".into();
+            fields["voice_clip_waveform_data"] = json!({ "amplitudes": amps, "sampling_freq": freq.round() as i64 }).to_string().into();
+        }
+        let spec = json!({ "fields": fields, "files": [{ "name": "upload_1024", "filename": filename, "type": mime, "b64": crate::base64(bytes) }] });
+        let body = format!("\u{1}LUMEN-MULTIPART\u{1}{spec}");
+        let r = recv(self.net.request(crate::Method::Post, "/ajax/mercury/upload.php", Some(body), &[("x-ig-app-id", crate::IG_APP_ID), ("x-fb-lsd", t.lsd.as_str()), ("x-asbd-id", "359341")]))?;
+        if r.status != 200 {
+            return Err(format!("upload: HTTP {}", r.status));
+        }
+        parse_upload(&r.body)
+    }
+
+    /// Send an uploaded attachment into a chat.
+    pub fn send_attachment(&self, thread_fbid: &str, attachment_fbid: &str, reply_to_message: Option<&str>) -> Result<String, String> {
+        let vars = json!({
+            "attachment_fbid": attachment_fbid, "forwarded_from_thread_id": null, "is_forwarded_from_own_message": null,
+            "offline_threading_id": offline_threading_id(), "reply_to_message_id": reply_to_message, "thread_id": thread_fbid,
+        });
+        let v = self.mutate(MEDIA_SEND, &vars, "xig_direct_media_send_with_slide_messaging_response")?;
+        Ok(s(&v["data"]["xig_direct_media_send_with_slide_messaging_response"]["message_id"]))
+    }
+
+    /// GIFs (or stickers) matching `query`.
+    pub fn gifs(&self, query: &str, stickers: bool) -> Result<Vec<Gif>, String> {
+        Ok(parse_gifs(&self.call(if stickers { STICKERS } else { GIFS }, &json!({ "search_query": query }))?))
+    }
+
+    /// Send a GIF or sticker (by search result id) into a chat.
+    pub fn send_gif(&self, thread_fbid: &str, gif_id: &str, sticker: bool) -> Result<(), String> {
+        let otid = offline_threading_id();
+        let vars = json!({
+            "data": { "is_random": false, "is_sticker": sticker, "reply_to_message_id": null, "sticker_id": gif_id },
+            "send_data": { "forwarded_from_thread_id": null, "is_forwarded_from_own_message": null, "offline_threading_id": otid, "recipient_users": null, "reply_to_message_id": null, "send_attribution": null, "thread_id": thread_fbid },
+        });
+        self.call(ANIMATED_SEND, &vars).map(drop)
+    }
+
+    pub fn set_repost(&self, media_pk: &str, on: bool) -> Result<(), String> {
+        let input = if on { json!({ "audience": 7, "media_id": media_pk, "note_style": 13, "text": "" }) } else { json!({ "media_id": media_pk }) };
+        self.call(if on { REPOST } else { UNREPOST }, &json!({ "input": input })).map(drop)
+    }
+
+    /// Send a post into a chat (by thread), or to a person with no chat yet.
+    pub fn share_media(&self, media_pk: &str, thread_fbid: Option<&str>, recipient: &str) -> Result<(), String> {
+        let vars = json!({
+            "data": { "media_id": media_pk },
+            "send_data": {
+                "forwarded_from_thread_id": null, "is_forwarded_from_own_message": null, "offline_threading_id": offline_threading_id(),
+                "recipient_users": if thread_fbid.is_some() { Value::Null } else { json!([recipient]).to_string().into() },
+                "thread_id": thread_fbid,
+            },
+        });
+        self.call(MEDIA_SHARE, &vars).map(drop)
+    }
+
+    pub fn set_comment_like(&self, comment_id: &str, on: bool) -> Result<(), String> {
+        self.call(if on { COMMENT_LIKE } else { COMMENT_UNLIKE }, &json!({ "input": { "comment_id": comment_id } })).map(drop)
+    }
+
+    pub fn delete_comment(&self, media_pk: &str, comment_id: &str) -> Result<(), String> {
+        self.call(COMMENT_DELETE, &json!({ "input": { "comment_id": comment_id, "media_id": media_pk } })).map(drop)
+    }
+
+    pub fn set_story_like(&self, media_pk: &str, on: bool) -> Result<(), String> {
+        self.call(if on { STORY_LIKE } else { STORY_UNLIKE }, &json!({ "input": { "media_id": media_pk } })).map(drop)
+    }
+
+    /// Reply to a story frame in DMs: into your thread with them, or to them by user id.
+    pub fn story_reply(&self, media_pk: &str, reel_id: &str, text: &str, thread_fbid: Option<&str>, recipient: &str) -> Result<(), String> {
+        let otid = offline_threading_id();
+        let vars = json!({
+            "data": { "is_shh_mode": false, "media_id": media_pk, "reaction_emoji": null, "reel_id": reel_id, "sampled": false, "share_client_context": otid, "text": { "sensitive_string_value": text } },
+            "send_data": {
+                "forwarded_from_thread_id": null, "is_forwarded_from_own_message": null, "offline_threading_id": otid,
+                "recipient_users": if thread_fbid.is_some() { Value::Null } else { json!([recipient]).to_string().into() },
+                "thread_id": thread_fbid,
+            },
+        });
+        self.mutate(STORY_REPLY, &vars, "direct_story_share_reply_with_slide_message_response").map(drop)
+    }
+
+    /// The "Requests" folder.
+    pub fn requests(&self) -> Result<Page<InboxThread>, String> {
+        let t = self.tokens()?;
+        let device = t.device_id.clone().ok_or("home page had no IGDMqttWebDeviceID")?;
+        let mut vars = json!({ "device_id_for_iris_subscription": device });
+        inbox_flags(&mut vars, &t);
+        // A timestamp, not a flag: requests from the last 30 days.
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        vars["__relay_internal__pv__IGD30DayAgoTimestampMsrelayprovider"] = (now_ms - 30 * 24 * 3600 * 1000).into();
+        Ok(parse_inbox(&self.call(REQUESTS, &vars)?))
+    }
+
+    pub fn accept_request(&self, thread_fbid: &str) -> Result<(), String> {
+        self.call(ACCEPT_REQUEST, &json!({ "ig_inbox_folder": "PENDING", "offline_threading_id": offline_threading_id(), "thread_fbid": thread_fbid })).map(drop)
+    }
+
+    /// People matching a search-box query, best first (hashtags and places dropped).
+    pub fn search_users(&self, query: &str) -> Result<Vec<UserRef>, String> {
+        Ok(parse_search(&self.search_raw(query)?))
+    }
+
+    /// A mutation whose response must carry `data.<root>`; a null root means Instagram refused it.
+    fn mutate(&self, op: Op, variables: &Value, root: &str) -> Result<Value, String> {
+        let v = self.call(op, variables)?;
+        if v["data"][root].is_null() {
+            return Err(format!("{}: empty response", op.0));
+        }
+        Ok(v)
+    }
+
+    pub fn set_like(&self, media_pk: &str, on: bool) -> Result<(), String> {
+        if on {
+            self.mutate(LIKE, &json!({ "input": { "container_module": "feed_timeline", "media_id": media_pk, "tracking_token": null } }), "xig_media_like")
+        } else {
+            self.mutate(UNLIKE, &json!({ "input": { "media_id": media_pk, "tracking_token": null } }), "xig_media_unlike")
+        }
+        .map(drop)
+    }
+
+    pub fn set_saved(&self, media_pk: &str, on: bool) -> Result<(), String> {
+        if on {
+            self.mutate(SAVE, &json!({ "input": { "container_module": "feed_timeline", "inventory_source": null, "logging_info_token": null, "media_id": media_pk, "nav_chain": null } }), "xig_media_save")
+        } else {
+            self.mutate(UNSAVE, &json!({ "input": { "media_id": media_pk } }), "xig_media_unsave")
+        }
+        .map(drop)
+    }
+
+    /// Post a top-level comment; returns it as Instagram stored it.
+    /// Comment on a post, or (`reply_to`: a comment id) reply under a comment.
+    pub fn add_comment(&self, media_pk: &str, text: &str, reply_to: Option<&str>) -> Result<Comment, String> {
+        let v = self.mutate(COMMENT, &json!({ "data": { "comment_text": text, "media_id": media_pk, "replied_to_comment_fbid": reply_to, "tracking_token": null }, "root_connections": [] }), "xig_comment_create")?;
+        parse_created_comment(&v).ok_or_else(|| "comment create: no comment in the response".to_owned())
+    }
+
+    /// Follow / unfollow (unfollowing also cancels a pending request). `Ok(true)`: the account is
+    /// private and a follow request is now pending instead.
+    pub fn set_follow(&self, user_pk: &str, on: bool) -> Result<bool, String> {
+        let (op, root) = if on { (FOLLOW, "xdt_create_friendship") } else { (UNFOLLOW, "xdt_destroy_friendship") };
+        let v = self.mutate(op, &json!({ "target_user_id": user_pk }), root)?;
+        Ok(on && follow_requested(&v["data"][root]))
+    }
+
+    /// Send a text DM into an existing thread (`thread_fbid` = `InboxThread::id`); returns the new message id.
+    pub fn send_text(&self, thread_fbid: &str, text: &str) -> Result<String, String> {
+        self.send_text_to(Some(thread_fbid), &[], text, None)
+    }
+
+    /// Send into a thread, or (no thread yet: a new chat) to people by user id; Instagram creates
+    /// the thread on the first message.
+    pub fn send_text_to(&self, thread_fbid: Option<&str>, recipients: &[&str], text: &str, reply_to_message: Option<&str>) -> Result<String, String> {
+        if thread_fbid.is_none() && (recipients.is_empty() || recipients.iter().any(|r| r.is_empty() || !r.bytes().all(|b| b.is_ascii_digit()))) {
+            return Err("no thread or valid recipients".into());
+        }
+        let vars = json!({
+            "commands": null, "forwarded_from_thread_id": null, "ig_thread_igid": thread_fbid, "is_forwarded_from_own_message": null,
+            "mentioned_user_ids": null, "mentions": null, "offline_threading_id": offline_threading_id(), "recipient_igids": if thread_fbid.is_some() { Value::Null } else { json!(recipients) },
+            "replied_to_item_id": null, "reply_to_message_id": reply_to_message, "send_attribution": null, "text": { "sensitive_string_value": text },
+        });
+        let v = self.mutate(SEND_TEXT, &vars, "xig_direct_text_send_with_slide_messaging_response")?;
+        Ok(s(&v["data"]["xig_direct_text_send_with_slide_messaging_response"]["message_id"]))
+    }
+
+    /// Add (`on`) or remove your emoji reaction on a message (`DirectMessage::id`).
+    pub fn react(&self, thread_fbid: &str, message_id: &str, emoji: &str, on: bool) -> Result<(), String> {
+        let input = json!({ "emoji": emoji, "item_id": "", "message_id": message_id, "reaction_status": if on { "created" } else { "deleted" }, "thread_id": thread_fbid });
+        self.mutate(REACT, &json!({ "input": input }), "xig_direct_reaction_send_with_slide_messaging_response").map(drop)
+    }
+
+    /// Mark a thread read up to `message_id` (its newest message). `thread_id` comes from [`parse_thread_ids`].
+    pub fn mark_thread_read(&self, thread_id: &str, message_id: &str) -> Result<(), String> {
+        let vars = json!({ "data": { "item_id": "", "message_id": message_id }, "metadata": { "ig_thread_igid": thread_id } });
+        self.mutate(MARK_READ, &vars, "xig_direct_item_seen_mutation_with_slide_messaging_response").map(drop)
+    }
+
+    /// Tell Instagram you viewed one story frame (a `story_reel` item).
+    pub fn mark_story_seen(&self, reel_id: &str, frame: &Post) -> Result<(), String> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let vars = json!({ "reelId": reel_id, "reelMediaId": frame.pk, "reelMediaOwnerId": frame.user_id, "reelMediaTakenAt": frame.taken_at, "viewSeenAt": now });
+        self.mutate(STORY_SEEN, &vars, "xdt_mark_story_reel_seen").map(drop)
+    }
+
+    /// A person's current note, if they have one (text, or "♫ title · artist" for a music note).
+    pub fn note(&self, user_id: &str) -> Result<Option<String>, String> {
+        Ok(parse_note(&self.call(NOTE, &json!({ "user_id": user_id }))?))
+    }
+
+    /// Like `note`, plus a music note's 30 s preview file.
+    pub fn note_with_audio(&self, user_id: &str) -> Result<Option<(String, Option<String>)>, String> {
+        let v = self.call(NOTE, &json!({ "user_id": user_id }))?;
+        Ok(parse_note(&v).map(|text| (text, parse_note_audio(&v))))
+    }
+
+    pub fn messages(&self, thread_id: &str, count: u32) -> Result<Vec<DirectMessage>, String> {
+        let vars = json!({ "id": thread_id, "first": count, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 });
+        let v = self.call(THREAD_MESSAGES, &vars)?;
+        Ok(parse_messages(&v))
+    }
+
+    pub fn my_posts(&self, after: Option<&str>) -> Result<Page<Post>, String> {
+        let username = self.tokens()?.username.ok_or("home page had no viewer username")?;
+        self.user_posts(&username, after)
+    }
+
+    pub fn profile_raw(&self, user_id: &str) -> Result<Value, String> {
+        let t = self.tokens()?;
+        let mut vars = json!({ "enable_integrity_filters": true, "id": user_id });
+        for (k, on) in [
+            ("PolarisCASB976ProfileEnabled", t.gate("17028")),
+            ("PolarisCannesGuardianExperienceEnabled", t.gate("6793")),
+            ("PolarisDSA16EntrypointEnabled", t.gate("4622")),
+            ("PolarisProfileInformTreatmentBannerEnabled", t.knob("6481")),
+            ("PolarisProfileRingsGradientEnabled", t.gate("25273")),
+            ("PolarisRepostsConsumptionEnabled", t.gate("9448")),
+            ("PolarisShortDramaEnabled", t.knob("14")),
+            ("PolarisWebSchoolsEnabled", t.gate("17363")),
+        ] {
+            vars[format!("__relay_internal__pv__{k}relayprovider")] = on.into();
+        }
+        self.call(PROFILE, &vars)
+    }
+
+    pub fn profile(&self, user_id: &str) -> Result<Profile, String> {
+        let v = self.profile_raw(user_id)?;
+        parse_profile(&v).ok_or_else(|| "profile response had no user".to_owned())
+    }
+
+    pub fn highlights_raw(&self, user_id: &str) -> Result<Value, String> {
+        self.call(HIGHLIGHTS, &json!({ "user_id": user_id }))
+    }
+
+    pub fn highlights(&self, user_id: &str) -> Result<Vec<Highlight>, String> {
+        Ok(parse_highlights(&self.highlights_raw(user_id)?))
+    }
+
+    /// Frames of one highlight (`Highlight::id`).
+    pub fn highlight_frames(&self, highlight_id: &str) -> Result<Vec<Image>, String> {
+        let t = self.tokens()?;
+        let vars = json!({
+            "reel_ids_arr": [highlight_id],
+            "media_id": null,
+            "is_highlight": true,
+            "__relay_internal__pv__PolarisCommunityNoteStoriesLabelEnabledrelayprovider": t.gate("19422"),
+        });
+        let v = self.call(STORY_REEL, &vars)?;
+        Ok(v["data"]["xdt_api__v1__feed__reels_media"]["reels_media"][0]["items"].as_array().into_iter().flatten().filter_map(|i| parse_post(i).and_then(|p| p.image)).collect())
+    }
+
+    /// Anyone's posts grid (newest first).
+    pub fn user_posts(&self, username: &str, after: Option<&str>) -> Result<Page<Post>, String> {
+        let t = self.tokens()?;
+        let mut vars = json!({
+            "data": { "count": 12, "include_reel_media_seen_timestamp": true, "include_relationship_info": true, "latest_besties_reel_media": true, "latest_reel_media": true },
+            "username": username,
+        });
+        if let Some(c) = after {
+            vars["after"] = c.into();
+        }
+        profile_flags(&mut vars, &t);
+        let v = self.call(PROFILE_POSTS, &vars)?;
+        let conn = &v["data"]["xdt_api__v1__feed__user_timeline_graphql_connection"];
+        Ok(Page { items: edges(conn).filter_map(|n| parse_post(n)).collect(), next_cursor: cursor(conn) })
+    }
+}
+
+fn recv(rx: std::sync::mpsc::Receiver<Result<crate::Response, String>>) -> Result<crate::Response, String> {
+    rx.recv().map_err(|_| "network thread is gone".to_owned())?
+}
+
+fn edges(conn: &Value) -> impl Iterator<Item = &Value> {
+    conn["edges"].as_array().into_iter().flatten().map(|e| &e["node"])
+}
+
+fn cursor(conn: &Value) -> Option<String> {
+    conn["page_info"]["has_next_page"].as_bool().filter(|&more| more).and(conn["page_info"]["end_cursor"].as_str().map(str::to_owned))
+}
+
+fn s(v: &Value) -> String {
+    v.as_str().map(str::to_owned).or_else(|| v.as_i64().map(|n| n.to_string())).unwrap_or_default()
+}
+
+pub fn parse_feed(v: &Value) -> Page<Post> {
+    let conn = &v["data"]["xdt_api__v1__feed__timeline__connection"];
+    // Ads, suggestions and explore stories share the edge list; only `media` nodes are posts.
+    Page { items: edges(conn).filter_map(|n| parse_post(&n["media"])).collect(), next_cursor: cursor(conn) }
+}
+
+fn best_image(m: &Value) -> Option<Image> {
+    m["image_versions2"]["candidates"].as_array().and_then(|c| {
+        c.iter()
+            .filter_map(|c| Some(Image { url: c["url"].as_str()?.into(), width: c["width"].as_u64()? as u32, height: c["height"].as_u64()? as u32 }))
+            // Equal widths: the taller one is the uncropped original (a square crop is also listed).
+            .max_by_key(|i| (i.width, i.height))
+    })
+}
+
+fn video_url(m: &Value) -> Option<String> {
+    m["video_versions"].get(0)?["url"].as_str().filter(|u| !u.is_empty()).map(str::to_owned)
+}
+
+pub fn parse_post(m: &Value) -> Option<Post> {
+    let id = m["id"].as_str()?.to_owned();
+    let slides: Vec<Image> = m["carousel_media"].as_array().into_iter().flatten().filter_map(best_image).collect();
+    let image = slides.first().cloned().or_else(|| best_image(m));
+    Some(Post {
+        id,
+        pk: s(&m["pk"]),
+        code: s(&m["code"]),
+        username: s(&m["user"]["username"]),
+        user_id: s(&m["user"]["pk"]),
+        avatar_url: s(&m["user"]["profile_pic_url"]),
+        caption: s(&m["caption"]["text"]),
+        like_count: m["like_count"].as_u64().unwrap_or(0),
+        comment_count: m["comment_count"].as_u64().unwrap_or(0),
+        repost_count: m["media_repost_count"].as_u64().unwrap_or(0),
+        share_count: m["reshare_count"].as_u64().unwrap_or(0),
+        has_liked: m["has_liked"].as_bool().unwrap_or(false),
+        taken_at: m["taken_at"].as_i64().unwrap_or(0),
+        media_type: m["media_type"].as_u64().unwrap_or(1) as u8,
+        image,
+        carousel_count: m["carousel_media_count"].as_u64().unwrap_or(0) as u32,
+        slides,
+        is_verified: m["user"]["is_verified"].as_bool().unwrap_or(false),
+        video_url: video_url(m).or_else(|| m["carousel_media"].as_array().into_iter().flatten().find_map(video_url)),
+    })
+}
+
+pub fn parse_user(u: &Value) -> Option<UserRef> {
+    let username = u["username"].as_str().filter(|s| !s.is_empty())?.to_owned();
+    Some(UserRef {
+        pk: Some(s(&u["pk"])).filter(|p| !p.is_empty()).unwrap_or_else(|| s(&u["id"])),
+        username,
+        full_name: s(&u["full_name"]),
+        avatar_url: s(&u["profile_pic_url"]),
+        is_verified: u["is_verified"].as_bool().unwrap_or(false),
+        you_follow: u["friendship_status"]["following"].as_bool(),
+    })
+}
+
+/// Comments hang off a connection whose root name varies by query version: take the first
+/// `edges` list whose nodes carry comment `text`.
+pub fn parse_comments(v: &Value) -> Vec<Comment> {
+    fn find<'a>(v: &'a Value) -> Option<&'a Vec<Value>> {
+        match v {
+            Value::Object(m) => {
+                if let Some(e) = m.get("edges").and_then(Value::as_array).filter(|e| e.first().is_some_and(|x| x["node"]["text"].is_string())) {
+                    return Some(e);
+                }
+                m.values().find_map(find)
+            }
+            Value::Array(a) => a.iter().find_map(find),
+            _ => None,
+        }
+    }
+    find(&v["data"])
+        .into_iter()
+        .flatten()
+        .map(|e| comment_node(&e["node"]))
+        .collect()
+}
+
+/// One comment object; the GraphQL nodes and the REST `child_comments` items share these fields.
+fn comment_node(n: &Value) -> Comment {
+    Comment {
+        id: s(&n["pk"]),
+        username: s(&n["user"]["username"]),
+        user_id: s(&n["user"]["pk"]),
+        avatar_url: s(&n["user"]["profile_pic_url"]),
+        text: s(&n["text"]),
+        created_at: n["created_at"].as_i64().unwrap_or(0),
+        likes: n["comment_like_count"].as_u64().unwrap_or(0),
+        replies: n["child_comment_count"].as_u64().unwrap_or(0),
+    }
+}
+
+/// Replies under a comment (`/api/v1/media/{id}/comments/{pk}/child_comments/` → `child_comments`).
+pub fn parse_replies(v: &Value) -> Vec<Comment> {
+    v["child_comments"].as_array().into_iter().flatten().map(comment_node).collect()
+}
+
+pub fn parse_profile(v: &Value) -> Option<Profile> {
+    let u = &v["data"]["user"];
+    if !u.is_object() {
+        return None;
+    }
+    let n = |x: &Value| x.as_u64().unwrap_or(0);
+    Some(Profile {
+        user_id: Some(s(&u["pk"])).filter(|p| !p.is_empty()).unwrap_or_else(|| s(&u["id"])),
+        username: s(&u["username"]),
+        full_name: s(&u["full_name"]),
+        biography: s(&u["biography"]),
+        avatar_url: u["hd_profile_pic_url_info"]["url"].as_str().map(str::to_owned).unwrap_or_else(|| s(&u["profile_pic_url"])),
+        posts: n(&u["media_count"]),
+        followers: n(&u["follower_count"]),
+        following: n(&u["following_count"]),
+        is_private: u["is_private"].as_bool().unwrap_or(false),
+        is_verified: u["is_verified"].as_bool().unwrap_or(false),
+        you_follow: u["friendship_status"]["following"].as_bool().unwrap_or(false),
+        requested: u["friendship_status"]["outgoing_request"].as_bool().unwrap_or(false),
+    })
+}
+
+/// The first list of people anywhere under `data` (likers and follow lists hang off root fields
+/// whose names vary): an array of user dicts, or of `{node: user}` / `{user: user}` wrappers.
+pub fn parse_user_list(v: &Value) -> Vec<UserRef> {
+    fn user_of(x: &Value) -> Option<UserRef> {
+        parse_user(x).or_else(|| parse_user(&x["node"])).or_else(|| parse_user(&x["user"]))
+    }
+    fn find(v: &Value) -> Option<Vec<UserRef>> {
+        match v {
+            Value::Array(a) if a.first().and_then(user_of).is_some() => Some(a.iter().filter_map(user_of).collect()),
+            Value::Array(a) => a.iter().find_map(find),
+            Value::Object(m) => m.values().find_map(find),
+            _ => None,
+        }
+    }
+    find(&v["data"]).unwrap_or_default()
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SearchResults {
+    pub users: Vec<UserRef>,
+    /// (name without '#', subtitle such as "1.2M posts")
+    pub hashtags: Vec<(String, String)>,
+    /// (location id, title, subtitle)
+    pub places: Vec<(String, String, String)>,
+}
+
+pub fn parse_search_all(v: &Value) -> SearchResults {
+    let c = &v["data"]["xdt_api__v1__fbsearch__topsearch_connection"];
+    let list = |k: &str| c[k].as_array().cloned().unwrap_or_default();
+    SearchResults {
+        users: parse_search(v),
+        hashtags: list("hashtags").iter().filter_map(|h| Some((h["hashtag"]["name"].as_str()?.to_owned(), s(&h["hashtag"]["search_result_subtitle"])))).collect(),
+        places: list("places")
+            .iter()
+            .filter_map(|p| {
+                let p = &p["place"];
+                let id = p["location"]["pk"].as_str().map(str::to_owned).or_else(|| p["location"]["pk"].as_i64().map(|n| n.to_string()))?;
+                let title = p["title"].as_str().or(p["location"]["name"].as_str())?.to_owned();
+                Some((id, title, s(&p["subtitle"])))
+            })
+            .collect(),
+    }
+}
+
+pub fn parse_search(v: &Value) -> Vec<UserRef> {
+    let users = &v["data"]["xdt_api__v1__fbsearch__topsearch_connection"]["users"];
+    let mut rows: Vec<(i64, UserRef)> = users.as_array().into_iter().flatten().filter_map(|r| Some((r["position"].as_i64().unwrap_or(i64::MAX), parse_user(&r["user"])?))).collect();
+    rows.sort_by_key(|r| r.0);
+    rows.into_iter().map(|r| r.1).collect()
+}
+
+pub fn parse_created_comment(v: &Value) -> Option<Comment> {
+    let c = &v["data"]["xig_comment_create"]["comment"];
+    Some(Comment {
+        id: Some(s(&c["pk"])).filter(|p| !p.is_empty())?,
+        username: s(&c["user"]["username"]),
+        user_id: Some(s(&c["user"]["pk"])).filter(|p| !p.is_empty()).unwrap_or_else(|| s(&c["user"]["id"])),
+        avatar_url: s(&c["user"]["profile_pic_url"]),
+        text: s(&c["text"]),
+        created_at: c["created_at"].as_i64().unwrap_or(0),
+        likes: 0,
+        replies: 0,
+    })
+}
+
+/// `IGDOfflineThreadingID.generateOfflineThreadingID`: (ms << 22 | 22 random bits), low 63 bits, decimal.
+pub fn offline_threading_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let rand = std::collections::hash_map::RandomState::new().build_hasher().finish() & 0x3F_FFFF;
+    ((ms << 22 | rand) & (u64::MAX >> 1)).to_string()
+}
+
+pub fn parse_highlights(v: &Value) -> Vec<Highlight> {
+    // The tray hangs off a connection whose root name varies; find its `edges`.
+    fn find<'a>(v: &'a Value) -> Option<&'a Value> {
+        match v {
+            Value::Object(m) => m.get("highlights").or_else(|| m.values().find_map(find)),
+            Value::Array(a) => a.iter().find_map(find),
+            _ => None,
+        }
+    }
+    let Some(conn) = find(&v["data"]) else { return Vec::new() };
+    edges(conn)
+        .map(|n| Highlight {
+            id: s(&n["id"]),
+            title: s(&n["title"]),
+            cover_url: n["cover_media"]["cropped_image_version"]["url"].as_str().map(str::to_owned).unwrap_or_default(),
+        })
+        .filter(|h| !h.id.is_empty())
+        .collect()
+}
+
+pub fn parse_activity(v: &Value) -> Vec<Activity> {
+    let inbox = &v["data"]["xdt_activity_inbox"];
+    let rows = |key: &str, is_new: bool| -> Vec<Activity> {
+        inbox[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|n| {
+                let a = &n["args"];
+                let user = &a["users"][0];
+                Activity {
+                    id: s(&n["pk"]),
+                    username: a["profile_name"].as_str().map(str::to_owned).unwrap_or_else(|| s(&user["username"])),
+                    user_id: s(&user["pk"]),
+                    avatar_url: a["profile_image"].as_str().map(str::to_owned).unwrap_or_else(|| s(&user["profile_pic_url"])),
+                    text: s(&a["text"]),
+                    timestamp: a["timestamp"].as_f64().map(|t| t as i64).unwrap_or(0),
+                    thumbnail_url: a["media"].get(0).and_then(|m| m["image"].as_str()).map(str::to_owned),
+                    following: a["inline_follow"].is_object().then(|| user["friendship_status"]["following"].as_bool().unwrap_or(false)),
+                    is_new,
+                }
+            })
+            .collect()
+    };
+    let mut out = rows("new_stories", true);
+    out.extend(rows("old_stories", false));
+    out
+}
+
+pub fn parse_suggested(v: &Value) -> Vec<Suggestion> {
+    v["data"]["ayml"]["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|g| g["items"].as_array().into_iter().flatten())
+        .filter(|i| !i["user"]["friendship_status"]["following"].as_bool().unwrap_or(false))
+        .map(|i| {
+            let u = &i["user"];
+            Suggestion {
+                user_id: s(&u["pk"]),
+                username: s(&u["username"]),
+                full_name: s(&u["full_name"]),
+                avatar_url: s(&u["profile_pic_url"]),
+                context: s(&i["social_context"]),
+                facepile_urls: i["social_context_facepile_users"].as_array().into_iter().flatten().map(|f| s(&f["profile_pic_url"])).collect(),
+                following: false,
+            }
+        })
+        .collect()
+}
+
+pub fn parse_tray(v: &Value) -> Vec<TrayReel> {
+    v["data"]["xdt_api__v1__feed__reels_tray"]["tray"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| TrayReel {
+            id: s(&r["id"]),
+            username: s(&r["user"]["username"]),
+            avatar_url: s(&r["user"]["profile_pic_url"]),
+            // `seen` is the timestamp the viewer reached; caught up when it covers the latest item.
+            seen: r["seen"].as_i64().unwrap_or(0) >= r["latest_reel_media"].as_i64().unwrap_or(i64::MAX),
+        })
+        .collect()
+}
+
+pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
+    // Inbox: `get_slide_mailbox_for_iris_subscription`; requests folder: `get_slide_mailbox`.
+    let root = if v["data"]["get_slide_mailbox_for_iris_subscription"].is_object() { &v["data"]["get_slide_mailbox_for_iris_subscription"] } else { &v["data"]["get_slide_mailbox"] };
+    let conn = &root["threads_by_folder"];
+    let items = edges(conn)
+        .filter_map(|n| {
+            let t = &n["as_ig_direct_thread"];
+            Some(InboxThread {
+                id: n["id"].as_str()?.to_owned(),
+                thread_key: s(&t["thread_key"]),
+                title: s(&t["thread_title"]),
+                usernames: t["users"].as_array().into_iter().flatten().map(|u| s(&u["username"])).collect(),
+                avatar_urls: t["users"].as_array().into_iter().flatten().map(|u| s(&u["profile_pic_url"])).collect(),
+                user_ids: t["users"].as_array().into_iter().flatten().map(|u| s(&u["id"])).collect(),
+                last_activity_ms: t["last_activity_timestamp_ms"].as_str().and_then(|x| x.parse().ok()).or(t["last_activity_timestamp_ms"].as_i64()).unwrap_or(0),
+                unread: t["marked_as_unread"].as_bool().unwrap_or(false),
+                muted: t["is_muted"].as_bool().unwrap_or(false),
+                viewer_fbid: s(&t["viewer"]["interop_messaging_user_fbid"]),
+                last_message: parse_messages(t).into_iter().filter(|m| !m.log).max_by_key(|m| m.timestamp_ms),
+                is_group: t["is_group"].as_bool().unwrap_or(false),
+                seen_by_others_ms: {
+                    let me = s(&t["viewer"]["interop_messaging_user_fbid"]);
+                    t["slide_read_receipts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|r| s(&r["participant_fbid"]) != me)
+                        .filter_map(|r| num(&r["watermark_timestamp_ms"]))
+                        .max()
+                        .unwrap_or(0)
+                },
+            })
+        })
+        .collect();
+    Page { items, next_cursor: cursor(conn) }
+}
+
+/// Each inbox thread's `thread_id` (what mark-as-read takes), keyed by `InboxThread::id`.
+pub fn parse_thread_ids(v: &Value) -> Vec<(String, String)> {
+    edges(&v["data"]["get_slide_mailbox_for_iris_subscription"]["threads_by_folder"])
+        .filter_map(|n| Some((n["id"].as_str()?.to_owned(), s(&n["as_ig_direct_thread"]["thread_id"]))))
+        .filter(|(_, t)| !t.is_empty())
+        .collect()
+}
+
+/// `outgoing_request: true` anywhere in a follow response (shape varies: `friendship_status` or flat).
+fn follow_requested(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.get("outgoing_request").and_then(Value::as_bool) == Some(true) || m.values().any(follow_requested),
+        _ => false,
+    }
+}
+
+/// `for (;;);{"payload":{"metadata":[{"image_id":…}]}}` → the uploaded attachment's id.
+pub fn parse_upload(body: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(body.trim_start_matches("for (;;);")).map_err(|_| "upload: non-JSON body".to_owned())?;
+    if let Some(e) = v["errorSummary"].as_str() {
+        return Err(format!("upload: {e}"));
+    }
+    let m = &v["payload"]["metadata"];
+    let m = if m.is_array() { &m[0] } else { m.as_object().and_then(|o| o.values().next()).unwrap_or(&Value::Null) };
+    ["fbid", "image_id", "video_id", "audio_id", "gif_id", "file_id"]
+        .iter()
+        .find_map(|k| m[*k].as_str().map(str::to_owned).or_else(|| m[*k].as_u64().map(|n| n.to_string())))
+        .ok_or_else(|| "upload: no attachment id in the response".to_owned())
+}
+
+pub fn parse_gifs(v: &Value) -> Vec<Gif> {
+    edges(&v["data"]["xig_igd_stickers_query"]["sections"])
+        .flat_map(|sec| edges(&sec["stickers"]).cloned().collect::<Vec<_>>())
+        .filter_map(|n| {
+            let (mp4, webp) = (&n["animated_info"]["mp4"], &n["animated_info"]["webp"]);
+            let dims = if mp4.is_object() { mp4 } else { webp };
+            let g = Gif { id: s(&n["id"]), mp4_url: s(&mp4["url"]), webp_url: s(&webp["url"]), width: num(&dims["width"]).unwrap_or(0) as u32, height: num(&dims["height"]).unwrap_or(0) as u32, alt: s(&n["alt_text"]) };
+            (!g.mp4_url.is_empty() || !g.webp_url.is_empty()).then_some(g)
+        })
+        .filter(|g| !g.id.is_empty())
+        .collect()
+}
+
+pub fn parse_note_audio(v: &Value) -> Option<String> {
+    let n = v["data"]["xdt_get_inbox_tray_items"]["inbox_tray_items"].as_array()?.iter().map(|i| &i["note_dict"]).find(|n| n.is_object())?;
+    let song = &n["note_response_info"]["music_note_response_info"]["music_info"]["music_asset_info"];
+    song["web_30s_preview_download_url"].as_str().or(song["progressive_download_url"].as_str()).filter(|u| !u.is_empty()).map(str::to_owned)
+}
+
+pub fn parse_note(v: &Value) -> Option<String> {
+    let n = v["data"]["xdt_get_inbox_tray_items"]["inbox_tray_items"].as_array()?.iter().map(|i| &i["note_dict"]).find(|n| n.is_object())?;
+    if let Some(text) = n["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+        return Some(text.to_owned());
+    }
+    let song = &n["note_response_info"]["music_note_response_info"]["music_info"]["music_asset_info"];
+    let title = song["title"].as_str().filter(|t| !t.is_empty())?;
+    Some(match song["display_artist"].as_str().filter(|a| !a.is_empty()) {
+        Some(artist) => format!("\u{266B} {title} · {artist}"),
+        None => format!("\u{266B} {title}"),
+    })
+}
+
+pub fn parse_messages(v: &Value) -> Vec<DirectMessage> {
+    // The message list hangs off whichever root field the query selects; find `slide_messages`.
+    fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+        match v {
+            Value::Object(m) => m.get(key).or_else(|| m.values().find_map(|x| find(x, key))),
+            Value::Array(a) => a.iter().find_map(|x| find(x, key)),
+            _ => None,
+        }
+    }
+    let Some(conn) = find(v, "slide_messages") else { return Vec::new() };
+    edges(conn).filter_map(direct_message).collect()
+}
+
+/// `"123"` or `123` → 123.
+fn num(v: &Value) -> Option<i64> {
+    v.as_str().and_then(|x| x.parse().ok()).or(v.as_i64())
+}
+
+/// One `SlideMessage` node. `content.__typename` says what it is: `SlideMessageText`,
+/// `…ImageContent` (`attachments[]`), `…VideosContent` (`videos[]`), `…AudiosContent`
+/// (`audio_attachments[]`), sticker/share XMAs (`preview_url`), `…AdminText` (log lines).
+fn direct_message(n: &Value) -> Option<DirectMessage> {
+    let c = &n["content"];
+    let size = |x: &Value, url: &Value| {
+        let url = url.as_str().filter(|u| !u.is_empty())?;
+        Some((url.to_owned(), num(&x["preview_width"]).unwrap_or(0) as u32, num(&x["preview_height"]).unwrap_or(0) as u32))
+    };
+    let image = c["attachments"].get(0).and_then(|a| size(a, if a["preview_cdn_url"].is_string() { &a["preview_cdn_url"] } else { &a["attachment_cdn_url"] }));
+    let video = c["videos"].get(0).and_then(|a| size(a, &a["preview_cdn_url"]));
+    let xma = size(c, &c["preview_url"]);
+    let video_file = c["videos"].get(0).and_then(|a| a["attachment_cdn_url"].as_str()).filter(|u| !u.is_empty()).map(str::to_owned);
+    // GIFs and GIF stickers: `animated_media[]` with a still and an mp4.
+    let gif = c["animated_media"].get(0);
+    let image = image.or_else(|| gif.and_then(|g| size(g, &g["preview_cdn_url"])));
+    let media = match (image, video, xma) {
+        (Some((url, width, height)), _, _) | (None, None, Some((url, width, height))) => Some(DmMedia { url, width, height, video: false, video_url: None }),
+        (None, Some((url, width, height)), _) => Some(DmMedia { url, width, height, video: true, video_url: video_file }),
+        _ => None,
+    };
+    let text = n["text_body"].as_str().filter(|t| !t.is_empty() && media.is_none()).map(str::to_owned);
+    let user = &n["sender"]["user_dict"];
+    Some(DirectMessage {
+        // Renamed `message_id` → `id` in some builds and queries.
+        id: n["message_id"].as_str().or(n["id"].as_str())?.to_owned(),
+        sender_fbid: s(&n["sender_fbid"]),
+        text,
+        timestamp_ms: num(&n["timestamp_ms"]).unwrap_or(0),
+        media,
+        audio_ms: c["audio_attachments"].get(0).map(|a| num(&a["playable_duration_ms"]).unwrap_or(0) as u64),
+        audio_url: c["audio_attachments"].get(0).and_then(|a| a["attachment_cdn_url"].as_str()).filter(|u| !u.is_empty()).map(str::to_owned),
+        snippet: n["igd_snippet"].as_str().or(c["text_body"].as_str()).unwrap_or("").to_owned(),
+        reactions: n["reactions"].as_array().into_iter().flatten().filter_map(|x| Some((x["reaction"].as_str()?.to_owned(), s(&x["sender_fbid"])))).collect(),
+        sticker: gif.is_some_and(|g| g["is_sticker"].as_bool().unwrap_or(true)) || s(&n["content_type"]).contains("STICKER"),
+        share: c["xma"].is_object().then(|| {
+            let x = &c["xma"];
+            let img = if x["preview_image"].is_object() { &x["preview_image"] } else { &x["xmaPreviewImage"] };
+            DmShare {
+                title: x["header_title_text"].as_str().or(x["xmaHeaderTitle"].as_str()).unwrap_or("").to_owned(),
+                text: s(&c["xma_text_body"]),
+                preview_url: s(&img["url"]),
+                width: num(&img["width"]).unwrap_or(0) as u32,
+                height: num(&img["height"]).unwrap_or(0) as u32,
+                author_avatar: s(&x["header_icon"]["url"]),
+                decoration: s(&img["preview_image_decoration_type"]),
+                target_id: x["target_id"].as_str().map(str::to_owned).or_else(|| x["target_id"].as_i64().map(|i| i.to_string())).unwrap_or_default(),
+                target_url: s(&x["target_url"]),
+            }
+        }),
+        view_once: s(&c["__typename"]).starts_with("SlideMessageRaven").then(|| num(&c["view_mode"]).unwrap_or(0) != 0),
+        sender_username: s(&user["username"]),
+        sender_avatar: s(&user["profile_pic_url"]),
+        sender_id: s(&user["id"]),
+        log: c["is_reaction_action_log"].as_bool().unwrap_or(false) || s(&n["content_type"]).ends_with("_LOG_XMAT"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feed_keeps_media_and_skips_ads() {
+        let v = json!({"data":{"xdt_api__v1__feed__timeline__connection":{
+            "edges":[
+                {"node":{"ad":{"id":"x"},"media":null}},
+                {"node":{"media":{"id":"1_2","code":"C","taken_at":5,"like_count":48,"comment_count":3,"has_liked":true,"media_type":8,"carousel_media_count":2,
+                    "user":{"username":"u","profile_pic_url":"p"},"caption":{"text":"hi"},
+                    "carousel_media":[{"image_versions2":{"candidates":[{"url":"small","width":320,"height":400},{"url":"big","width":1080,"height":1350}]}}]}}}],
+            "page_info":{"has_next_page":true,"end_cursor":"cur"}}}});
+        let page = parse_feed(&v);
+        assert_eq!(page.next_cursor.as_deref(), Some("cur"));
+        assert_eq!(page.items.len(), 1);
+        let p = &page.items[0];
+        assert_eq!((p.username.as_str(), p.like_count, p.has_liked, p.carousel_count), ("u", 48, true, 2));
+        assert_eq!(p.image.as_ref().map(|i| i.url.as_str()), Some("big"));
+    }
+
+    #[test]
+    fn captured_feed_page_parses() {
+        // The capture's feed page holds only ads and explore stories, so zero posts and a cursor.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/feed_page.json");
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        let page = parse_feed(&serde_json::from_str(&text).unwrap());
+        assert!(page.items.is_empty());
+        assert!(page.next_cursor.is_some());
+    }
+
+    #[test]
+    fn replies_parse() {
+        let v = json!({"child_comments":[{"pk":"r1","text":"yo","created_at":5,"comment_like_count":3,"user":{"pk":"8","username":"b","profile_pic_url":"p"}}],"has_more_head_child_comments":false,"status":"ok"});
+        let r = parse_replies(&v);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].id.as_str(), r[0].username.as_str(), r[0].likes, r[0].created_at), ("r1", "b", 3, 5));
+        assert!(parse_replies(&json!({"status":"ok"})).is_empty());
+    }
+
+    #[test]
+    fn comments_parse_from_any_root() {
+        let v = json!({"data":{"xdt_api__v1__media__media_id__comments__connection":{"edges":[
+            {"node":{"pk":"c1","text":"Link","created_at":1700,"comment_like_count":2,"child_comment_count":1,"user":{"pk":"9","username":"ravi","profile_pic_url":"p"}}}]}}});
+        let c = parse_comments(&v);
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].username.as_str(), c[0].likes, c[0].replies, c[0].created_at), ("ravi", 2, 1, 1700));
+        assert!(parse_comments(&json!({"data":{}})).is_empty());
+    }
+
+    #[test]
+    fn activity_and_suggestions_parse() {
+        let a = json!({"data":{"xdt_activity_inbox":{"new_stories":[],"old_stories":[
+            {"pk":"n1","args":{"profile_name":"liim_tut","profile_image":"p","text":"liim_tut started following you.","timestamp":1761700000.5,"media":null,
+                "inline_follow":{"user_info":{"username":"liim_tut"}},"users":[{"username":"liim_tut","friendship_status":{"following":false}}]}},
+            {"pk":"n2","args":{"text":"We updated your settings.","timestamp":5,"users":[]}}]}}});
+        let rows = parse_activity(&a);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].username.as_str(), rows[0].following, rows[0].timestamp, rows[0].is_new), ("liim_tut", Some(false), 1761700000, false));
+        assert_eq!(rows[1].following, None);
+        let sg = json!({"data":{"ayml":{"groups":[{"items":[
+            {"social_context":"Followed by a","social_context_facepile_users":[{"profile_pic_url":"f"}],"user":{"pk":"1","username":"x","full_name":"X","profile_pic_url":"p","friendship_status":{"following":false}}},
+            {"social_context":"","user":{"pk":"2","username":"already","friendship_status":{"following":true}}}]}]}}});
+        let s = parse_suggested(&sg);
+        assert_eq!(s.len(), 1, "people you already follow are dropped");
+        assert_eq!((s[0].username.as_str(), s[0].context.as_str(), s[0].facepile_urls.len()), ("x", "Followed by a", 1));
+    }
+
+    #[test]
+    fn inbox_and_messages_parse() {
+        let inbox = json!({"data":{"get_slide_mailbox_for_iris_subscription":{"threads_by_folder":{
+            "edges":[{"node":{"id":"fb1","as_ig_direct_thread":{"thread_key":"k1","thread_title":"T","users":[{"username":"a"}],"last_activity_timestamp_ms":"1700","marked_as_unread":true,"is_muted":false,"viewer":{"interop_messaging_user_fbid":"v9"}}}}],
+            "page_info":{"has_next_page":false,"end_cursor":"z"}}}}});
+        let p = parse_inbox(&inbox);
+        assert_eq!(p.items[0], InboxThread { id: "fb1".into(), thread_key: "k1".into(), title: "T".into(), usernames: vec!["a".into()], avatar_urls: vec![String::new()], user_ids: vec![String::new()], last_activity_ms: 1700, unread: true, muted: false, viewer_fbid: "v9".into(), last_message: None, is_group: false, seen_by_others_ms: 0 });
+        assert_eq!(p.next_cursor, None);
+        let msgs = json!({"data":{"x":{"slide_messages":{"edges":[{"node":{"message_id":"m1","sender_fbid":"s","text_body":"yo","timestamp_ms":"9"}}]}}}});
+        assert_eq!(parse_messages(&msgs), vec![DirectMessage { id: "m1".into(), sender_fbid: "s".into(), text: Some("yo".into()), timestamp_ms: 9, ..Default::default() }]);
+    }
+
+    #[test]
+    fn dm_shares_stickers_and_view_once_parse() {
+        let msgs = json!({"slide_messages":{"edges":[
+            {"node":{"id":"s","content_type":"MESSAGE_INLINE_SHARE","timestamp_ms":1,"content":{"__typename":"SlideMessageXMAContent","xma_text_body":"cap",
+                "xma":{"header_title_text":"ann","target_id":"123","target_url":"https://www.instagram.com/reel/X/","header_icon":{"url":"a"},
+                "preview_image":{"url":"p","width":9,"height":16,"preview_image_decoration_type":"REEL"}}}}},
+            {"node":{"id":"g","content_type":"INSTAGRAM_MESSAGING_ANIMATED_IMAGE","timestamp_ms":2,"content":{"animated_media":[{"preview_cdn_url":"gif","preview_width":100,"preview_height":100,"is_sticker":true}]}}},
+            {"node":{"id":"r","content_type":"RAVEN_IMAGE","timestamp_ms":3,"content":{"__typename":"SlideMessageRavenImageContent","view_mode":1}}}]}});
+        let m = parse_messages(&msgs);
+        let sh = m[0].share.clone().unwrap();
+        assert_eq!((sh.title.as_str(), sh.target_id.as_str(), sh.decoration.as_str(), sh.width, sh.text.as_str()), ("ann", "123", "REEL", 9, "cap"));
+        assert!(m[1].sticker && m[1].media.as_ref().is_some_and(|x| x.url == "gif"));
+        assert_eq!((m[2].view_once, m[0].view_once), (Some(true), None));
+    }
+
+    #[test]
+    fn follow_request_detected() {
+        assert!(follow_requested(&json!({"friendship_status":{"following":false,"outgoing_request":true}})));
+        assert!(!follow_requested(&json!({"friendship_status":{"following":true,"outgoing_request":false}})));
+    }
+
+    #[test]
+    fn uploads_and_gifs_parse() {
+        assert_eq!(parse_upload(r#"for (;;);{"payload":{"metadata":[{"image_id":12345,"filename":"a.jpg"}]}}"#), Ok("12345".into()));
+        assert_eq!(parse_upload(r#"for (;;);{"payload":{"metadata":{"0":{"audio_id":"77"}}}}"#), Ok("77".into()));
+        assert!(parse_upload(r#"for (;;);{"error":1,"errorSummary":"nope"}"#).is_err());
+        let v = json!({"data":{"xig_igd_stickers_query":{"sections":{"edges":[{"node":{"stickers":{"edges":[{"node":{"id":"g1","alt_text":"cat","animated_info":{"mp4":{"url":"https://cdn.fbsbx.com/x.mp4","width":200,"height":150}}}}]}}}]}}}});
+        let g = parse_gifs(&v);
+        assert_eq!((g[0].id.as_str(), g[0].width, g[0].alt.as_str()), ("g1", 200, "cat"));
+        let st = json!({"data":{"xig_igd_stickers_query":{"sections":{"edges":[{"node":{"stickers":{"edges":[{"node":{"id":"s1","animated_info":{"webp":{"url":"https://cdn.fbsbx.com/s.webp","width":120,"height":120}}}}]}}}]}}}});
+        assert_eq!(parse_gifs(&st)[0].webp_url, "https://cdn.fbsbx.com/s.webp");
+    }
+
+    #[test]
+    fn notes_parse() {
+        let tray = |n: Value| json!({"data":{"xdt_get_inbox_tray_items":{"inbox_tray_items":[{"note_dict":n}]}}});
+        assert_eq!(parse_note(&tray(json!({"text":" hi "}))).as_deref(), Some("hi"));
+        let music = json!({"text":"","note_response_info":{"music_note_response_info":{"music_info":{"music_asset_info":{"title":"Song","display_artist":"Band"}}}}});
+        assert_eq!(parse_note(&tray(music)).as_deref(), Some("\u{266B} Song · Band"));
+        assert_eq!(parse_note(&tray(Value::Null)), None);
+        assert_eq!(parse_note(&json!({"data":{"xdt_get_inbox_tray_items":{"inbox_tray_items":[]}}})), None);
+    }
+
+    #[test]
+    fn dm_attachments_reactions_and_receipts_parse() {
+        let msgs = json!({"slide_messages":{"edges":[
+            {"node":{"id":"a","content_type":"IMAGES","text_body":"","timestamp_ms":"1","content":{"__typename":"SlideMessageImageContent","attachments":[{"preview_cdn_url":"img","preview_width":"640","preview_height":480}]},
+                "reactions":[{"reaction":"❤","sender_fbid":"x"}],"sender":{"user_dict":{"username":"bob","profile_pic_url":"p","id":"7"}}}},
+            {"node":{"id":"b","content_type":"VIDEOS","timestamp_ms":2,"content":{"videos":[{"preview_cdn_url":"still","preview_width":9,"preview_height":16}]}}},
+            {"node":{"id":"c","content_type":"AUDIOS","timestamp_ms":3,"igd_snippet":"Voice message","content":{"audio_attachments":[{"playable_duration_ms":"4200"}]}}},
+            {"node":{"id":"d","content_type":"REACTION_LOG_XMAT","timestamp_ms":4,"content":{"__typename":"SlideMessageAdminText","is_reaction_action_log":true}}}]}});
+        let m = parse_messages(&msgs);
+        assert_eq!(m[0].media, Some(DmMedia { url: "img".into(), width: 640, height: 480, video: false, video_url: None }));
+        assert_eq!((m[0].text.as_deref(), m[0].reactions.clone(), m[0].sender_username.as_str()), (None, vec![("❤".to_owned(), "x".to_owned())], "bob"));
+        assert!(m[1].media.as_ref().is_some_and(|x| x.video && x.url == "still"));
+        assert_eq!((m[2].audio_ms, m[2].snippet.as_str()), (Some(4200), "Voice message"));
+        assert!(m[3].log && !m[0].log);
+
+        let inbox = json!({"data":{"get_slide_mailbox_for_iris_subscription":{"threads_by_folder":{"edges":[{"node":{"id":"t","as_ig_direct_thread":{
+            "is_group":true,"viewer":{"interop_messaging_user_fbid":"me"},
+            "slide_read_receipts":[{"participant_fbid":"me","watermark_timestamp_ms":"99"},{"participant_fbid":"o","watermark_timestamp_ms":"50"}]}}}]}}}});
+        let t = &parse_inbox(&inbox).items[0];
+        assert_eq!((t.is_group, t.seen_by_others_ms), (true, 50));
+    }
+
+    #[test]
+    fn carousel_slides_and_verified() {
+        let m = json!({"id":"1_2","pk":"1","media_type":8,"carousel_media_count":2,"user":{"pk":"9","username":"u","is_verified":true},
+            "carousel_media":[
+                {"image_versions2":{"candidates":[{"url":"a-sq","width":1080,"height":1080},{"url":"a","width":1080,"height":1350}]}},
+                {"image_versions2":{"candidates":[{"url":"b-small","width":320,"height":400},{"url":"b","width":1080,"height":1350}]}}]});
+        let p = parse_post(&m).unwrap();
+        assert!(p.is_verified);
+        assert_eq!(p.slides.iter().map(|i| i.url.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(p.image.as_ref().map(|i| i.url.as_str()), Some("a"));
+        let single = parse_post(&json!({"id":"3","image_versions2":{"candidates":[{"url":"x","width":10,"height":10}]}})).unwrap();
+        assert!(single.slides.is_empty() && !single.is_verified && single.image.is_some());
+    }
+
+    #[test]
+    fn user_lists_parse_in_any_wrapper() {
+        let flat = json!({"data":{"xdt_api__v1__media__likers":{"users":[{"pk":"1","username":"a","full_name":"A","profile_pic_url":"p","is_verified":true,"friendship_status":{"following":true}},{"pk":"2","username":"b"}]}}});
+        let l = parse_user_list(&flat);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0], UserRef { pk: "1".into(), username: "a".into(), full_name: "A".into(), avatar_url: "p".into(), is_verified: true, you_follow: Some(true) });
+        assert_eq!(l[1].you_follow, None, "unknown when the response doesn't say");
+        let edges = json!({"data":{"x":{"count":2,"edges":[{"node":{"id":"7","username":"c"}}],"page_info":{}}}});
+        assert_eq!(parse_user_list(&edges)[0].pk, "7");
+        assert!(parse_user_list(&json!({"data":{"x":{"edges":[]}}})).is_empty());
+    }
+
+    #[test]
+    fn search_keeps_users_in_position_order() {
+        let v = json!({"data":{"xdt_api__v1__fbsearch__topsearch_connection":{"hashtags":[{"position":0,"hashtag":{"name":"h"}}],"users":[
+            {"position":3,"user":{"pk":"2","username":"second"}},{"position":1,"user":{"pk":"1","username":"first","is_verified":true}},{"position":4,"user":{}}]}}});
+        let u = parse_search(&v);
+        assert_eq!(u.iter().map(|x| x.username.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+        assert!(u[0].is_verified);
+    }
+
+    #[test]
+    fn created_comment_and_thread_ids_parse() {
+        let v = json!({"data":{"xig_comment_create":{"comment":{"pk":"c9","text":"nice","created_at":1700,"user":{"id":"5","username":"me","profile_pic_url":"p","is_verified":false}}}}});
+        let c = parse_created_comment(&v).unwrap();
+        assert_eq!((c.id.as_str(), c.text.as_str(), c.user_id.as_str(), c.created_at), ("c9", "nice", "5", 1700));
+        assert!(parse_created_comment(&json!({"data":{"xig_comment_create":null}})).is_none());
+        let inbox = json!({"data":{"get_slide_mailbox_for_iris_subscription":{"threads_by_folder":{"edges":[
+            {"node":{"id":"fb1","as_ig_direct_thread":{"thread_id":"t1"}}},{"node":{"id":"fb2","as_ig_direct_thread":{}}}]}}}});
+        assert_eq!(parse_thread_ids(&inbox), vec![("fb1".to_owned(), "t1".to_owned())]);
+    }
+
+    #[test]
+    fn offline_threading_ids_carry_the_time() {
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let id: u64 = offline_threading_id().parse().unwrap();
+        assert!(id < 1 << 63);
+        assert!((id >> 22).abs_diff(ms) < 5_000);
+    }
+}

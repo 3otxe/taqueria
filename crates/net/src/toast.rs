@@ -1,0 +1,167 @@
+//! Windows notifications for new messages, with an inline "Reply" box.
+//!
+//! Lumen isn't a packaged app, so its notification identity (AUMID) is registered under
+//! `HKCU\Software\Classes\AppUserModelId\Lumen.Desktop` — no Start-menu shortcut needed.
+//! Clicks and replies arrive through the in-process `Activated` event.
+//! shortcut: no COM activator, so a notification clicked from Action Center after Lumen has
+//! quit does nothing; register a `CustomActivator` CLSID if that's ever needed.
+
+use std::sync::{
+    Arc,
+    mpsc::{self, Sender},
+};
+
+use windows::{
+    Data::Xml::Dom::XmlDocument,
+    Foundation::{IPropertyValue, TypedEventHandler},
+    UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager},
+    Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::{
+            Com::{COINIT_MULTITHREADED, CoInitializeEx},
+            Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW},
+        },
+    },
+};
+use windows_core::{HSTRING, IInspectable, Interface};
+
+pub const AUMID: &str = "Lumen.Desktop";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// The notification body was clicked: bring Lumen up on this conversation.
+    Open { tag: String },
+    /// Text typed into the Reply box and sent.
+    Reply { tag: String, text: String },
+}
+
+enum Cmd {
+    Show { tag: String, title: String, body: String },
+}
+
+/// Handle to the notification thread. Cheap to clone.
+#[derive(Clone)]
+pub struct Toasts {
+    tx: Sender<Cmd>,
+}
+
+impl Toasts {
+    /// `on_action` runs on a Windows worker thread; forward it, don't block.
+    pub fn start(on_action: impl Fn(Action) + Send + Sync + 'static) -> Toasts {
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        let on_action: Arc<dyn Fn(Action) + Send + Sync> = Arc::new(on_action);
+        std::thread::Builder::new()
+            .name("toasts".into())
+            .spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
+                register_aumid();
+                let notifier = match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID)) {
+                    Ok(n) => n,
+                    Err(e) => return eprintln!("[toast] no notifier: {e}"),
+                };
+                // Activated only fires while the ToastNotification object is alive; keep recent ones.
+                let mut alive: Vec<ToastNotification> = Vec::new();
+                while let Ok(Cmd::Show { tag, title, body }) = rx.recv() {
+                    let shown = (|| -> windows_core::Result<ToastNotification> {
+                        let doc = XmlDocument::new()?;
+                        doc.LoadXml(&HSTRING::from(toast_xml(&title, &body)))?;
+                        let toast = ToastNotification::CreateToastNotification(&doc)?;
+                        // Same conversation: replace the previous notification instead of stacking.
+                        toast.SetTag(&HSTRING::from(tag.chars().take(64).collect::<String>()))?;
+                        let (cb, tag2) = (on_action.clone(), tag.clone());
+                        toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, args| {
+                            if let Some(a) = args.as_ref().and_then(|a| a.cast::<ToastActivatedEventArgs>().ok()) {
+                                cb(activation(&a, &tag2));
+                            }
+                            Ok(())
+                        }))?;
+                        notifier.Show(&toast)?;
+                        Ok(toast)
+                    })();
+                    match shown {
+                        Ok(t) => {
+                            alive.push(t);
+                            if alive.len() > 32 {
+                                alive.remove(0);
+                            }
+                        }
+                        Err(e) => eprintln!("[toast] show: {e}"),
+                    }
+                }
+            })
+            .expect("spawn toasts thread");
+        Toasts { tx }
+    }
+
+    /// Show (or replace, per `tag`) a message notification with a Reply box.
+    pub fn show(&self, tag: &str, title: &str, body: &str) {
+        let _ = self.tx.send(Cmd::Show { tag: tag.into(), title: title.into(), body: body.into() });
+    }
+}
+
+fn activation(a: &ToastActivatedEventArgs, tag: &str) -> Action {
+    let reply = (|| -> windows_core::Result<String> {
+        let v = a.UserInput()?.Lookup(&HSTRING::from("reply"))?;
+        Ok(v.cast::<IPropertyValue>()?.GetString()?.to_string())
+    })()
+    .unwrap_or_default();
+    let is_reply = a.Arguments().map(|s| s == "reply").unwrap_or(false);
+    if is_reply && !reply.trim().is_empty() { Action::Reply { tag: tag.into(), text: reply.trim().into() } } else { Action::Open { tag: tag.into() } }
+}
+
+/// Register Lumen's notification identity (display name + icon) for this user. Idempotent.
+fn register_aumid() {
+    let key = HSTRING::from(format!(r"Software\Classes\AppUserModelId\{AUMID}"));
+    let set = |name: &str, value: &str| {
+        let wide: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+        let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from(name), REG_SZ.0, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32) };
+        if r != ERROR_SUCCESS {
+            eprintln!("[toast] registry {name}: {r:?}");
+        }
+    };
+    set("DisplayName", "Lumen");
+    if let Some(icon) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("lumen.png"))).filter(|p| p.exists()) {
+        set("IconUri", &icon.to_string_lossy());
+    }
+}
+
+/// Toast XML; the sender name and message text come from other people, so they're escaped.
+fn toast_xml(title: &str, body: &str) -> String {
+    format!(
+        r#"<toast launch="open"><visual><binding template="ToastGeneric"><text hint-maxLines="1">{}</text><text>{}</text></binding></visual><actions><input id="reply" type="text" placeHolderContent="Reply…"/><action content="Send" arguments="reply" hint-inputId="reply" activationType="foreground"/></actions><audio src="ms-winsoundevent:Notification.IM"/></toast>"#,
+        escape(title),
+        escape(body)
+    )
+}
+
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            // XML 1.0 forbids most control characters; LoadXml would reject the whole toast.
+            c if (c as u32) < 0x20 && !matches!(c, '\n' | '\t') => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_escapes_untrusted_text() {
+        let x = toast_xml("a<b>", "x\"&'</text><action/>\u{1}");
+        assert!(x.contains("a&lt;b&gt;"));
+        assert!(x.contains("x&quot;&amp;&apos;&lt;/text&gt;&lt;action/&gt;</text>"));
+        assert_eq!(x.matches("<action ").count(), 1);
+    }
+}

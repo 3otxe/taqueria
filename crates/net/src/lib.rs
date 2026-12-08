@@ -1,0 +1,208 @@
+//! Lumen's network layer. A hidden WebView2 page sits on `https://www.instagram.com/robots.txt`
+//! (a few bytes, Instagram's own origin) and runs same-origin `fetch()` calls with the user's own
+//! session cookies. Instagram's web app is never loaded, which keeps WebView2 slim. Login happens
+//! once, on Instagram's real login page, in a window WebView2 shows only when there is no session.
+//!
+//! Everything WebView2 touches lives on one STA thread (`host`); this module is the thread-safe
+//! handle the app talks to.
+
+pub mod api;
+pub mod capture;
+pub mod cdn;
+pub mod docids;
+pub mod emoji;
+pub mod media;
+mod host;
+pub mod session;
+pub mod toast;
+pub mod watch;
+
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender},
+};
+
+pub use host::BRIDGE_JS;
+
+/// The web client's app id, from Instagram's own page config (`"X-IG-App-ID":"936619743392459"`
+/// in the captured index.html). Instagram's JS isn't loaded on the idle page, so we send it ourselves.
+pub const IG_APP_ID: &str = "936619743392459";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+}
+
+impl Method {
+    fn as_str(self) -> &'static str {
+        match self {
+            Method::Get => "GET",
+            Method::Post => "POST",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Response {
+    /// HTTP status; 0 when the fetch itself failed (offline, CORS, aborted).
+    pub status: u16,
+    pub body: String,
+}
+
+/// Session and lifecycle notifications, delivered on the WebView2 thread; forward them, don't block.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// WebView2 is up and idle on the slim page.
+    Ready { user_id: Option<String> },
+    /// The login window is showing; the user signs in on Instagram's own page.
+    LoginShown,
+    /// A session cookie appeared after login; the window is hidden again.
+    LoggedIn { user_id: String },
+    /// The user closed the login window without signing in.
+    LoginClosed,
+    /// WebView2 couldn't start (runtime missing, profile locked…). The string is for logs.
+    Failed(String),
+}
+
+pub(crate) enum Command {
+    Request { method: Method, path: String, body: Option<String>, headers: Vec<(String, String)>, reply: Sender<Result<Response, String>> },
+    ShowLogin,
+    Shutdown,
+}
+
+/// Handle to the WebView2 thread. Cheap to clone; dropping the last one does not stop the thread,
+/// call [`Net::shutdown`].
+#[derive(Clone)]
+pub struct Net {
+    tx: Sender<Command>,
+    thread_id: u32,
+}
+
+impl Net {
+    /// Start WebView2 on its own thread with a persistent profile in `profile_dir`.
+    pub fn start(profile_dir: PathBuf, on_event: impl Fn(Event) + Send + 'static) -> Net {
+        let (tx, rx) = mpsc::channel();
+        let (id_tx, id_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("webview2".into())
+            .spawn(move || host::run(profile_dir, rx, id_tx, Box::new(on_event)))
+            .expect("spawn webview2 thread");
+        let thread_id = id_rx.recv().expect("webview2 thread id");
+        Net { tx, thread_id }
+    }
+
+    /// Default profile folder: `%LOCALAPPDATA%\Lumen\WebView2`.
+    pub fn default_profile_dir() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        base.join("Lumen").join("WebView2")
+    }
+
+    /// Same-origin request to `path` (must start with `/`). Blocks only the caller of `recv()`.
+    pub fn request(&self, method: Method, path: &str, body: Option<String>, headers: &[(&str, &str)]) -> Receiver<Result<Response, String>> {
+        let (reply, rx) = mpsc::channel();
+        // Trust boundary: the session cookies must only ever go to instagram.com itself.
+        if !is_same_origin_path(path) {
+            let _ = reply.send(Err(format!("refusing non-same-origin path {path:?}")));
+            return rx;
+        }
+        let headers = headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        self.send(Command::Request { method, path: path.into(), body, headers, reply });
+        rx
+    }
+
+    /// GET an Instagram web API path with the headers Instagram's own web client sends.
+    pub fn api_get(&self, path: &str) -> Receiver<Result<Response, String>> {
+        self.request(Method::Get, path, None, &[("x-ig-app-id", IG_APP_ID)])
+    }
+
+    /// Show Instagram's own login page in a small window; it hides itself once a session exists.
+    pub fn show_login(&self) {
+        self.send(Command::ShowLogin);
+    }
+
+    pub fn shutdown(&self) {
+        self.send(Command::Shutdown);
+    }
+
+    fn send(&self, cmd: Command) {
+        if self.tx.send(cmd).is_ok() {
+            host::wake(self.thread_id);
+        }
+    }
+}
+
+/// Seconds to add to UTC for local wall-clock time (Windows time zone, DST included).
+pub fn local_utc_offset() -> i64 {
+    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut tz = TIME_ZONE_INFORMATION::default();
+    // 2 = TIME_ZONE_ID_DAYLIGHT; 0/1 = no DST / standard time; 0xFFFFFFFF = failure.
+    let id = unsafe { GetTimeZoneInformation(&mut tz) };
+    let bias = match id {
+        2 => tz.Bias + tz.DaylightBias,
+        0 | 1 => tz.Bias + tz.StandardBias,
+        _ => 0,
+    };
+    // Windows bias is UTC − local, in minutes.
+    -(bias as i64) * 60
+}
+
+/// Standard base64 (multipart uploads go to the page as text).
+pub fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// `/api/...` yes; `//evil.com`, `https://…`, `\\host` or empty no.
+fn is_same_origin_path(path: &str) -> bool {
+    path.starts_with('/') && !path.starts_with("//") && !path.starts_with("/\\") && !path.contains(['\r', '\n'])
+}
+
+/// The JS call that performs request `id`; arguments are JSON-encoded so nothing can break out.
+pub(crate) fn fetch_script(id: u64, method: Method, path: &str, body: Option<&str>, headers: &[(String, String)]) -> String {
+    let headers: serde_json::Map<String, serde_json::Value> = headers.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
+    format!(
+        "window.__lumen && window.__lumen.fetch({id}, {}, {}, {}, {});",
+        serde_json::to_string(method.as_str()).unwrap(),
+        serde_json::to_string(path).unwrap(),
+        serde_json::to_string(&body).unwrap(),
+        serde_json::Value::Object(headers),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64(&[0xFF, 0xEE, 0x01]), "/+4B");
+    }
+
+    #[test]
+    fn only_same_origin_paths_pass() {
+        assert!(is_same_origin_path("/api/v1/direct_v2/inbox/"));
+        assert!(is_same_origin_path("/graphql/query"));
+        for bad in ["", "api/v1", "//evil.com/x", "/\\evil.com", "https://evil.com/", "/a\r\nb"] {
+            assert!(!is_same_origin_path(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn script_escapes_every_argument() {
+        let s = fetch_script(7, Method::Post, "/x\");alert(1);//", Some("a\"b"), &[("x-h".into(), "v\"".into())]);
+        assert_eq!(s, r#"window.__lumen && window.__lumen.fetch(7, "POST", "/x\");alert(1);//", "a\"b", {"x-h":"v\""});"#);
+    }
+}

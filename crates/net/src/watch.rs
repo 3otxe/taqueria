@@ -1,0 +1,241 @@
+//! New-message delivery by polling. Instagram's web realtime stream is
+//! a binary protocol decoded by its own WASM, which the slim page can't run; polling keeps WebView2
+//! at ~70 MB. Swap this for a push source later without touching callers: they only see `Update`s.
+//!
+//! - focused: inbox every `inbox_every`, the open thread every `thread_every`
+//! - unfocused or minimized: the inbox only, every `background_every` (new-message notifications)
+//! - `poke()` (open a thread, after sending, on refocus): check now
+//! - errors back off ×2 up to `max_backoff`; unchanged results are not re-sent
+
+use std::{
+    sync::mpsc::{self, RecvTimeoutError, Sender},
+    time::{Duration, Instant},
+};
+
+use crate::api::{DirectMessage, InboxThread, Page};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Update {
+    Inbox(Page<InboxThread>),
+    Thread { id: String, messages: Vec<DirectMessage> },
+    /// A check failed; the next one is pushed back. The string is for logs.
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    pub inbox_every: Duration,
+    pub thread_every: Duration,
+    /// Inbox interval while Lumen isn't focused.
+    pub background_every: Duration,
+    pub max_backoff: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing { inbox_every: Duration::from_secs(20), thread_every: Duration::from_secs(10), background_every: Duration::from_secs(30), max_backoff: Duration::from_secs(300) }
+    }
+}
+
+enum Ctl {
+    Focused(bool),
+    Thread(Option<String>),
+    Poke,
+    Stop,
+}
+
+/// Handle to the polling thread. Dropping it stops the thread.
+pub struct Watch {
+    tx: Sender<Ctl>,
+}
+
+impl Watch {
+    /// `inbox` / `thread` do the fetching (blocking); `on_update` receives changes on the watch thread.
+    pub fn start<I, T, U>(timing: Timing, inbox: I, thread: T, on_update: U) -> Watch
+    where
+        I: Fn() -> Result<Page<InboxThread>, String> + Send + 'static,
+        T: Fn(&str) -> Result<Vec<DirectMessage>, String> + Send + 'static,
+        U: Fn(Update) + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("dm-watch".into())
+            .spawn(move || {
+                let mut focused = false;
+                let mut open: Option<String> = None;
+                let (mut last_inbox, mut last_thread) = (None, None);
+                // Starts unfocused: the first background check waits a full interval (the app loads the inbox itself).
+                let (mut next_inbox, mut next_thread) = (Instant::now() + timing.background_every, Instant::now());
+                let mut backoff = Duration::ZERO;
+                loop {
+                    // Unfocused: only the (slower) inbox timer runs.
+                    let due = if focused && open.is_some() { next_inbox.min(next_thread) } else { next_inbox };
+                    let msg = rx.recv_timeout(due.saturating_duration_since(Instant::now()));
+                    match msg {
+                        Ok(Ctl::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+                        Ok(Ctl::Focused(f)) => {
+                            // Refocusing counts as a poke.
+                            if f && !focused {
+                                next_inbox = Instant::now();
+                                next_thread = Instant::now();
+                            } else if !f && focused {
+                                next_inbox = Instant::now() + timing.background_every;
+                            }
+                            focused = f;
+                            continue;
+                        }
+                        Ok(Ctl::Thread(t)) => {
+                            if t != open {
+                                last_thread = None;
+                                next_thread = Instant::now();
+                            }
+                            open = t;
+                            continue;
+                        }
+                        Ok(Ctl::Poke) => {
+                            next_inbox = Instant::now();
+                            next_thread = Instant::now();
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    let now = Instant::now();
+                    let mut failed = None;
+                    if now >= next_inbox {
+                        match inbox() {
+                            Ok(p) => {
+                                if last_inbox.as_ref() != Some(&p) {
+                                    last_inbox = Some(p.clone());
+                                    on_update(Update::Inbox(p));
+                                }
+                                next_inbox = now + if focused { timing.inbox_every } else { timing.background_every };
+                            }
+                            Err(e) => failed = Some(e),
+                        }
+                    }
+                    if let Some(id) = open.clone().filter(|_| focused && failed.is_none() && now >= next_thread) {
+                        match thread(&id) {
+                            Ok(m) => {
+                                if last_thread.as_ref() != Some(&m) {
+                                    last_thread = Some(m.clone());
+                                    on_update(Update::Thread { id, messages: m });
+                                }
+                                next_thread = now + timing.thread_every;
+                            }
+                            Err(e) => failed = Some(e),
+                        }
+                    }
+                    match failed {
+                        None => backoff = Duration::ZERO,
+                        Some(e) => {
+                            backoff = (backoff * 2).max(timing.thread_every.min(timing.inbox_every)).min(timing.max_backoff);
+                            next_inbox = now + backoff;
+                            next_thread = now + backoff;
+                            on_update(Update::Error(e));
+                        }
+                    }
+                }
+            })
+            .expect("spawn dm-watch thread");
+        Watch { tx }
+    }
+
+    /// Focused: full speed. Unfocused: inbox only, every `background_every`.
+    pub fn set_focused(&self, focused: bool) {
+        let _ = self.tx.send(Ctl::Focused(focused));
+    }
+
+    /// The thread on screen (its `InboxThread::id`), or `None` when no thread is open.
+    pub fn set_thread(&self, id: Option<String>) {
+        let _ = self.tx.send(Ctl::Thread(id));
+    }
+
+    /// Check right now (thread opened, message sent).
+    pub fn poke(&self) {
+        let _ = self.tx.send(Ctl::Poke);
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Ctl::Stop);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+
+    const T: Timing = Timing { inbox_every: Duration::from_millis(60), thread_every: Duration::from_millis(30), background_every: Duration::from_millis(1000), max_backoff: Duration::from_millis(200) };
+
+    fn thread_(n: usize) -> InboxThread {
+        InboxThread { id: "t".into(), thread_key: "k".into(), title: String::new(), usernames: vec![], avatar_urls: vec![], user_ids: vec![], last_activity_ms: n as i64, unread: false, muted: false, viewer_fbid: String::new(), last_message: None, is_group: false, seen_by_others_ms: 0 }
+    }
+
+    fn page(n: usize) -> Page<InboxThread> {
+        Page { items: vec![thread_(n)], next_cursor: None }
+    }
+
+    #[test]
+    fn slow_until_focused_then_polls_and_dedups() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let (c, u) = (calls.clone(), updates.clone());
+        let w = Watch::start(T, move || { c.fetch_add(1, Ordering::SeqCst); Ok(page(1)) }, |_| Ok(vec![]), move |x| u.lock().unwrap().push(x));
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "background pace while unfocused");
+
+        w.set_focused(true);
+        std::thread::sleep(Duration::from_millis(200));
+        let n = calls.load(Ordering::SeqCst);
+        assert!((3..=6).contains(&n), "polls on its interval, got {n}");
+        assert_eq!(updates.lock().unwrap().len(), 1, "an unchanged inbox is sent once");
+
+        w.set_focused(false);
+        std::thread::sleep(Duration::from_millis(30));
+        let paused = calls.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(calls.load(Ordering::SeqCst), paused, "slows to the background pace when unfocused");
+    }
+
+    #[test]
+    fn poke_checks_immediately() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let slow = Timing { inbox_every: Duration::from_secs(60), ..T };
+        let w = Watch::start(slow, move || Ok(page(c.fetch_add(1, Ordering::SeqCst))), |_| Ok(vec![]), |_| {});
+        w.set_focused(true);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        w.poke();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn open_thread_polls_faster_and_errors_back_off() {
+        let thread_calls = Arc::new(AtomicUsize::new(0));
+        let inbox_calls = Arc::new(AtomicUsize::new(0));
+        let (tc, ic) = (thread_calls.clone(), inbox_calls.clone());
+        let w = Watch::start(T, move || { ic.fetch_add(1, Ordering::SeqCst); Ok(page(0)) }, move |_| { tc.fetch_add(1, Ordering::SeqCst); Ok(vec![]) }, |_| {});
+        w.set_thread(Some("t".into()));
+        w.set_focused(true);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(thread_calls.load(Ordering::SeqCst) > inbox_calls.load(Ordering::SeqCst), "thread polls more often");
+        drop(w);
+
+        let errs = Arc::new(AtomicUsize::new(0));
+        let e = errs.clone();
+        let w = Watch::start(T, || Err("offline".into()), |_| Ok(vec![]), move |x| if matches!(x, Update::Error(_)) { e.fetch_add(1, Ordering::SeqCst); });
+        w.set_focused(true);
+        std::thread::sleep(Duration::from_millis(400));
+        // Without backoff a 60 ms interval would fail ~7 times in 400 ms; doubling from 30 ms allows ~4.
+        let n = errs.load(Ordering::SeqCst);
+        assert!((2..=5).contains(&n), "backs off on errors, got {n}");
+    }
+}

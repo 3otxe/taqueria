@@ -1,0 +1,612 @@
+//! Debug aid: prints the key structure (names only, never values) of one operation's response.
+//!
+//!     cargo run --release -p net --example shape -- inbox
+
+use std::sync::mpsc;
+
+use net::{Event, Net, api::Client};
+use serde_json::Value;
+
+fn main() {
+    let which = std::env::args().nth(1).unwrap_or_else(|| "inbox".into());
+    let (tx, rx) = mpsc::channel();
+    let net = Net::start(Net::default_profile_dir(), move |e| {
+        let _ = tx.send(e);
+    });
+    if !matches!(rx.recv(), Ok(Event::Ready { user_id: Some(_) })) {
+        println!("not signed in");
+        return;
+    }
+    let c = Client::new(net.clone());
+    let v = match which.as_str() {
+        "inbox" => c.inbox_raw(),
+        "activity" => c.activity_raw(),
+        "suggested" => c.suggested_raw(5),
+        // Field names / __typename values only (no content): which kinds of DM nodes exist.
+        "msg-shape" => c.inbox().map(|p| {
+            fn keys(v: &Value, path: &str, depth: usize, out: &mut std::collections::BTreeSet<String>) {
+                if let Value::Object(m) = v {
+                    for (k, x) in m {
+                        if x.is_null() || x == &Value::Bool(false) || x.as_array().is_some_and(|a| a.is_empty()) { continue; }
+                        let here = format!("{path}.{k}");
+                        if k == "__typename" || k == "content_type" || k == "message_type" || k == "xma_layout_type" || k == "media_type" || k == "item_type" {
+                            out.insert(format!("{here}={}", x.as_str().map(str::to_owned).unwrap_or_else(|| x.to_string())));
+                        } else {
+                            out.insert(here.clone());
+                        }
+                        if depth > 0 { keys(x, &here, depth - 1, out); }
+                        if let Some(first) = x.as_array().and_then(|a| a.first()) { if depth > 0 { keys(first, &format!("{here}[]"), depth - 1, out); } }
+                    }
+                }
+            }
+            let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+            let mut all: std::collections::BTreeSet<String> = Default::default();
+            for t in p.items.iter().take(15) {
+                let Ok(v) = c.call(net::api::THREAD_MESSAGES, &serde_json::json!({ "id": t.id, "first": 40, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 })) else { continue };
+                fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+                    match v { Value::Object(m) => m.get(key).or_else(|| m.values().find_map(|x| find(x, key))), Value::Array(a) => a.iter().find_map(|x| find(x, key)), _ => None }
+                }
+                for e in find(&v, "slide_messages").and_then(|c| c["edges"].as_array()).into_iter().flatten() {
+                    let mut k = std::collections::BTreeSet::new();
+                    keys(&e["node"], "", 4, &mut k);
+                    let sig: Vec<&String> = k.iter().filter(|x| x.contains('=')).collect();
+                    *kinds.entry(format!("{sig:?}")).or_default() += 1;
+                    all.extend(k);
+                }
+            }
+            for (k, n) in &kinds { println!("{n:>4}  {k}"); }
+            println!("--- all fields");
+            for k in &all { println!("{k}"); }
+            Value::Null
+        }),
+        // Counts only (no text): duplicate message ids / timestamps and sender matching, per thread.
+        "msg-dups" => c.inbox().map(|p| {
+            let rows: Vec<_> = p.items.iter().take(5).map(|t| {
+                let m = c.messages(&t.id, 40).unwrap_or_default();
+                let ids: std::collections::HashSet<_> = m.iter().map(|x| x.id.clone()).collect();
+                let keys: std::collections::HashSet<_> = m.iter().map(|x| (x.sender_fbid.clone(), x.timestamp_ms, x.text.clone())).collect();
+                serde_json::json!({ "total": m.len(), "unique_ids": ids.len(), "unique_sender_time_text": keys.len(), "mine": m.iter().filter(|x| x.sender_fbid == t.viewer_fbid).count(), "viewer_set": !t.viewer_fbid.is_empty() })
+            }).collect();
+            println!("{}", serde_json::json!(rows)); Value::Null
+        }),
+        // Errors of each read path, to spot stale query ids (no values printed).
+        "health" => c.feed(None).map(|p| {
+            let post = p.items.iter().find(|x| x.comment_count > 0).or(p.items.first()).cloned();
+            let comments = post.as_ref().map(|x| c.comments(&x.pk).map(|v| format!("{} (post says {})", v.len(), x.comment_count)));
+            let author = post.as_ref().map(|x| x.username.clone()).unwrap_or_default();
+            let report = serde_json::json!({
+                "feed_posts": p.items.len(),
+                "comments": format!("{comments:?}"),
+                "user_posts": format!("{:?}", c.user_posts(&author, None).map(|pg| pg.items.len())),
+                "profile": format!("{:?}", post.as_ref().map(|x| c.profile(&x.user_id).map(|pr| pr.posts))),
+                "story_tray": format!("{:?}", c.story_tray().map(|t| t.len())),
+                "suggested": format!("{:?}", c.suggested(5).map(|t| t.len())),
+                "activity": format!("{:?}", c.activity().map(|t| t.len())),
+            });
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            serde_json::Value::Null
+        }),
+        // Which queries a page preloads (names + doc ids only).
+        "preloads" => {
+            let path = std::env::args().nth(2).unwrap_or_else(|| "/".into());
+            match c.net().request(net::Method::Get, &path, None, &[("accept", "text/html")]).recv() {
+                Ok(Ok(r)) => {
+                    let mut seen = std::collections::BTreeSet::new();
+                    for part in r.body.split("\"preloaderID\":\"adp_").skip(1) {
+                        let name = part.split("RelayPreloader_").next().unwrap_or("");
+                        let id = part.split("\"queryID\":\"").nth(1).and_then(|x| x.split('"').next()).unwrap_or("");
+                        if seen.insert(name.to_owned()) {
+                            println!("{name} {id}");
+                        }
+                    }
+                    println!("HTTP {} ({} bytes)", r.status, r.body.len());
+                    Ok(serde_json::Value::Null)
+                }
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("network thread gone".into()),
+            }
+        }
+        // Provided-variable names/booleans the live page preloads the feed with (no other values).
+        "feed-flags" => c.tokens().map(|t| {
+            if let Some((doc, v)) = t.preloaded("PolarisFeedTimelineRootV2Query") {
+                println!("doc {doc}");
+                for (k, x) in v.as_object().into_iter().flatten().filter(|(k, _)| k.starts_with("__relay")) {
+                    println!("{k} = {x}");
+                }
+            }
+            serde_json::Value::Null
+        }),
+        // Which provided-variable value makes 9mice's posts load (read-only, one request per flip).
+        "flag-probe" => {
+            let flags = ["PolarisMultiCaptionCarouselEnabled", "PolarisProductTagIndicatorEnabled", "PolarisReelsRecoDebugOverlayEnabled", "PolarisSEOIsCrawler", "PolarisShortDramaEnabled", "PolarisThreadsStyleCommentsEnabled"];
+            let base = [true, false, false, false, true, false];
+            let vars = |flip: Option<usize>| {
+                let mut v = serde_json::json!({
+                    "data": { "count": 12, "include_reel_media_seen_timestamp": true, "include_relationship_info": true, "latest_besties_reel_media": true, "latest_reel_media": true },
+                    "username": "9mice",
+                });
+                for (i, f) in flags.iter().enumerate() {
+                    v[format!("__relay_internal__pv__{f}relayprovider")] = (base[i] ^ (flip == Some(i))).into();
+                }
+                v
+            };
+            for flip in std::iter::once(None).chain((0..flags.len()).map(Some)) {
+                let r = c.call(net::api::PROFILE_POSTS, &vars(flip));
+                println!("{:<40} {}", flip.map_or("baseline", |i| flags[i]), match r { Ok(_) => "OK".to_owned(), Err(e) => e.chars().take(60).collect() });
+            }
+            Ok(serde_json::Value::Null)
+        }
+        // Find current doc ids for our operations in the JS bundles the live pages link to.
+        // Which page's bundles carry an operation's $Parameters, and which provided variables it lists.
+        // Args: <op> <page path>…  (Instagram's public JS only; prints variable names.)
+        "find-params" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let op = args[0].clone();
+            for path in &args[1..] {
+                let Ok(Ok(r)) = c.net().request(net::Method::Get, path, None, &[("accept", "text/html")]).recv() else { continue };
+                let urls = net::docids::bundle_urls(&r.body);
+                let mut hit = None;
+                for u in &urls {
+                    if let Ok(bytes) = net::cdn::get(u) {
+                        let text = String::from_utf8_lossy(&bytes);
+                        for (j, _) in text.match_indices(op.as_str()) {
+                            let start = text[..j].rfind("__d(\"").unwrap_or(0);
+                            let module: String = text[start + 5..].chars().take_while(|ch| *ch != '"').collect();
+                            let end = text[j..].find("__d(\"").map_or(text.len(), |e| j + e);
+                            let pv: std::collections::BTreeSet<&str> = text[start..end].split("__relay_internal__pv__").skip(1).filter_map(|x| x.split("relayprovider").next()).collect();
+                            println!("  {module}  pv={pv:?}");
+                        }
+                        if let Some(i) = text.find(&format!("__d(\"{op}$Parameters\"")) {
+                            let end = text[i + 4..].find("__d(\"").map_or(text.len(), |e| i + 4 + e);
+                            let mut names: Vec<String> = text[i..end].split("__relay_internal__pv__").skip(1).filter_map(|x| x.split("relayprovider").next()).map(str::to_owned).collect();
+                            names.dedup();
+                            hit = Some(names);
+                            break;
+                        }
+                    }
+                }
+                println!("{path}: {} bundles, params: {hit:?}", urls.len());
+            }
+            Ok(serde_json::Value::Null)
+        }
+        // Field names (and string-or-not) of the inbox's newest-message nodes; no values.
+        "inbox-node" => c.inbox_raw().map(|v| {
+            let e = &v["data"]["get_slide_mailbox_for_iris_subscription"]["threads_by_folder"]["edges"][0]["node"]["as_ig_direct_thread"]["slide_messages"]["edges"][0]["node"];
+            for (k, x) in e.as_object().into_iter().flatten() {
+                let kind = match x { Value::Null => "null", Value::String(_) => "str", Value::Number(_) => "num", Value::Bool(_) => "bool", Value::Array(_) => "arr", Value::Object(_) => "obj" };
+                println!("{k}: {kind}");
+            }
+            Value::Null
+        }),
+        // Relay operations and REST paths in a page's bundles whose name contains any of the words.
+        // Args: <page path> <word>…  (Instagram's public JS only.)
+        "list-ops" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let Ok(Ok(r)) = c.net().request(net::Method::Get, &args[0], None, &[("accept", "text/html")]).recv() else { return };
+            let words: Vec<String> = args[1..].iter().map(|w| w.to_lowercase()).collect();
+            let mut found = std::collections::BTreeSet::new();
+            for u in net::docids::bundle_urls(&r.body) {
+                let Ok(bytes) = net::cdn::get(&u) else { continue };
+                let text = String::from_utf8_lossy(&bytes);
+                for part in text.split("__d(\"").skip(1) {
+                    let name: String = part.chars().take_while(|ch| *ch != '"').collect();
+                    if let Some(op) = name.strip_suffix("_instagramRelayOperation") {
+                        if words.iter().any(|w| op.to_lowercase().contains(w.as_str())) {
+                            let id: String = part.split("exports=\"").nth(1).map(|x| x.chars().take_while(|ch| ch.is_ascii_digit()).collect()).unwrap_or_default();
+                            found.insert(format!("op   {op} {id}"));
+                        }
+                    }
+                }
+                for part in text.split("\"/api/v1/").skip(1) {
+                    let path: String = part.chars().take_while(|ch| *ch != '"').collect();
+                    if path.len() < 120 && words.iter().any(|w| path.to_lowercase().contains(w.as_str())) {
+                        found.insert(format!("rest /api/v1/{path}"));
+                    }
+                }
+            }
+            for f in &found { println!("{f}"); }
+            Ok(serde_json::Value::Null)
+        }
+        // GET a read-only REST path; prints status and the response's shape (no values).
+        "rest-shape" => {
+            let path = std::env::args().nth(2).unwrap_or_default();
+            match c.net().api_get(&path).recv() {
+                Ok(Ok(r)) => {
+                    println!("HTTP {}", r.status);
+                    serde_json::from_str::<Value>(&r.body).map_err(|_| format!("non-JSON ({} bytes)", r.body.len()))
+                }
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("network thread gone".into()),
+            }
+        }
+        // Print an operation's `.graphql` module (Instagram's public JS), trimmed. Args: <page> <op>
+        "op-module" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let Ok(Ok(r)) = c.net().request(net::Method::Get, &args[0], None, &[("accept", "text/html")]).recv() else { return };
+            for u in net::docids::bundle_urls(&r.body) {
+                let Ok(bytes) = net::cdn::get(&u) else { continue };
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(i) = text.find(&format!("__d(\"{}.graphql\"", args[1])) {
+                    let end = text[i + 4..].find("__d(\"").map_or(text.len(), |e| i + 4 + e);
+                    println!("{}", &text[i..end.min(i + 3500)]);
+                    break;
+                }
+            }
+            Ok(serde_json::Value::Null)
+        }
+        // Notes tray probe: item counts and field names only.
+        "notes-probe" => c.inbox().map(|p| {
+            let op: net::api::Op = ("PolarisProfileNoteBubbleQuery", "29225111580494134", false);
+            let partner = p.items.iter().find_map(|t| t.user_ids.first().cloned()).unwrap_or_default();
+            for (label, uid) in [("null", Value::Null), ("me", Value::String("80949865098".into())), ("partner", Value::String(partner))] {
+                match c.call(op, &serde_json::json!({ "user_id": uid })) {
+                    Ok(v) => {
+                        let items = v["data"]["xdt_get_inbox_tray_items"]["inbox_tray_items"].as_array().cloned().unwrap_or_default();
+                        let with_note = items.iter().filter(|i| !i["note_dict"].is_null()).count();
+                        println!("{label}: {} items, {with_note} with note_dict, errors={}", items.len(), v["errors"].is_array());
+                        if let Some(i) = items.iter().find(|i| !i["note_dict"].is_null()) {
+                            print_shape(&i["note_dict"], 2, 2);
+                        }
+                    }
+                    Err(e) => println!("{label}: {e}"),
+                }
+            }
+            Value::Null
+        }),
+        // Variables (LocalArgument names), provided variables and root fields of operations. Args: <page> <op>…
+        "op-vars" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let Ok(Ok(r)) = c.net().request(net::Method::Get, &args[0], None, &[("accept", "text/html")]).recv() else { return };
+            let mut left: Vec<String> = args[1..].to_vec();
+            for u in net::docids::bundle_urls(&r.body) {
+                if left.is_empty() { break; }
+                let Ok(bytes) = net::cdn::get(&u) else { continue };
+                let text = String::from_utf8_lossy(&bytes);
+                left.retain(|op| {
+                    let Some(i) = text.find(&format!("__d(\"{op}.graphql\"")) else { return true };
+                    let end = text[i + 4..].find("__d(\"").map_or(text.len(), |e| i + 4 + e);
+                    let m = &text[i..end];
+                    let mut vars: Vec<&str> = m.split("kind:\"LocalArgument\",name:\"").skip(1).filter_map(|x| x.split('"').next()).collect();
+                    vars.sort(); vars.dedup();
+                    let pv: std::collections::BTreeSet<&str> = m.split("__relay_internal__pv__").skip(1).filter_map(|x| x.split("relayprovider").next()).collect();
+                    let op_part = m.split("operation:{").nth(1).unwrap_or("");
+                    let roots: Vec<&str> = op_part.split("kind:\"LinkedField\",name:\"").skip(1).filter_map(|x| x.split('"').next()).take(4).collect();
+                    let doc: String = text.split(&format!("__d(\"{op}_instagramRelayOperation\"")).nth(1).and_then(|x| x.split("exports=\"").nth(1)).map(|x| x.chars().take_while(|c| c.is_ascii_digit()).collect()).unwrap_or_default();
+                    println!("{op} doc={doc}
+  vars={vars:?}
+  pv={pv:?}
+  roots={roots:?}");
+                    false
+                });
+            }
+            for op in left { println!("{op}: not in these bundles"); }
+            Ok(serde_json::Value::Null)
+        }
+        // Print modules whose name is given (Instagram's public JS), each trimmed to 2500 chars. Args: <page> <module>…
+        "module" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let Ok(Ok(r)) = c.net().request(net::Method::Get, &args[0], None, &[("accept", "text/html")]).recv() else { return };
+            let mut left: Vec<String> = args[1..].to_vec();
+            for u in net::docids::bundle_urls(&r.body) {
+                if left.is_empty() { break; }
+                let Ok(bytes) = net::cdn::get(&u) else { continue };
+                let text = String::from_utf8_lossy(&bytes);
+                left.retain(|name| {
+                    let Some(i) = text.find(&format!("__d(\"{name}\"")) else { return true };
+                    let end = text[i + 4..].find("__d(\"").map_or(text.len(), |e| i + 4 + e);
+                    let m: String = text[i..end].chars().take(std::env::var("MODLEN").ok().and_then(|v| v.parse().ok()).unwrap_or(2500)).collect();
+                    println!("===== {name}
+{m}
+");
+                    false
+                });
+            }
+            for name in left { println!("===== {name}: not found"); }
+            Ok(serde_json::Value::Null)
+        }
+        // Run one read-only query and print its shape. Args: <op name> <doc id> <variables JSON>
+        "call-shape" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let (name, doc): (&'static str, &'static str) = (Box::leak(args[0].clone().into_boxed_str()), Box::leak(args[1].clone().into_boxed_str()));
+            assert!(name.ends_with("Query"), "queries only");
+            let vars: Value = serde_json::from_str(&args[2]).expect("variables JSON");
+            c.call((name, doc, false), &vars)
+        }
+        // Counts only: activity rows with a follow button, and how many carry a user id.
+        "activity-ids" => c.activity().map(|rows| {
+            let follow: Vec<_> = rows.iter().filter(|r| r.following.is_some()).collect();
+            println!("rows {}  follow-rows {}  follow-rows-with-id {}", rows.len(), follow.len(), follow.iter().filter(|r| !r.user_id.is_empty()).count());
+            Value::Null
+        }),
+        // Per non-text DM kind: field names of `content` (2 levels) and URL hosts. No values.
+        "dm-kinds" => c.inbox().map(|p| {
+            fn keys(v: &Value, path: &str, depth: usize, out: &mut std::collections::BTreeSet<String>) {
+                if let Value::Object(m) = v {
+                    for (k, x) in m {
+                        if x.is_null() || x.as_array().is_some_and(|a| a.is_empty()) { continue; }
+                        let here = format!("{path}.{k}");
+                        if let Some(u) = x.as_str().filter(|u| u.starts_with("https://")) {
+                            out.insert(format!("{here} host={}", u[8..].split('/').next().unwrap_or("")));
+                        } else if k == "__typename" || k.ends_with("_type") || k.contains("view_mode") || k == "is_ephemeral" {
+                            out.insert(format!("{here}={}", x.as_str().map(str::to_owned).unwrap_or_else(|| x.to_string())));
+                        } else {
+                            out.insert(here.clone());
+                        }
+                        if depth > 0 {
+                            keys(x, &here, depth - 1, out);
+                            if let Some(f) = x.as_array().and_then(|a| a.first()) { keys(f, &format!("{here}[]"), depth - 1, out); }
+                        }
+                    }
+                }
+            }
+            let mut kinds: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> = Default::default();
+            for t in &p.items {
+                let v = match c.call(net::api::THREAD_MESSAGES, &serde_json::json!({ "id": t.id, "first": 60 })) { Ok(v) => v, Err(e) => { println!("err: {e}"); continue } };
+                fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+                    match v { Value::Object(m) => m.get(key).or_else(|| m.values().find_map(|x| find(x, key))), Value::Array(a) => a.iter().find_map(|x| find(x, key)), _ => None }
+                }
+                for e in find(&v, "slide_messages").and_then(|c| c["edges"].as_array()).into_iter().flatten() {
+                    let n = &e["node"];
+                    let kind = format!("{} / {}", n["content_type"].as_str().unwrap_or("?"), n["content"]["__typename"].as_str().unwrap_or("?"));
+                    if kind.starts_with("TEXT") { continue; }
+                    let mut k = std::collections::BTreeSet::new();
+                    keys(&n["content"], "content", 3, &mut k);
+                    kinds.entry(kind).or_default().extend(k);
+                }
+            }
+            for (kind, k) in &kinds {
+                println!("=== {kind}");
+                for x in k { println!("  {x}"); }
+            }
+            Value::Null
+        }),
+        // Ask the bootloader where lazily loaded modules live, then print their `.graphql` arguments.
+        // Args: <module>…   (Instagram's public JS only.)
+        "lazy-vars" => {
+            let mods: Vec<String> = std::env::args().skip(2).collect();
+            let q = mods.iter().map(|m| format!("{m}.graphql")).collect::<Vec<_>>().join(",");
+            let t = c.tokens().expect("tokens");
+            let enc = |v: &str| v.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+            let path = format!("/ajax/bootloader-endpoint/?modules={}&__a=1&__d=www&__user=0&__comet_req=7&fb_dtsg={}&lsd={}&jazoest={}", enc(&q), enc(&t.fb_dtsg), enc(&t.lsd), t.jazoest());
+            let r = c.net().request(net::Method::Get, &path, None, &[("x-ig-app-id", net::IG_APP_ID), ("x-fb-lsd", t.lsd.as_str())]).recv();
+            let body = match r { Ok(Ok(r)) => { println!("HTTP {}", r.status); r.body } , _ => String::new() };
+            if std::env::var("PEEK").is_ok() { println!("{}", body.chars().take(900).collect::<String>()); }
+            let body = body.replace("\\/", "/");
+            let mut urls: Vec<String> = body.split("https://static.cdninstagram.com/rsrc.php").skip(1).map(|t| format!("https://static.cdninstagram.com/rsrc.php{}", t.chars().take_while(|ch| *ch != '"' && *ch != '\\').collect::<String>())).filter(|u| u.ends_with(".js")).collect();
+            urls.sort(); urls.dedup();
+            println!("{} scripts", urls.len());
+            for u in &urls {
+                let Ok(bytes) = net::cdn::get(u) else { continue };
+                let text = String::from_utf8_lossy(&bytes);
+                for m in &mods {
+                    if let Some(i) = text.find(&format!("__d(\"{m}.graphql\"")) {
+                        let end = text[i + 4..].find("__d(\"").map_or(text.len(), |e| i + 4 + e);
+                        let md = &text[i..end];
+                        let mut vars: Vec<&str> = md.split("kind:\"LocalArgument\",name:\"").skip(1).filter_map(|x| x.split('"').next()).collect();
+                        vars.sort(); vars.dedup();
+                        let names: std::collections::BTreeSet<&str> = md.split("name:\"").skip(1).filter_map(|x| x.split('"').next()).filter(|n| n.len() < 40).collect();
+                        println!("{m}
+  vars={vars:?}
+  fields={names:?}");
+                    }
+                }
+            }
+            Ok(serde_json::Value::Null)
+        }
+        // Field names (and URL hosts) of the first GIF result's `animated_info`.
+        "gif-keys" => c.call(("IGDComposerRichContentGifsV2Query", "26614196041607789", false), &serde_json::json!({ "search_query": "cat" })).map(|v| {
+            let n = &v["data"]["xig_igd_stickers_query"]["sections"]["edges"][0]["node"]["stickers"]["edges"][0]["node"];
+            fn walk(v: &Value, p: &str) {
+                if let Value::Object(m) = v { for (k, x) in m { let here = format!("{p}.{k}"); match x { Value::String(u) if u.starts_with("https://") => println!("{here} host={}", u[8..].split('/').next().unwrap_or("")), Value::Object(_) => walk(x, &here), _ => println!("{here} ({})", if x.is_number() { "num" } else if x.is_string() { "str" } else { "other" }) } } }
+            }
+            walk(n, "node");
+            Value::Null
+        }),
+        // Upload only (nothing is sent to anyone): prints whether an attachment id came back.
+        "upload-test" => {
+            let path = std::env::args().nth(2).expect("image path");
+            let bytes = std::fs::read(&path).expect("read image");
+            c.upload_attachment(&bytes, "lumen-test.png", "image/png", None).map(|id| {
+                println!("attachment id received: {} digits", id.len());
+                Value::Null
+            })
+        }
+        // GIF search + first-frame thumbnail of the first result (read-only).
+        "gif-thumb" => c.gifs("cat", false).map(|g| {
+            println!("{} gifs", g.len());
+            if let Some(first) = g.first() {
+                match net::capture::thumbnail(&first.mp4_url, 160) {
+                    Ok(f) => println!("thumbnail {}x{}, {} bytes", f.width, f.height, f.bgra.len()),
+                    Err(e) => println!("thumbnail failed: {e}"),
+                }
+            }
+            Value::Null
+        }),
+        // Field names / hosts of the first sticker search result (read-only).
+        "sticker-keys" => c.call(net::api::STICKERS, &serde_json::json!({ "search_query": std::env::args().nth(2).unwrap_or_else(|| "love".into()) })).map(|v| {
+            let secs = v["data"]["xig_igd_stickers_query"]["sections"]["edges"].as_array().cloned().unwrap_or_default();
+            println!("{} sections", secs.len());
+            for (i, sec) in secs.iter().enumerate().take(4) {
+                let st = sec["node"]["stickers"]["edges"].as_array().cloned().unwrap_or_default();
+                println!("section {i}: type={} stickers={}", sec["node"]["type"], st.len());
+                if let Some(n) = st.first() {
+                    fn walk(v: &Value, p: &str) {
+                        if let Value::Object(m) = v { for (k, x) in m { let here = format!("{p}.{k}"); match x { Value::String(u) if u.starts_with("https://") => println!("  {here} host={}", u[8..].split('/').next().unwrap_or("")), Value::Object(_) => walk(x, &here), Value::Null => {}, _ => println!("  {here}") } } }
+                    }
+                    walk(&n["node"], "node");
+                }
+            }
+            Value::Null
+        }),
+        "bundle-ids" => {
+            let names = ["PolarisProfilePostsQuery", "PolarisProfilePageContentQuery", "PolarisPostCommentsContainerQuery", "PolarisFeedTimelineRootV2Query", "PolarisStoriesV3ReelPageStandaloneQuery", "PolarisDirectInboxQuery", "IGDMessageListOffMsysQuery", "PolarisActivityFeedStoriesViewQuery", "PolarisSuggestedUserListQuery"];
+            let mut urls = std::collections::BTreeSet::new();
+            for path in std::env::args().skip(2).collect::<Vec<_>>() {
+                let path = path.as_str();
+                if let Ok(Ok(r)) = c.net().request(net::Method::Get, path, None, &[("accept", "text/html")]).recv() {
+                    // Script URLs appear both plain and JSON-escaped (`https:\/\/…`) in the page.
+                    let body = r.body.replace("\\/", "/");
+                    for part in body.split("https://static.cdninstagram.com/rsrc.php").skip(1) {
+                        let tail: String = part.chars().take_while(|ch| *ch != '"' && *ch != '\'' && *ch != ' ' && *ch != '\\').collect();
+                        if tail.ends_with(".js") {
+                            urls.insert(format!("https://static.cdninstagram.com/rsrc.php{tail}"));
+                        }
+                    }
+                }
+            }
+            println!("{} bundle urls", urls.len());
+            let mut found = std::collections::BTreeMap::new();
+            for u in &urls {
+                if let Ok(bytes) = net::cdn::get(u) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    for n in names {
+                        let key = format!("__d(\"{n}_instagramRelayOperation\"");
+                        if let Some(i) = text.find(&key) {
+                            if let Some(id) = text[i..].split("exports=\"").nth(1).and_then(|x| x.split('"').next()) {
+                                found.insert(n, id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            for n in names {
+                println!("{n:<44} {}", found.get(n).map(String::as_str).unwrap_or("-"));
+            }
+            Ok(serde_json::Value::Null)
+        }
+        // Wait (up to 90 s) for the background doc-id resolver to cache this build's ids.
+        "resolve-ids" => c.tokens().map(|_| {
+            let path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Lumen").join("doc_ids.json");
+            for _ in 0..90 {
+                if path.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            println!("cache written: {}", path.exists());
+            serde_json::Value::Null
+        }),
+        "replies-debug" => c.user_posts("9mice", None).map(|pg| {
+            for post in pg.items.iter().take(4) {
+                let r = c.comments(&post.pk);
+                println!("post comment_count {} -> {:?}", post.comment_count, r.map(|v| (v.len(), v.iter().map(|x| x.replies).sum::<u64>())));
+            }
+            serde_json::Value::Null
+        }),
+        // Count only: replies of the first comment that has some, on the first post with comments.
+        "replies" => c.feed(None).and_then(|p| {
+            let mut posts = p.items.clone();
+            // A public account the signed-in user follows, whose posts are known to have threaded comments.
+            posts.extend(c.user_posts("9mice", None).map(|pg| pg.items).unwrap_or_default());
+            for u in p.items.iter().map(|x| x.username.clone()).collect::<std::collections::BTreeSet<_>>() {
+                posts.extend(c.user_posts(&u, None).map(|pg| pg.items).unwrap_or_default());
+            }
+            for post in posts.iter().filter(|x| x.comment_count > 0) {
+                if let Some(parent) = c.comments(&post.pk)?.into_iter().find(|x| x.replies > 0) {
+                    let r = c.replies(&post.pk, &parent.id)?;
+                    println!("expected {} loaded {} with_text {}", parent.replies, r.len(), r.iter().filter(|x| !x.text.is_empty()).count());
+                    return Ok(serde_json::Value::Null);
+                }
+            }
+            Err("no feed post has a comment with replies".into())
+        }),
+        // Comments of the first feed post that has any.
+        "comments" => c.feed(None).and_then(|p| {
+            let post = p.items.iter().find(|x| x.comment_count > 0).ok_or("no feed post has comments")?;
+            c.comments_raw(&post.pk)
+        }),
+        "profile" => c.profile_raw(&std::env::args().nth(2).unwrap_or_default()),
+        "highlights" => c.highlights_raw(&std::env::args().nth(2).unwrap_or_default()),
+        // The first feed author, picked automatically so no name is ever typed or printed.
+        "author-profile" => c.feed(None).and_then(|p| c.profile_raw(&p.items.first().map(|x| x.user_id.clone()).unwrap_or_default())),
+        "author-highlights" => c.feed(None).and_then(|p| {
+            let mut ids: Vec<String> = p.items.iter().map(|x| x.user_id.clone()).collect();
+            ids.dedup();
+            for id in ids {
+                let v = c.highlights_raw(&id)?;
+                if v["data"]["highlights"]["edges"].as_array().is_some_and(|e| !e.is_empty()) {
+                    return Ok(v);
+                }
+            }
+            Err("no feed author has highlights".into())
+        }),
+        "author-highlight-count" => c.feed(None).and_then(|p| {
+            for x in &p.items {
+                let hs = c.highlights(&x.user_id)?;
+                if let Some(h) = hs.first() {
+                    let frames = c.highlight_frames(&h.id)?;
+                    let ratios: Vec<String> = frames.iter().map(|f| format!("{}x{}", f.width, f.height)).collect();
+                    println!("highlights {}, id prefix {:?}, cover {}, frames {} sizes {:?}", hs.len(), h.id.split(':').next(), !h.cover_url.is_empty(), frames.len(), ratios);
+                    return Ok(serde_json::Value::Null);
+                }
+            }
+            Err("no feed author has highlights".into())
+        }),
+        // Field names of the first real post only.
+        "post" => c.feed_raw(None).map(|v| {
+            v["data"]["xdt_api__v1__feed__timeline__connection"]["edges"].as_array().into_iter().flatten().map(|e| e["node"]["media"].clone()).find(|m| m.is_object()).unwrap_or_default()
+        }),
+        // Read-only lookups. Names come from the feed / your own id, never typed or printed.
+        "likers" => c.feed(None).and_then(|p| c.likers_raw(&p.items.iter().find(|x| x.like_count > 0).ok_or("no liked feed post")?.pk)),
+        "followers" | "following" => c.tokens().and_then(|t| c.follow_list_raw(&t.user_pk.unwrap_or_default(), which == "followers")),
+        "search" => c.search_raw(&std::env::args().nth(2).unwrap_or_else(|| "instagram".into())),
+        "parsed-counts" => c.feed(None).and_then(|p| {
+            let post = p.items.iter().find(|x| x.like_count > 0).ok_or("no liked feed post")?;
+            let me = c.tokens()?.user_pk.unwrap_or_default();
+            let carousel = p.items.iter().find(|x| x.media_type == 8);
+            println!("likers {}, followers {}, following {}, search {}", c.likers(&post.pk)?.len(), c.follow_list(&me, true)?.len(), c.follow_list(&me, false)?.len(), c.search_users("instagram")?.len());
+            println!("carousel slides {:?} (count {:?}), verified authors {}", carousel.map(|x| x.slides.len()), carousel.map(|x| x.carousel_count), p.items.iter().filter(|x| x.is_verified).count());
+            if let Some(r) = c.story_tray()?.first() {
+                let f = c.story_reel(&r.id)?;
+                let ok = f.iter().filter(|x| !x.pk.is_empty() && x.user_id == r.id && x.taken_at > 0).count();
+                println!("story frames {}, with pk + owner == reel id + taken_at {ok}", f.len());
+            }
+            Ok(Value::Null)
+        }),
+        // Which inbox id fields coincide (booleans only, no values).
+        "inbox-ids" => c.inbox_raw().map(|v| {
+            for e in v["data"]["get_slide_mailbox_for_iris_subscription"]["threads_by_folder"]["edges"].as_array().into_iter().flatten().take(3) {
+                let (n, t) = (&e["node"], &e["node"]["as_ig_direct_thread"]);
+                println!(
+                    "id==thread_fbid {} id==thread_key {} thread_id==thread_key {} thread_id==id {} thread_id empty {}",
+                    n["id"] == t["thread_fbid"], n["id"] == t["thread_key"], t["thread_id"] == t["thread_key"], t["thread_id"] == n["id"], t["thread_id"].is_null()
+                );
+            }
+            Value::Null
+        }),
+        other => Err(format!("unknown operation {other}")),
+    };
+    match v {
+        Ok(v) => print_shape(&v, 0, 9),
+        Err(e) => println!("FAILED: {e}"),
+    }
+    net.shutdown();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+}
+
+fn print_shape(v: &Value, indent: usize, depth: usize) {
+    match v {
+        Value::Object(m) if depth > 0 => {
+            for (k, x) in m {
+                let kind = match x {
+                    Value::Object(_) => "{}",
+                    Value::Array(a) => if a.is_empty() { "[] (empty)" } else { "[…]" },
+                    Value::Null => "null",
+                    _ => "",
+                };
+                println!("{}{k} {kind}", "  ".repeat(indent));
+                match x {
+                    Value::Object(_) => print_shape(x, indent + 1, depth - 1),
+                    Value::Array(a) => {
+                        if let Some(first) = a.first() {
+                            println!("{}[0] ({} items)", "  ".repeat(indent + 1), a.len());
+                            print_shape(first, indent + 2, depth - 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
