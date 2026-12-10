@@ -67,7 +67,7 @@ screens only talk to the `DataSource` trait in `crates/app/src/data.rs`. `MockDa
 
 ## how the live mode works
 
-a hidden webview2 sits on `instagram.com/robots.txt` (tiny, insta origin) n does same origin `fetch()` calls w ur cookies. instagrams own web app never loads on it so it stays like ~70mb. login happens once in a visible webview2 window on insta's real login page. images come straight from the cdn over winhttp. nothing u see is html, its all drawn by the app
+a hidden webview2 sits on `instagram.com/robots.txt` (tiny, insta origin) n does same origin `fetch()` calls w ur cookies. instagrams own web app never loads on it so it stays like ~70mb. login happens once in a visible webview2 window on instas real login page. images come straight from the cdn over winhttp. nothing u see is html, its all drawn by the app
 
 ## known jank
 
