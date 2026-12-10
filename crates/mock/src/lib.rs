@@ -62,6 +62,8 @@ pub struct Thread {
     pub note: Option<String>,
     /// A music note's 30 s preview.
     pub note_audio: Option<String>,
+    /// Pinned to the top of the chat list.
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -75,8 +77,8 @@ pub enum MessageBody {
     Voice { ms: u64, url: Option<String> },
     /// Anything else, as Instagram describes it ("Sent a reel").
     Notice(String),
-    /// A sticker or GIF sticker: drawn bare, no bubble.
-    Sticker { seed: u64, aspect: Aspect },
+    /// A sticker or GIF: drawn bare, no bubble; `anim` is its animated WebP when known.
+    Sticker { seed: u64, aspect: Aspect, anim: Option<String> },
     /// A shared post / reel / profile card.
     Share { seed: Option<u64>, aspect: Aspect, title: String, text: String, avatar: Option<u64>, reel: bool, media_id: String },
     /// View-once (or view-twice) photo or video; Instagram web can't open these.
@@ -95,6 +97,10 @@ pub struct Message {
     pub reactions: Vec<char>,
     /// Who left each of `reactions` (same order; 0 = you).
     pub reactors: Vec<u64>,
+    /// The sender's nickname in a group chat, shown instead of the username.
+    pub nickname: Option<String>,
+    /// Quoted message this replies to: (whose, text); whose is "you" for yours.
+    pub reply: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -179,6 +185,7 @@ pub fn threads() -> Vec<Thread> {
                 unread_count: if unread { 1 + x.below(5) } else { 0 },
                 note: (id < 40 && x.chance(0.3)).then(|| sentence(&mut x, 1, 5)),
                 note_audio: None,
+                pinned: false,
             }
         })
         .collect()
@@ -207,7 +214,7 @@ pub fn messages(thread: &Thread) -> Vec<Message> {
             };
             let reactions = if rng.chance(0.08) { vec![*rng.pick(&REACTIONS)] } else { Vec::new() };
             let reactors = reactions.iter().map(|_| if from_me { thread.user } else { 0 }).collect();
-            Message { id: thread.id << 20 | i as u64, thread: thread.id, from_me, sender: if from_me { 0 } else { thread.user }, sent_at: at, body, reactions, reactors }
+            Message { id: thread.id << 20 | i as u64, thread: thread.id, from_me, sender: if from_me { 0 } else { thread.user }, sent_at: at, body, reactions, reactors, nickname: None, reply: None }
         })
         .collect()
 }
