@@ -208,11 +208,77 @@ impl VideoView {
 
 impl RenderOnce for VideoView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (rect, tracker) = crate::media_view::track(ElementId::Name(format!("{}-rect", self.key).into()), window, cx);
         let (w, h, r) = (self.w, self.h, self.radius);
         let frame = crate::media::frame(cx, &self.key);
         let playing = crate::media::is_playing(cx, &self.key);
-        let open = crate::media_view::MediaOpen { key: self.key.clone(), seed: self.seed, ratio: w / h, video: Some(self.url.clone()), origin: Default::default() };
+        let current = crate::media::is_current(cx, &self.key);
+        let volume = if crate::media::is_muted(cx, &self.key) { 0. } else { crate::media::volume(cx) };
+        let (bar, bar_tracker) = crate::media_view::track(ElementId::Name(format!("{}-vol", self.key).into()), window, cx);
+        let set_vol = move |x: Pixels, cx: &mut App| {
+            if let Some(b) = bar.get() {
+                crate::media::set_volume(cx, ((x - b.origin.x) / b.size.width).clamp(0., 1.));
+                cx.refresh_windows();
+            }
+        };
+        let (key, url) = (self.key.clone(), self.url.clone());
+        let mute_key = self.key.clone();
+        // Plays right here (like Instagram's feed), with the reels page's mute button and volume slider.
+        let controls = div()
+            .absolute()
+            .right(px(12.))
+            .bottom(px(12.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(radius::FULL)
+            .bg(hsla(0., 0., 0., 0.55))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .id("video-mute")
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::media::toggle_mute(cx, &mute_key);
+                        cx.refresh_windows();
+                    })
+                    .child(ui::icon(if volume == 0. { "volume-x" } else { "volume-2" }, 18., gpui_kit::white())),
+            )
+            .child(
+                div()
+                    .id("video-volume")
+                    .w(px(64.))
+                    .h(px(16.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, {
+                        let set_vol = set_vol.clone();
+                        move |e, _, cx| {
+                            cx.stop_propagation();
+                            set_vol(e.position.x, cx);
+                        }
+                    })
+                    .on_mouse_move(move |e, _, cx| {
+                        if e.dragging() {
+                            set_vol(e.position.x, cx);
+                        }
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(4.))
+                            .rounded(radius::FULL)
+                            .bg(hsla(0., 0., 1., 0.3))
+                            .child(div().absolute().left_0().top_0().h_full().w(gpui_kit::relative(volume)).rounded(radius::FULL).bg(gpui_kit::white()))
+                            .child(div().absolute().top(px(-4.)).left(gpui_kit::relative(volume)).ml(px(-6.)).size(px(12.)).rounded(radius::FULL).bg(gpui_kit::white()))
+                            .child(bar_tracker),
+                    ),
+            );
         div()
             .id(self.id.clone())
             .relative()
@@ -220,11 +286,12 @@ impl RenderOnce for VideoView {
             .h(px(h))
             .cursor_pointer()
             .on_click(move |e, _, cx| {
-                let mut open = open.clone();
-                open.origin = rect.get().unwrap_or_else(|| crate::media_view::origin_around(e.position(), w, h));
-                crate::media_view::click(cx, e.click_count(), open);
+                // The second click of a double-click (like) doesn't toggle it back.
+                if e.click_count() == 1 {
+                    crate::media::toggle_video(cx, &key, &url, w, h, true);
+                    cx.refresh_windows();
+                }
             })
-            .child(tracker)
             .child(match frame {
                 Some(im) => img(gpui_kit::ImageSource::Render(im)).w(px(w)).h(px(h)).rounded(r).object_fit(gpui_kit::ObjectFit::Cover).into_any_element(),
                 None => photo(ElementId::Name(format!("{}-still", self.key).into()), self.seed, w, h).radius(r).into_any_element(),
@@ -236,6 +303,7 @@ impl RenderOnce for VideoView {
                     ),
                 )
             })
+            .when(current, |d| d.child(controls))
     }
 }
 

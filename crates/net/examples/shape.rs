@@ -310,7 +310,8 @@ fn main() {
         // Variables (LocalArgument names), provided variables and root fields of operations. Args: <page> <op>…
         "op-vars" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
-            let Ok(Ok(r)) = c.net().request(net::Method::Get, &args[0], None, &[("accept", "text/html")]).recv() else { return };
+            let r = match c.net().request(net::Method::Get, &args[0], None, &[("accept", "text/html")]).recv() { Ok(Ok(r)) => r, e => { println!("page request failed: {e:?}"); return } };
+            println!("page {} bytes, {} bundles", r.body.len(), net::docids::bundle_urls(&r.body).len());
             let mut left: Vec<String> = args[1..].to_vec();
             for u in net::docids::bundle_urls(&r.body) {
                 if left.is_empty() { break; }

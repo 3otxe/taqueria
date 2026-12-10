@@ -900,9 +900,9 @@ impl Client {
 
     pub fn set_like(&self, media_pk: &str, on: bool) -> Result<(), String> {
         if on {
-            self.mutate(LIKE, &json!({ "input": { "container_module": "feed_timeline", "media_id": media_pk, "tracking_token": null } }), "xig_media_like")
+            self.mutate(LIKE, &json!({ "include_hidden_likes_string_variant": false, "input": { "container_module": "feed_timeline", "media_id": media_pk, "tracking_token": null } }), "xig_media_like")
         } else {
-            self.mutate(UNLIKE, &json!({ "input": { "media_id": media_pk, "tracking_token": null } }), "xig_media_unlike")
+            self.mutate(UNLIKE, &json!({ "include_hidden_likes_string_variant": false, "input": { "media_id": media_pk, "tracking_token": null } }), "xig_media_unlike")
         }
         .map(drop)
     }
