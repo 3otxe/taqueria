@@ -1,66 +1,77 @@
-# Lumen — UI & motion prototype
+# taqueria
 
-A native Windows desktop client prototype (Instagram-style) in Rust on **GPUI via gpui-kit 0.12**.
-All data is mock data; the app makes no network calls. Design tokens and springs come from
+native windows instagram client. rust, drawn on the gpu w gpui (gpui-kit 0.12). no electron, no browser ui, every animation is a spring. the app calls itself lumen inside, dont ask
 
-## Run
+runs on fake data by default so u can poke at it without an insta acc
 
-Requires Windows 10/11 x64, the MSVC toolchain, and Rust **1.100.1** (pinned in `rust-toolchain.toml`;
-gpui-pre 0.3.15 uses APIs that are unstable on 1.99). rustup installs it automatically.
+## run it
+
+windows 10/11 x64, msvc toolchain, rust 1.100.1 (pinned in `rust-toolchain.toml`, rustup grabs it for u)
 
 ```powershell
 cargo run --release -p app
 ```
 
-Tests (spring physics, mock data):
+real account instead of mock data:
 
 ```powershell
-cargo test -p motion -p mock
+cargo run --release -p app -- --live
 ```
 
-## Keys
+(or set `LUMEN_LIVE=1`). first time it pops instagrams real login page, after that it remembers u
 
-| Key | Action |
+### heads up abt --live
+
+this is NOT instagrams official api. it uses the same private web endpoints instagram.com uses, with ur own session. thats against their terms so ur account can get restricted or banned. use a burner if u care. mock mode never touches the network
+
+## what it does
+
+- **feed**: stories tray, posts, like / save / comment / repost / share, liked by, post view w comments + replies
+- **reels**: one at a time w sound, scroll or arrows between them, comments panel on the side
+- **stories**: viewer w the next ppls stories peeking on the sides, reply, like, highlights
+- **profile**: urs or anyones, tabs, followers / following, notes, edit profile
+- **dms**: inbox + requests, text / photos / vids / voice notes / gifs / stickers, reactions, typing dots. windows notifications u can reply to straight from the toast
+- **search + notifications**: side panels like insta web
+- **misc**: ctrl+k palette, emoji picker, zoom, light/dark, tray icon + start w windows, smooth wheel scrolling
+
+## keys
+
+| key | does |
 |---|---|
-| Ctrl+K | Command palette (fuzzy people / conversations, ↑ ↓ Enter, Esc) |
-| F11 | Slow motion: every spring at 0.2× |
-| F12 | GPUI frame-time overlay (draw-time percentiles; no redraw loop) |
-| Ctrl+Shift+L | Light / dark |
-| Esc | Dismiss palette / story viewer |
+| ctrl+k | command palette |
+| / | search |
+| n | notifications |
+| shift+? or f1 | all the shortcuts |
+| ctrl + / ctrl - / ctrl 0 | zoom in / out / reset |
+| ctrl+shift+l | light / dark |
+| f11 | slow mo, every spring at 0.2x |
+| f12 | frame time overlay |
+| esc | close whatevers open |
 
-Settings → Debug has buttons for toasts, slow motion, the frame overlay, and simulating Windows'
-"Animation effects" off (reduced motion → 120 ms crossfades).
+stories and reels have their own: arrows, space pauses, m mutes
 
-## Crate layout
+## whats where
 
 ```
 crates/
-├── motion/  Spring { response, damping } presets, Animated<T> (f32, Pixels, Point, Size, Bounds, Hsla),
-│            interruptible retargeting, reduced-motion crossfades, global time-scale. Built on
-│            gpui::SpringConfig::step (analytic, frame-rate independent). Unit tests in src/tests.rs.
-├── ui/      Design system: tokens (theme.rs), type scale (typography.rs), embedded assets + font
-│            registration (assets.rs), Apple-emoji inline text (emoji_text.rs), primitives
-│            (Pressable, IconButton, avatar, story_ring, skeleton). No Instagram logic.
-├── mock/    Seeded deterministic users / threads / messages / posts / stories and procedural images.
-└── app/     Window, shell (custom title bar, sidebar), Messages, Feed, overlays (story viewer,
-             palette, toasts), image cache.
+  motion/  springs. Animated<T>, presets, interruptible, respects windows animation effects off
+  ui/      design system. tokens, type, dm sans, icons, emoji, buttons n avatars. no insta stuff
+  mock/    seeded fake users, dms, posts, stories + generated gradient pics
+  net/     the insta part. hidden webview2, api calls, cdn images, video/audio thru windows
+           media player, voice recording, toasts, tray, new message polling
+  app/     the window n every screen
 ```
 
-**`DataSource` trait:** `crates/app/src/data.rs`. `MockDataSource` adds 50–400 ms latency; views call
-it on background threads, so a network-backed source can replace it without touching views.
+screens only talk to the `DataSource` trait in `crates/app/src/data.rs`. `MockDataSource` fakes it, `InstagramDataSource` in `live.rs` is the real one. swap n nothing else changes
 
-## Notes and known limits
 
-- **Fonts:** DM Sans (variable, wght axis) and DM Mono, from the OFL fontsource packages, converted
-  to TTF in `assets/fonts/`. Only the Latin subset is bundled; GPUI's fallback searches system fonts
-  only, so mock text is kept to Latin-1.
-- **Emoji:** GPUI's Windows text path only draws COLR color glyphs, and Apple Color Emoji is CBDT.
-  57 Apple emoji were extracted at 64 px into `assets/emoji/` (324 KB) and are drawn as inline images
-  over EM-SPACE placeholders (`ui::emoji_text`). The 256 MB source font is not shipped. Apple's
-  license does not allow redistributing these outside Apple platforms: fine for a private prototype,
-  not for shipping.
-- **No element scale/rotate in GPUI:** "scale" effects animate real sizes (images, shapes) or use
-  SVG transforms (icons). Text never scales. No letter-spacing either, so tracking tokens are unused.
-- **Mica** is enabled on Windows 11 (build ≥ 22000); Windows 10 uses an opaque surface.
-- Images are generated on worker threads at display size and cached under a 64 MB budget (LRU,
-  GPU atlas tiles released on eviction).
+## how the live mode works
+
+a hidden webview2 sits on `instagram.com/robots.txt` (tiny, insta origin) n does same origin `fetch()` calls w ur cookies. instagrams own web app never loads on it so it stays like ~70mb. login happens once in a visible webview2 window on insta's real login page. images come straight from the cdn over winhttp. nothing u see is html, its all drawn by the app
+
+## known jank
+
+- gpui cant scale or rotate elements, so "scale" anims resize stuff or transform svgs. text never scales, no letter spacing either
+- apple emoji pngs in `assets/emoji/` are fine for a private build but apples license dosnt let u ship them. the 256mb source font isnt in the repo
+- mica backdrop only on windows 11, win 10 gets a solid bg
+- no tests to speak of besides the spring physics n mock data (`cargo test -p motion -p mock`)
