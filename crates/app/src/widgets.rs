@@ -29,6 +29,12 @@ pub fn spring_to(id: impl Into<ElementId>, from: f32, target: f32, spring: Sprin
     value
 }
 
+/// Entrance progress 0 → 1 for something that just appeared (popover, panel, tile). The state
+/// lives with the element, so each opening plays again.
+pub fn enter(id: impl Into<ElementId>, spring: Spring, window: &mut Window, cx: &mut App) -> f32 {
+    spring_to(id, 0., 1., spring, true, window, cx)
+}
+
 /// Procedural photo with a skeleton underneath; fades in only if it wasn't ready on first paint.
 #[derive(IntoElement)]
 pub struct Photo {
@@ -201,7 +207,8 @@ impl VideoView {
 }
 
 impl RenderOnce for VideoView {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (rect, tracker) = crate::media_view::track(ElementId::Name(format!("{}-rect", self.key).into()), window, cx);
         let (w, h, r) = (self.w, self.h, self.radius);
         let frame = crate::media::frame(cx, &self.key);
         let playing = crate::media::is_playing(cx, &self.key);
@@ -214,9 +221,10 @@ impl RenderOnce for VideoView {
             .cursor_pointer()
             .on_click(move |e, _, cx| {
                 let mut open = open.clone();
-                open.origin = crate::media_view::origin_around(e.position(), w, h);
+                open.origin = rect.get().unwrap_or_else(|| crate::media_view::origin_around(e.position(), w, h));
                 crate::media_view::click(cx, e.click_count(), open);
             })
+            .child(tracker)
             .child(match frame {
                 Some(im) => img(gpui_kit::ImageSource::Render(im)).w(px(w)).h(px(h)).rounded(r).object_fit(gpui_kit::ObjectFit::Cover).into_any_element(),
                 None => photo(ElementId::Name(format!("{}-still", self.key).into()), self.seed, w, h).radius(r).into_any_element(),
@@ -247,19 +255,24 @@ impl RenderOnce for Carousel {
                 return video_view(self.id, key, url, self.seeds[0], w, h).radius(r).into_any_element();
             }
             let seed = self.seeds[0];
+            let (rect, tracker) = crate::media_view::track(ElementId::NamedInteger("photo-rect".into(), seed), window, cx);
             return div()
                 .id(self.id.clone())
+                .relative()
                 .cursor_pointer()
                 .on_click(move |e, _, cx| {
-                    let open = crate::media_view::MediaOpen { key: format!("photo-{seed}"), seed, ratio: w / h, video: None, origin: crate::media_view::origin_around(e.position(), w, h) };
+                    let origin = rect.get().unwrap_or_else(|| crate::media_view::origin_around(e.position(), w, h));
+                    let open = crate::media_view::MediaOpen { key: format!("photo-{seed}"), seed, ratio: w / h, video: None, origin };
                     crate::media_view::click(cx, e.click_count(), open);
                 })
                 .child(photo(ElementId::Name("carousel-photo".into()), seed, w, h).radius(r))
+                .child(tracker)
                 .into_any_element();
         }
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| Slides { index: 0, x: Animated::new(0., Spring::SMOOTH) });
         let (moving, x, index) = state.update(cx, |s, _| (s.x.tick(), s.x.value(), s.index));
         motion::drive(window, moving);
+        let (rect, tracker) = crate::media_view::track(ElementId::NamedInteger("carousel-rect".into(), self.seeds[0]), window, cx);
         let t = theme(cx);
         let arrow = |dir: i32| {
             let state = state.clone();
@@ -298,9 +311,11 @@ impl RenderOnce for Carousel {
             .h(px(h))
             .cursor_pointer()
             .on_click(move |e, _, cx| {
-                let open = crate::media_view::MediaOpen { key: format!("photo-{current}"), seed: current, ratio: w / h, video: None, origin: crate::media_view::origin_around(e.position(), w, h) };
+                let origin = rect.get().unwrap_or_else(|| crate::media_view::origin_around(e.position(), w, h));
+                let open = crate::media_view::MediaOpen { key: format!("photo-{current}"), seed: current, ratio: w / h, video: None, origin };
                 crate::media_view::click(cx, e.click_count(), open);
             })
+            .child(tracker)
             .child(
                 div().absolute().inset_0().overflow_hidden().children(
                     // Only slides on screen mid-transition are drawn.
@@ -344,15 +359,85 @@ pub fn has_emoji(s: &str) -> bool {
 
 /// Message / comment text you can select and copy (Ctrl+C), or the emoji renderer when it has emoji.
 /// `bold`: leading bytes drawn semibold (a comment's username).
-pub fn selectable(id: impl Into<ElementId>, text: String, bold: usize) -> gpui_kit::AnyElement {
+pub fn selectable(id: impl Into<ElementId>, text: String, bold: usize, color: gpui_kit::Hsla, ty: ui::Type, cx: &mut App) -> gpui_kit::AnyElement {
+    let (size, line, weight) = ty.metrics();
     if has_emoji(&text) {
-        return ui::emoji_text(text).bold_prefix(bold).into_any_element();
+        return emoji_words(&text, bold, color, size, line, weight, cx);
     }
-    let mut t = gpui_kit::base::SelectableText::new(id, text);
+    let mut t = gpui_kit::base::SelectableText::new(id, text).text_style(gpui_kit::TextStyleRefinement {
+        color: Some(color),
+        font_family: Some(ui::FONT.into()),
+        font_size: Some(px(size).into()),
+        line_height: Some(px(line).into()),
+        font_weight: Some(weight),
+        ..Default::default()
+    });
     if bold > 0 {
         t = t.highlights([(0..bold, gpui_kit::HighlightStyle { font_weight: Some(gpui_kit::FontWeight::SEMIBOLD), ..Default::default() })]);
     }
     t.into_any_element()
+}
+
+/// Text with emoji: words and emoji images (any emoji, drawn by Windows) that wrap like text.
+/// Not selectable (selection runs can't hold images). `bold`: leading bytes drawn semibold.
+fn emoji_words(text: &str, bold: usize, color: gpui_kit::Hsla, size: f32, line: f32, weight: gpui_kit::FontWeight, cx: &mut App) -> gpui_kit::AnyElement {
+    let word = |w: String, strong: bool| div().text_color(color).text_size(px(size)).line_height(px(line)).font_weight(if strong { gpui_kit::FontWeight::SEMIBOLD } else { weight }).child(w).into_any_element();
+    let mut items: Vec<gpui_kit::AnyElement> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_bold = false;
+    let flush = |cur: &mut String, strong: bool, items: &mut Vec<gpui_kit::AnyElement>| {
+        if !cur.is_empty() {
+            items.push(word(std::mem::take(cur), strong));
+        }
+    };
+    for (i, c) in text.char_indices() {
+        let strong = i < bold;
+        if strong != cur_bold {
+            flush(&mut cur, cur_bold, &mut items);
+            cur_bold = strong;
+        }
+        match c {
+            // Variation selectors and joiners only shape the emoji before them.
+            '\u{FE0F}' | '\u{FE0E}' | '\u{200D}' => {}
+            c if (c as u32) >= 0x2190 && !c.is_alphanumeric() => {
+                flush(&mut cur, cur_bold, &mut items);
+                items.push(crate::emoji_picker::emoji_image(c, size * 1.25, cx));
+            }
+            // Break after spaces so long lines wrap at words.
+            ' ' => {
+                cur.push(' ');
+                flush(&mut cur, cur_bold, &mut items);
+            }
+            c => cur.push(c),
+        }
+    }
+    flush(&mut cur, cur_bold, &mut items);
+    div().flex().flex_row().flex_wrap().items_center().whitespace_nowrap().children(items).into_any_element()
+}
+
+/// One line of text where emoji are images (chat list previews). Inherits color and size; clips.
+pub fn emoji_line(text: &str, side: f32, cx: &mut App) -> gpui_kit::AnyElement {
+    if !has_emoji(text) {
+        return div().min_w_0().truncate().child(text.to_owned()).into_any_element();
+    }
+    let mut items: Vec<gpui_kit::AnyElement> = Vec::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        match c {
+            '\u{FE0F}' | '\u{FE0E}' | '\u{200D}' => {}
+            c if (c as u32) >= 0x2190 && !c.is_alphanumeric() => {
+                if !cur.is_empty() {
+                    items.push(div().flex_shrink_0().whitespace_nowrap().child(std::mem::take(&mut cur)).into_any_element());
+                }
+                items.push(div().flex_shrink_0().child(crate::emoji_picker::emoji_image(c, side, cx)).into_any_element());
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        items.push(div().min_w_0().truncate().child(cur).into_any_element());
+    }
+    div().min_w_0().overflow_hidden().flex().flex_row().items_center().children(items).into_any_element()
 }
 
 /// White check on the accent dot (share picks).

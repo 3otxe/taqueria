@@ -288,7 +288,7 @@ impl PostView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().type_style(Type::Body).text_color(t.text).child(crate::widgets::selectable(ElementId::NamedInteger("pv-r-text".into(), (i * 1000 + j) as u64), format!("{} {}", u.username, c.text), u.username.len())))
+                    .child(div().type_style(Type::Body).text_color(t.text).child(crate::widgets::selectable(ElementId::NamedInteger("pv-r-text".into(), (i * 1000 + j) as u64), format!("{} {}", u.username, c.text), u.username.len(), t.text, Type::Body, cx)))
                     .child(
                         div()
                             .flex()
@@ -323,7 +323,7 @@ impl PostView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().type_style(Type::Body).text_color(t.text).child(crate::widgets::selectable(ElementId::NamedInteger("pv-c-text".into(), i as u64), format!("{} {}", u.username, c.text), u.username.len())))
+                    .child(div().type_style(Type::Body).text_color(t.text).child(crate::widgets::selectable(ElementId::NamedInteger("pv-c-text".into(), i as u64), format!("{} {}", u.username, c.text), u.username.len(), t.text, Type::Body, cx)))
                     .child(
                         div()
                             .flex()

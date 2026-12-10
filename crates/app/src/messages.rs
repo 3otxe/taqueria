@@ -120,7 +120,7 @@ impl Pane {
             if pause {
                 self.rows.push(Row::Time(mock::time_break_label(m.sent_at).into()));
             }
-            let joins = !pause && prev.is_some_and(|p| p.from_me == m.from_me && m.sent_at - p.sent_at <= GROUP_GAP);
+            let joins = !pause && prev.is_some_and(|p| p.from_me == m.from_me && p.sender == m.sender && m.sent_at - p.sent_at <= GROUP_GAP);
             if joins && let Some(Row::Msg { last, .. }) = self.rows.last_mut() {
                 *last = false;
             }
@@ -240,10 +240,20 @@ pub struct MessagesView {
     new_msg: Option<NewMessage>,
     /// Your current note, shown first in the notes tray.
     my_note: Option<String>,
+    /// Everyone's notes from Instagram's notes tray: (user, note, music url). Popup id = the user.
+    tray: Vec<(u64, String, Option<String>)>,
     /// GIF / sticker panel over the composer.
     gifs: Option<GifPanel>,
     /// Photos / videos waiting in the composer (sent with the next Send, like Discord).
     attachments: Vec<Attachment>,
+    /// Your message being edited (its id); Send saves the edit.
+    editing: Option<u64>,
+    /// Message being forwarded (picker open).
+    forwarding: Option<Message>,
+    /// Right-click menu on a chat: (thread, where).
+    thread_menu: Option<(u64, gpui_kit::Point<gpui_kit::Pixels>)>,
+    /// Ctrl+F in the open chat.
+    search: Option<ThreadSearch>,
     /// Voice note being recorded (the recorder lives on a worker; `None` until it started).
     recording: Option<Recording>,
     /// Note popup: `Some(0)` yours, else the thread whose partner's note is open.
@@ -252,6 +262,8 @@ pub struct MessagesView {
     note_reply: Option<Entity<InputState>>,
     /// Note popup open / close (scrim fade, card spring).
     note_anim: Animated<f32>,
+    /// The popup is animating out (dropped once it's gone).
+    note_closing: bool,
     live: Option<LiveWatch>,
     _load: Task<()>,
     _subs: Vec<gpui_kit::Subscription>,
@@ -277,6 +289,19 @@ struct GifPanel {
     thumbs: HashMap<String, Arc<gpui_kit::RenderImage>>,
     _search: Option<Task<()>>,
     _sub: gpui_kit::Subscription,
+}
+
+/// Ctrl+F: matching messages (ids, oldest first) and the one on screen.
+struct ThreadSearch {
+    input: Entity<InputState>,
+    hits: Vec<u64>,
+    at: usize,
+    _sub: gpui_kit::Subscription,
+}
+
+/// Pinned chats first, otherwise Instagram's order.
+fn pin_sort(list: &mut [Thread]) {
+    list.sort_by_key(|t| !t.pinned);
 }
 
 /// A file waiting to be sent.
@@ -436,10 +461,13 @@ impl MessagesView {
             l.watch.set_focused(window.is_window_active());
         }
         let load = cx.spawn(async move |this, cx| {
-            let (threads, my_note) = cx.background_spawn(async move { (data.threads(), data.my_note()) }).await;
+            let (threads, my_note, tray) = cx.background_spawn(async move { (data.threads(), data.my_note(), data.notes_tray()) }).await;
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
                 v.my_note = my_note;
+                v.tray = tray;
+                let mut threads = threads;
+                pin_sort(&mut threads);
                 v.inbox.reset(threads.len());
                 v.threads = Some(threads);
                 cx.notify();
@@ -466,12 +494,18 @@ impl MessagesView {
             emoji_p: Animated::fade(0.0, Spring::SNAPPY),
             new_msg: None,
             my_note: None,
+            tray: Vec::new(),
             gifs: None,
             attachments: Vec::new(),
+            editing: None,
+            forwarding: None,
+            thread_menu: None,
+            search: None,
             recording: None,
             note_open: None,
             note_reply: None,
-            note_anim: Animated::fade(0.0, Spring::SNAPPY),
+            note_anim: Animated::fade(0.0, Spring::SMOOTH),
+            note_closing: false,
             live,
             _load: load,
             _subs: vec![sub],
@@ -614,6 +648,7 @@ impl MessagesView {
             t.unread = false;
             t.unread_count = 0;
         }
+        pin_sort(&mut threads);
         let old = self.threads.as_ref().map_or(0, |t| t.len());
         self.inbox.splice(0..old, threads.len());
         self.threads = Some(threads);
@@ -667,10 +702,19 @@ impl MessagesView {
             let (data, th) = (cx.global::<Data>().0.clone(), p.thread.clone());
             cx.background_spawn(async move { data.mark_thread_read(&th) }).detach();
         }
-        p.messages = merge_pending(&p.messages, server);
+        let merged = merge_pending(&p.messages, server);
+        // Same list: nothing to do (re-laying out every row is what made the chat flicker).
+        let fp = |m: &Message| format!("{m:?}");
+        if merged.len() == p.messages.len() && merged.iter().zip(&p.messages).all(|(a, b)| fp(a) == fp(b)) {
+            return;
+        }
+        // Reactions or edits change an older row's height: remeasure just those.
+        let changed: Vec<u64> = merged.iter().filter(|m| p.messages.iter().find(|o| o.id == m.id).is_some_and(|o| fp(o) != fp(m))).map(|m| m.id).collect();
+        p.messages = merged;
         p.rebuild_rows();
-        // Reactions or edits can change older rows' heights too.
-        p.list.remeasure();
+        for id in changed {
+            p.remeasure_message(id);
+        }
         cx.notify();
     }
 
@@ -730,6 +774,11 @@ impl MessagesView {
         if text.is_empty() {
             return;
         }
+        if let Some(mid) = self.editing.take() {
+            self.composer.update(cx, |c, cx| c.set_value("", window, cx));
+            self.set_has_text(false, cx);
+            return self.save_edit(mid, text, cx);
+        }
         let Some(p) = self.pane.as_mut().filter(|p| !p.loading) else { return };
         let id = u64::MAX - p.messages.len() as u64;
         p.messages.push(Message {
@@ -741,6 +790,8 @@ impl MessagesView {
             body: MessageBody::Text(text.clone()),
             reactions: Vec::new(),
             reactors: Vec::new(),
+            nickname: None,
+            reply: self.reply_msg.as_ref().map(|r| (if r.from_me { "you".into() } else { r.nickname.clone().unwrap_or_default() }, match &r.body { MessageBody::Text(t) => t.clone(), _ => "Attachment".into() })),
         });
         let mut fly = Animated::new(1.0, Spring::MORPH);
         fly.animate_to(0.0);
@@ -819,7 +870,9 @@ impl MessagesView {
     /// Open a note's popup (0: yours). A music note starts its song, like Instagram.
     fn open_note(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.note_open = Some(id);
+        self.note_closing = false;
         self.note_anim.snap(0.0);
+        self.note_anim.set_spring(Spring::SMOOTH);
         self.note_anim.animate_to(1.0);
         if id != 0 {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Send message"));
@@ -834,7 +887,7 @@ impl MessagesView {
             self._subs.push(sub);
             input.update(cx, |i, cx| i.focus(window, cx));
             self.note_reply = Some(input);
-            if let Some(url) = self.threads.iter().flatten().find(|t| t.id == id).and_then(|t| t.note_audio.clone()) {
+            if let Some(url) = self.note_of(id).and_then(|n| n.2) {
                 crate::media::toggle_audio(cx, &format!("note-{id}"), &url);
             }
         }
@@ -846,14 +899,28 @@ impl MessagesView {
         if let Some(id) = self.note_open {
             crate::media::stop_if(cx, &format!("note-{id}"));
         }
+        // Everything stays until the card has faded out.
+        self.note_closing = true;
+        // Out faster than in, and done once it's nearly gone rather than fully settled.
+        self.note_anim.set_spring(Spring::SNAPPY);
         self.note_anim.animate_to(0.0);
-        self.note_reply = None;
         cx.notify();
     }
 
-    /// Reply to someone's note: it goes to your chat with them.
+    /// A note by popup id: a tray author's (user id) or a 1:1 thread's partner's: (user, note, music url).
+    fn note_of(&self, id: u64) -> Option<(u64, Option<String>, Option<String>)> {
+        if let Some((u, n, a)) = self.tray.iter().find(|(u, ..)| *u == id) {
+            return Some((*u, Some(n.clone()), a.clone()));
+        }
+        self.threads.iter().flatten().find(|t| t.id == id).map(|t| (t.user, t.note.clone(), t.note_audio.clone()))
+    }
+
+    /// Reply to someone's note: it goes to your chat with them (a new one if there's none yet).
     fn reply_to_note(&mut self, id: u64, text: String, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread) = self.threads.iter().flatten().find(|t| t.id == id).cloned() else { return };
+        let Some((user, ..)) = self.note_of(id) else { return };
+        let thread = self.threads.iter().flatten().find(|t| t.id == id || (t.user == user && t.members.len() == 1 && t.title.is_none())).cloned().unwrap_or_else(|| Thread {
+            id: draft_id(user), user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false,
+        });
         self.close_note(cx);
         let data = cx.global::<Data>().0.clone();
         cx.spawn(async move |this, cx| {
@@ -882,24 +949,21 @@ impl MessagesView {
         let (who, note, audio) = if id == 0 {
             (user(cx, 0).clone(), self.my_note.clone(), None)
         } else {
-            let th = self.threads.iter().flatten().find(|t| t.id == id)?;
-            (user(cx, th.user).clone(), th.note.clone(), th.note_audio.clone())
+            let (u, note, audio) = self.note_of(id)?;
+            (user(cx, u).clone(), note, audio)
         };
         let key = format!("note-{id}");
         let playing = crate::media::is_playing(cx, &key);
         // Music notes are "♫ title · artist": title line, artist line.
-        let (line1, line2) = match note.as_deref() {
-            Some(n) if n.starts_with('\u{266B}') => {
-                let rest = n.trim_start_matches('\u{266B}').trim();
-                match rest.split_once(" · ") {
-                    Some((a, b)) => (a.to_string(), Some(b.to_string())),
-                    None => (rest.to_string(), None),
-                }
-            }
-            Some(n) => (n.to_string(), None),
-            None => ("Share a thought...".to_string(), None),
+        // A note is text, a song line ("♫ title · artist"), or text over a song line.
+        let (body, song) = match note.as_deref() {
+            Some(n) => (n.lines().find(|l| !l.starts_with('\u{266B}')).map(str::to_string), n.lines().find(|l| l.starts_with('\u{266B}')).map(|l| l.trim_start_matches('\u{266B}').trim().to_string())),
+            None => (Some("Share a thought...".to_string()), None),
         };
-        let music = audio.is_some();
+        let (title, artist) = match song.as_deref().map(|s| s.split_once(" · ").map_or((s, None), |(a, b)| (a, Some(b)))) {
+            Some((a, b)) => (Some(a.to_string()), b.map(str::to_string)),
+            None => (None, None),
+        };
         let bubble = div()
             .id("note-bubble")
             .max_w(px(300.))
@@ -915,16 +979,20 @@ impl MessagesView {
                 let key = key.clone();
                 d.cursor_pointer().on_click(move |_, _, cx| crate::media::toggle_audio(cx, &key, &url))
             })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .when(music, |d| d.child(ui::icon(if playing { "pause" } else { "play" }, 16., t.text)))
-                    .child(div().type_style(if music { Type::BodyStrong } else { Type::Body }).text_color(if note.is_some() { t.text } else { t.text_tertiary }).line_clamp(3).child(emoji_text(&line1))),
-            )
-            .when_some(line2, |d, a| d.child(div().type_style(Type::Callout).text_color(t.text_secondary).child(a)));
+            .gap_1()
+            .when_some(body, |d, b| d.child(div().type_style(Type::Body).text_color(if note.is_some() { t.text } else { t.text_tertiary }).line_clamp(3).child(emoji_text(&b))))
+            .when_some(title, |d, title| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .when(audio.is_some(), |d| d.child(ui::icon(if playing { "pause" } else { "play" }, 16., t.text)))
+                        .child(div().type_style(Type::CalloutStrong).text_color(t.text).line_clamp(1).child(format!("\u{266B} {title}"))),
+                )
+            })
+            .when_some(artist, |d, a| d.child(div().type_style(Type::Callout).text_color(t.text_secondary).child(a)));
         let footer: AnyElement = if id == 0 {
             div()
                 .w_full()
@@ -980,7 +1048,8 @@ impl MessagesView {
                 .id("note-popup")
                 .absolute()
                 .inset_0()
-                .occlude()
+                // Clicks reach the inbox again the moment you dismiss.
+                .when(!self.note_closing, |d| d.occlude())
                 .bg(gpui_kit::hsla(0., 0., 0., 0.6 * a.min(1.)))
                 .flex()
                 .items_center()
@@ -990,9 +1059,9 @@ impl MessagesView {
                     div()
                         .id("note-card")
                         .relative()
-                        .top(px((1. - a) * 24.))
+                        .top(px((1. - a) * 16.))
                         .opacity(a.min(1.))
-                        .w(px(400. * (0.94 + 0.06 * a)))
+                        .w(px(400. * (0.96 + 0.04 * a)))
                         .px_6()
                         .pt_6()
                         .pb_6()
@@ -1008,6 +1077,404 @@ impl MessagesView {
                         .child(div().relative().pt(px(56.)).flex().flex_col().items_center().child(user_avatar(&who, 180., window, cx)).child(div().absolute().top_0().child(bubble)))
                         .child(div().type_style(Type::Title2).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(if id == 0 { "Your note".to_string() } else { who.username.to_string() }))
                         .child(footer),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Edit: the message's text goes into the composer; Send saves it.
+    fn start_edit(&mut self, mid: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.pane.as_ref().and_then(|p| p.messages.iter().find(|m| m.id == mid)).and_then(|m| match &m.body {
+            MessageBody::Text(t) => Some(t.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        if let Some(p) = self.pane.as_mut() {
+            p.menu = None;
+        }
+        self.editing = Some(mid);
+        self.reply_to = None;
+        self.reply_msg = None;
+        self.composer.update(cx, |c, cx| {
+            c.set_value(text, window, cx);
+            c.focus(window, cx);
+        });
+        self.set_has_text(true, cx);
+        cx.notify();
+    }
+
+    fn save_edit(&mut self, mid: u64, text: String, cx: &mut Context<Self>) {
+        let Some(p) = self.pane.as_mut() else { return };
+        let Some(m) = p.messages.iter_mut().find(|m| m.id == mid) else { return };
+        let before = m.body.clone();
+        m.body = MessageBody::Text(text.clone());
+        let (msg, thread, tid) = (m.clone(), p.thread.clone(), p.thread.id);
+        p.rebuild_rows();
+        p.remeasure_message(mid);
+        let this = cx.entity().downgrade();
+        crate::data::act(
+            cx,
+            "edit the message",
+            move |cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(m) = v.pane.as_mut().filter(|p| p.thread.id == tid).and_then(|p| p.messages.iter_mut().find(|m| m.id == mid)) {
+                        m.body = before;
+                    }
+                    cx.notify();
+                });
+            },
+            move |d| d.edit_message(&thread, &msg, &text),
+        );
+        cx.notify();
+    }
+
+    /// Unsend one of your messages: gone at once, back if Instagram refuses.
+    fn unsend(&mut self, mid: u64, cx: &mut Context<Self>) {
+        let Some(p) = self.pane.as_mut() else { return };
+        p.menu = None;
+        let Some(i) = p.messages.iter().position(|m| m.id == mid) else { return };
+        let msg = p.messages.remove(i);
+        p.rebuild_rows();
+        p.list.remeasure();
+        let (thread, tid) = (p.thread.clone(), p.thread.id);
+        let (this, back) = (cx.entity().downgrade(), msg.clone());
+        crate::data::act(
+            cx,
+            "unsend the message",
+            move |cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(p) = v.pane.as_mut().filter(|p| p.thread.id == tid) {
+                        p.messages.insert(i.min(p.messages.len()), back);
+                        p.rebuild_rows();
+                        p.list.remeasure();
+                    }
+                    cx.notify();
+                });
+            },
+            move |d| d.unsend(&thread, &msg),
+        );
+        cx.notify();
+    }
+
+    fn forward_to(&mut self, to: Thread, cx: &mut Context<Self>) {
+        let (Some(msg), Some(from)) = (self.forwarding.take(), self.pane.as_ref().map(|p| p.thread.clone())) else { return };
+        let data = cx.global::<Data>().0.clone();
+        let name = thread_name(cx, &to);
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { data.forward(&from, &msg, &to) }).await;
+            this.update(cx, |_, cx| match result {
+                Ok(()) => crate::shell::toast(cx, format!("Forwarded to {name}"), "", 0),
+                Err(e) => crate::shell::toast(cx, "Couldn't forward", e, 3),
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Pin / unpin a chat (pinned ones sit on top).
+    fn toggle_pin(&mut self, tid: u64, cx: &mut Context<Self>) {
+        self.thread_menu = None;
+        let Some(list) = self.threads.as_mut() else { return };
+        let Some(t) = list.iter_mut().find(|t| t.id == tid) else { return };
+        t.pinned = !t.pinned;
+        let (thread, on) = (t.clone(), t.pinned);
+        pin_sort(list);
+        self.inbox.remeasure();
+        let this = cx.entity().downgrade();
+        crate::data::act(
+            cx,
+            if on { "pin the chat" } else { "unpin the chat" },
+            move |cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(list) = v.threads.as_mut() {
+                        if let Some(t) = list.iter_mut().find(|t| t.id == tid) {
+                            t.pinned = !on;
+                        }
+                        pin_sort(list);
+                    }
+                    cx.notify();
+                });
+            },
+            move |d| d.pin_thread(&thread, on),
+        );
+        cx.notify();
+    }
+
+    /// Mute / unmute a chat's notifications (Instagram too).
+    fn toggle_mute(&mut self, tid: u64, cx: &mut Context<Self>) {
+        self.thread_menu = None;
+        let Some(thread) = self.threads.iter().flatten().find(|t| t.id == tid).cloned() else { return };
+        let on = !self.mute.get(&tid).copied().unwrap_or(thread.muted);
+        self.mute.insert(tid, on);
+        if let Some(t) = self.threads.as_mut().and_then(|l| l.iter_mut().find(|t| t.id == tid)) {
+            t.muted = on;
+        }
+        crate::shell::toast(cx, if on { "Chat muted" } else { "Chat unmuted" }, "", 0);
+        let this = cx.entity().downgrade();
+        crate::data::act(
+            cx,
+            if on { "mute the chat" } else { "unmute the chat" },
+            move |cx| {
+                let _ = this.update(cx, |v, cx| {
+                    v.mute.insert(tid, !on);
+                    cx.notify();
+                });
+            },
+            move |d| d.mute_thread(&thread, on),
+        );
+        cx.notify();
+    }
+
+    /// Delete a chat (for you): it leaves the list at once.
+    fn delete_chat(&mut self, tid: u64, cx: &mut Context<Self>) {
+        self.thread_menu = None;
+        let Some(list) = self.threads.as_mut() else { return };
+        let Some(i) = list.iter().position(|t| t.id == tid) else { return };
+        let thread = list.remove(i);
+        self.inbox.splice(i..i + 1, 0);
+        if self.pane.as_ref().is_some_and(|p| p.thread.id == tid) {
+            self.pane = None;
+        }
+        let (this, back) = (cx.entity().downgrade(), thread.clone());
+        crate::data::act(
+            cx,
+            "delete the chat",
+            move |cx| {
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(list) = v.threads.as_mut() {
+                        let at = i.min(list.len());
+                        list.insert(at, back);
+                        v.inbox.splice(at..at, 1);
+                    }
+                    cx.notify();
+                });
+            },
+            move |d| d.delete_thread(&thread),
+        );
+        cx.notify();
+    }
+
+    /// Alt+Up / Alt+Down: the chat above / below in the list.
+    fn step_chat(&mut self, dir: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(list) = self.threads.as_ref().filter(|l| !l.is_empty()) else { return };
+        let at = self.pane.as_ref().and_then(|p| list.iter().position(|t| t.id == p.thread.id));
+        let next = match at {
+            Some(i) => (i as i32 + dir).clamp(0, list.len() as i32 - 1) as usize,
+            None => 0,
+        };
+        let id = list[next].id;
+        self.open_thread(id, window, cx);
+    }
+
+    /// Ctrl+F: search the open chat's loaded messages.
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane.is_none() {
+            return;
+        }
+        if let Some(sr) = &self.search {
+            sr.input.update(cx, |i, cx| i.focus(window, cx));
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search this chat"));
+        let sub = cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, _, cx| match ev {
+            InputEvent::Change => {
+                let q = input.read(cx).value().trim().to_lowercase();
+                let hits: Vec<u64> = match (this.pane.as_ref(), q.is_empty()) {
+                    (Some(p), false) => p.messages.iter().filter(|m| matches!(&m.body, MessageBody::Text(t) if t.to_lowercase().contains(&q))).map(|m| m.id).collect(),
+                    _ => Vec::new(),
+                };
+                if let Some(sr) = this.search.as_mut() {
+                    sr.at = hits.len().saturating_sub(1);
+                    sr.hits = hits;
+                }
+                this.reveal_hit(cx);
+            }
+            InputEvent::PressEnter { .. } => this.next_hit(-1, cx),
+            _ => {}
+        });
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.search = Some(ThreadSearch { input, hits: Vec::new(), at: 0, _sub: sub });
+        cx.notify();
+    }
+
+    /// Move to the previous (`-1`, older) or next match and scroll to it.
+    fn next_hit(&mut self, dir: i32, cx: &mut Context<Self>) {
+        if let Some(sr) = self.search.as_mut().filter(|s| !s.hits.is_empty()) {
+            sr.at = (sr.at as i32 + dir).rem_euclid(sr.hits.len() as i32) as usize;
+        }
+        self.reveal_hit(cx);
+    }
+
+    fn reveal_hit(&mut self, cx: &mut Context<Self>) {
+        let Some(mid) = self.search.as_ref().and_then(|s| s.hits.get(s.at)).copied() else { return cx.notify() };
+        if let Some(p) = self.pane.as_mut()
+            && let Some(row) = p.rows.iter().position(|r| matches!(r, Row::Msg { ix, .. } if p.messages[*ix].id == mid))
+        {
+            p.list.set_follow_mode(gpui_kit::FollowMode::Normal);
+            p.list.scroll_to_reveal_item(row);
+        }
+        cx.notify();
+    }
+
+    /// Messages-wide keys: Ctrl+F, Alt+Up/Down, Ctrl+Shift+M, Esc closes search / menus.
+    fn on_key(&mut self, e: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let ctrl = k.modifiers.control || k.modifiers.platform;
+        match k.key.as_str() {
+            "f" if ctrl && !k.modifiers.shift => self.open_search(window, cx),
+            "m" if ctrl && k.modifiers.shift => {
+                if let Some(tid) = self.pane.as_ref().map(|p| p.thread.id) {
+                    self.toggle_mute(tid, cx);
+                }
+            }
+            "up" if k.modifiers.alt => self.step_chat(-1, window, cx),
+            "down" if k.modifiers.alt => self.step_chat(1, window, cx),
+            "escape" if self.search.is_some() || self.thread_menu.is_some() || self.forwarding.is_some() || self.editing.is_some() => {
+                self.search = None;
+                self.thread_menu = None;
+                self.forwarding = None;
+                if self.editing.take().is_some() {
+                    self.composer.update(cx, |c, cx| c.set_value("", window, cx));
+                    self.set_has_text(false, cx);
+                }
+                cx.notify();
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// Search bar over the open chat.
+    fn search_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sr = self.search.as_ref()?;
+        let a = crate::widgets::enter("search-in", Spring::SNAPPY, window, cx);
+        let t = theme(cx).clone();
+        let label = if sr.hits.is_empty() { "No results".to_string() } else { format!("{} of {}", sr.hits.len() - sr.at, sr.hits.len()) };
+        Some(
+            div()
+                .flex_shrink_0()
+                .opacity(a)
+                .px_4()
+                .py_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(t.border_subtle)
+                .child(ui::icon("search", 16., t.text_secondary))
+                .child(div().flex_1().type_style(Type::Body).child(Input::new(&sr.input)))
+                .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(label))
+                .child(IconButton::new("search-up", "chevron-left").side(16.).on_click(cx.listener(|this, _, _, cx| this.next_hit(-1, cx))))
+                .child(IconButton::new("search-down", "chevron-right").side(16.).on_click(cx.listener(|this, _, _, cx| this.next_hit(1, cx))))
+                .child(IconButton::new("search-close", "x").side(16.).on_click(cx.listener(|this, _, _, cx| {
+                    this.search = None;
+                    cx.notify();
+                })))
+                .into_any_element(),
+        )
+    }
+
+    /// Right-click menu on a chat row.
+    fn thread_menu_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (tid, pos) = self.thread_menu?;
+        // Popover entrance: fade + 6 px drop from the pointer (snappy).
+        let a = crate::widgets::enter(ElementId::NamedInteger("tm-in".into(), tid), Spring::SNAPPY, window, cx);
+        let th = self.threads.iter().flatten().find(|t| t.id == tid)?.clone();
+        let t = theme(cx).clone();
+        let muted = self.mute.get(&tid).copied().unwrap_or(th.muted);
+        let item = |id: &'static str, label: &'static str, danger: bool| {
+            div().id(id).h(px(34.)).px_3().flex().items_center().rounded(radius::MD).cursor_pointer().hover(|s| s.bg(theme_hover())).type_style(Type::Callout).text_color(if danger { t.heart } else { t.text }).child(label)
+        };
+        Some(
+            gpui_kit::deferred(
+                gpui_kit::anchored().position(pos).child(
+                    div()
+                        .id("thread-menu")
+                        .relative()
+                        .top(px((1. - a) * -6.))
+                        .opacity(a)
+                        .occlude()
+                        .w(px(180.))
+                        .p_1()
+                        .rounded(radius::LG)
+                        .bg(t.surface3)
+                        .shadow(t.e2())
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.thread_menu = None;
+                            cx.notify();
+                        }))
+                        .child(item("tm-pin", if th.pinned { "Unpin" } else { "Pin" }, false).on_click(cx.listener(move |this, _, _, cx| this.toggle_pin(tid, cx))))
+                        .child(item("tm-mute", if muted { "Unmute" } else { "Mute" }, false).on_click(cx.listener(move |this, _, _, cx| this.toggle_mute(tid, cx))))
+                        .child(item("tm-delete", "Delete chat", true).on_click(cx.listener(move |this, _, _, cx| this.delete_chat(tid, cx)))),
+                ),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
+    /// "Forward to…": your chats; click one.
+    fn forward_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let fid = self.forwarding.as_ref()?.id;
+        let a = crate::widgets::enter(ElementId::NamedInteger("fwd-in".into(), fid), Spring::SMOOTH, window, cx);
+        let t = theme(cx).clone();
+        let rows: Vec<AnyElement> = self
+            .threads
+            .iter()
+            .flatten()
+            .take(40)
+            .map(|th| {
+                let u = user(cx, th.user).clone();
+                let (name, to) = (thread_name(cx, th), th.clone());
+                div()
+                    .id(ElementId::NamedInteger("fwd-to".into(), th.id))
+                    .px_4()
+                    .py_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.forward_to(to.clone(), cx)))
+                    .child(user_avatar(&u, 40., window, cx))
+                    .child(div().flex_1().min_w_0().type_style(Type::Body).text_color(t.text).truncate().child(name))
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .id("forward")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui_kit::hsla(0., 0., 0., 0.6 * a))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.forwarding = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("forward-card")
+                        .relative()
+                        .top(px((1. - a) * 16.))
+                        .opacity(a)
+                        .w(px(380.))
+                        .max_h(px(520.))
+                        .rounded(radius::XL)
+                        .bg(t.surface2)
+                        .shadow(t.e3())
+                        .flex()
+                        .flex_col()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(div().h(px(48.)).flex().items_center().justify_center().border_b_1().border_color(t.border).type_style(Type::BodyStrong).text_color(t.text).child("Forward to"))
+                        .child(div().id("forward-list").flex_1().overflow_y_scroll().py_1().children(rows)),
                 )
                 .into_any_element(),
         )
@@ -1141,7 +1608,7 @@ impl MessagesView {
     }
 
     /// Discord-style tiles above the composer: preview, name, remove.
-    fn attachment_tray(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn attachment_tray(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.attachments.is_empty() {
             return None;
         }
@@ -1159,9 +1626,13 @@ impl MessagesView {
                 .overflow_x_scroll()
                 .children(self.attachments.iter().map(|a| {
                     let id = a.id;
+                    // Each tile drops in as it's added (morph).
+                    let e = crate::widgets::enter(ElementId::NamedInteger("attachment-in".into(), id), Spring::MORPH, window, cx);
                     div()
                         .id(ElementId::NamedInteger("attachment".into(), id))
                         .relative()
+                        .top(px((1. - e) * 10.))
+                        .opacity(e)
                         .w(px(136.))
                         .flex_shrink_0()
                         .p_2()
@@ -1288,6 +1759,7 @@ impl MessagesView {
     }
 
     fn gif_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let a = crate::widgets::enter("gif-in", Spring::SNAPPY, window, cx);
         let g = self.gifs.as_ref()?;
         let t = theme(cx).clone();
         let tab = |id: &'static str, label: &'static str, on: bool, stickers: bool| {
@@ -1338,13 +1810,13 @@ impl MessagesView {
                 }))
                 .into_any_element(),
         };
-        let _ = window;
         Some(
             div()
                 .id("gif-panel")
                 .absolute()
                 .right(px(16.))
-                .bottom(px(64.))
+                .bottom(px(64. - (1. - a) * 8.))
+                .opacity(a)
                 .w(px(340.))
                 .p_3()
                 .rounded(radius::XL)
@@ -1432,10 +1904,11 @@ impl MessagesView {
         let rec = self.recording.as_ref()?;
         let t = theme(cx).clone();
         let ms = rec.started.elapsed().as_millis() as u64;
-        let _ = window;
         let live = rec.recorder.lock().unwrap().is_some();
+        let a = crate::widgets::enter("rec-in", Spring::SNAPPY, window, cx);
         Some(
             div()
+                .opacity(a)
                 .h(px(46.))
                 .px_2()
                 .rounded(px(23.))
@@ -1630,7 +2103,7 @@ impl MessagesView {
                     None => {
                         let id = draft_id(user);
                         if !v.threads.iter().flatten().any(|t| t.id == id) {
-                            let draft = Thread { id, user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None };
+                            let draft = Thread { id, user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false };
                             let list = v.threads.get_or_insert_with(Vec::new);
                             list.insert(0, draft);
                             v.inbox.splice(0..0, 1);
@@ -1664,9 +2137,17 @@ impl MessagesView {
             _ if thread.unread_count > 1 => (format!("{} new messages", thread.unread_count), true),
             _ => (thread.preview.clone(), true),
         };
+        let pinned = thread.pinned;
+        let pin_mark = pinned.then(|| crate::emoji_picker::emoji_image('\u{1F4CC}', 14., cx));
         div()
+            .id(ElementId::NamedInteger("inbox-row".into(), id))
             .h(px(ROW_H))
             .px_2()
+            // Right-click: Pin · Mute · Delete.
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &gpui_kit::MouseDownEvent, _, cx| {
+                this.thread_menu = Some((id, e.position));
+                cx.notify();
+            }))
             .child(
                 Pressable::new(ElementId::Integer(id))
                     .radius(radius::LG)
@@ -1701,10 +2182,11 @@ impl MessagesView {
                                     .type_style(Type::Callout)
                                     .text_color(if thread.unread { t.text } else { t.text_secondary })
                                     .when(thread.unread, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                    .child(div().min_w_0().truncate().child(emoji_text(&snippet)))
+                                    .child(crate::widgets::emoji_line(&snippet, 15., cx))
                                     .when(stamp, |d| d.child(div().flex_shrink_0().child(format!(" · {}", mock::relative_time(thread.last_at))))),
                             ),
                     )
+                    .children(pin_mark.map(|m| div().flex_shrink_0().child(m)))
                     .when(self.mute.get(&id).copied().unwrap_or(thread.muted), |d| d.child(ui::icon("bell-off", 16., t.text_secondary).flex_shrink_0()))
                     .when(thread.unread, |d| d.child(div().size(px(8.)).rounded(radius::FULL).bg(t.accent).flex_shrink_0())),
             )
@@ -1804,6 +2286,8 @@ impl MessagesView {
         let p = self.pane.as_mut().expect("pane");
         let m = p.messages[ix].clone();
         let mine = m.from_me;
+        let hit = self.search.as_ref().and_then(|s| s.hits.get(s.at)) == Some(&m.id);
+        let p = self.pane.as_mut().expect("pane");
         let menu_open = p.menu == Some(row_ix);
         let actions = if menu_open { 1.0 } else if p.hovered == Some(row_ix) { p.bar.value() } else { 0.0 };
         let failed = p.failed.contains(&m.id);
@@ -1836,20 +2320,24 @@ impl MessagesView {
                     .bg(if mine { t.bubble_out } else { t.surface2 })
                     .text_color(if mine { t.on_accent } else { t.text })
                     .type_style(Type::Message)
-                    .child(crate::widgets::selectable(ElementId::NamedInteger("msg-text".into(), m.id), text.clone(), 0))
+                    .child(crate::widgets::selectable(ElementId::NamedInteger("msg-text".into(), m.id), text.clone(), 0, if mine { t.on_accent } else { t.text }, Type::Message, cx))
                     .into_any_element(),
             },
             MessageBody::Image { seed, aspect } => {
                 let w = 236f32.min(340. * aspect.ratio());
                 let h = w / aspect.ratio();
                 let seed = *seed;
+                let (rect, tracker) = crate::media_view::track(ElementId::NamedInteger("mimg-rect".into(), m.id), window, cx);
                 div()
                     .id(ElementId::Name(format!("mimg-open-{}", m.id).into()))
+                    .relative()
                     .cursor_pointer()
                     .on_click(move |e, _, cx| {
-                        let open = crate::media_view::MediaOpen { key: format!("photo-{seed}"), seed, ratio: w / h, video: None, origin: crate::media_view::origin_around(e.position(), w, h) };
+                        let origin = rect.get().unwrap_or_else(|| crate::media_view::origin_around(e.position(), w, h));
+                        let open = crate::media_view::MediaOpen { key: format!("photo-{seed}"), seed, ratio: w / h, video: None, origin };
                         crate::media_view::click(cx, e.click_count(), open);
                     })
+                    .child(tracker)
                     .child(photo(ElementId::Name(format!("mimg-{}", m.id).into()), seed, w, h).radius(radius::BUBBLE))
                     .into_any_element()
             }
@@ -1893,9 +2381,14 @@ impl MessagesView {
                     .child(div().type_style(Type::Caption).text_color(if mine { t.on_accent } else { t.text_secondary }).child(if total == 0 { "Voice message".to_owned() } else { format!("{}:{:02}", shown / 60_000, shown / 1000 % 60) }))
                     .into_any_element()
             }
-            MessageBody::Sticker { seed, aspect } => {
-                let w = 140f32.min(140. * aspect.ratio());
-                photo(ElementId::Name(format!("mstk-{}", m.id).into()), *seed, w, w / aspect.ratio()).into_any_element()
+            MessageBody::Sticker { seed, aspect, anim } => {
+                let w = 160f32.min(160. * aspect.ratio());
+                let h = w / aspect.ratio();
+                // Animated once its frames are decoded; the still until then.
+                match anim.as_deref().and_then(|u| crate::anim::get(u, (w * 2.) as u32, cx)) {
+                    Some(img) => gpui_kit::img(gpui_kit::ImageSource::Render(img)).w(px(w)).h(px(h)).rounded(radius::LG).object_fit(gpui_kit::ObjectFit::Contain).into_any_element(),
+                    None => photo(ElementId::Name(format!("mstk-{}", m.id).into()), *seed, w, h).radius(radius::LG).into_any_element(),
+                }
             }
             MessageBody::ViewOnce { replayable } => div()
                 .px(px(12.))
@@ -2009,10 +2502,12 @@ impl MessagesView {
         });
 
         // "Reactions": who reacted with what; your own row takes it back.
+        let ra = if reactors_open { crate::widgets::enter(ElementId::NamedInteger("reactors-in".into(), m.id), Spring::SNAPPY, window, cx) } else { 0. };
         let reactors_list = reactors_open.then(|| {
             let msg_ix = ix;
             div()
                 .id("reactors")
+                .opacity(ra)
                 .occlude()
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     if let Some(p) = this.pane.as_mut() {
@@ -2021,7 +2516,7 @@ impl MessagesView {
                     }
                 }))
                 .absolute()
-                .top(px(-8.))
+                .top(px(-8. + (1. - ra) * 6.))
                 .when(mine, |d| d.right(px(0.)))
                 .when(!mine, |d| d.left(px(0.)))
                 .w(px(260.))
@@ -2065,12 +2560,15 @@ impl MessagesView {
         });
 
         // "+" on the reaction bar: any emoji.
+        let fa = if p.full_picker == Some(row_ix) { crate::widgets::enter(ElementId::NamedInteger("react-picker-in".into(), m.id), Spring::SNAPPY, window, cx) } else { 0. };
+        let p = self.pane.as_mut().expect("pane");
         let full_picker = (p.full_picker == Some(row_ix)).then(|| {
             let msg_ix = ix;
             let this = cx.entity().downgrade();
             div()
                 .absolute()
-                .bottom(px(44.))
+                .bottom(px(44. - (1. - fa) * 8.))
+                .opacity(fa)
                 .when(mine, |d| d.right_0())
                 .when(!mine, |d| d.left_0())
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -2158,6 +2656,8 @@ impl MessagesView {
             MessageBody::Text(text) => Some(text.clone()),
             _ => None,
         };
+        let can_edit = copy.is_some();
+        let ma = if menu_open { crate::widgets::enter(ElementId::NamedInteger("msg-menu-in".into(), m.id), Spring::SNAPPY, window, cx) } else { 0. };
         let more_menu = menu_open.then(|| {
             let item = |id: &'static str, label: &'static str, enabled: bool| {
                 div()
@@ -2175,7 +2675,8 @@ impl MessagesView {
             div()
                 .id("msg-menu")
                 .absolute()
-                .bottom(px(36.))
+                .bottom(px(36. - (1. - ma) * 6.))
+                .opacity(ma)
                 .when(mine, |d| d.right_0())
                 .when(!mine, |d| d.left_0())
                 .w(px(160.))
@@ -2199,8 +2700,24 @@ impl MessagesView {
                     }
                     cx.notify();
                 })))
-                // Unsending isn't wired to Instagram yet.
-                .child(item("menu-unsend", "Unsend", false))
+                .when(mine && can_edit && m.id <= LOCAL_IDS, |d| {
+                    let mid = m.id;
+                    d.child(item("menu-edit", "Edit", true).on_click(cx.listener(move |this, _, window, cx| this.start_edit(mid, window, cx))))
+                })
+                .child(item("menu-forward", "Forward", m.id <= LOCAL_IDS).on_click({
+                    let msg = m.clone();
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.pane.as_mut() {
+                            p.menu = None;
+                        }
+                        this.forwarding = Some(msg.clone());
+                        cx.notify();
+                    })
+                }))
+                .when(mine && m.id <= LOCAL_IDS, |d| {
+                    let mid = m.id;
+                    d.child(item("menu-unsend", "Unsend", true).on_click(cx.listener(move |this, _, _, cx| this.unsend(mid, cx))))
+                })
         });
         let hover_actions = (actions > 0.01).then(|| {
             div()
@@ -2262,15 +2779,38 @@ impl MessagesView {
                 div()
                     .flex()
                     .flex_col()
-                    .when(mine, |d| d.items_end())
+                    .when(mine, |d| d.items_end()).when(!mine, |d| d.items_start())
                     .max_w(relative(0.7))
-                    .when(group && !mine && first, |d| {
-                        d.child(div().pl(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(other.username.clone()))
+                    .when(group && !mine && first && m.reply.is_none(), |d| {
+                        d.child(div().pl(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(m.nickname.clone().unwrap_or_else(|| other.username.to_string())))
+                    })
+                    // Instagram's reply: "X replied to Y" over a dimmed quote with a bar on the sender's side.
+                    .when_some(m.reply.clone(), |d, (whose, quoted)| {
+                        let who = if mine { "You".to_string() } else { m.nickname.clone().unwrap_or_else(|| other.username.to_string()) };
+                        let whose = if whose.is_empty() { "a message".to_string() } else { whose };
+                        let quote = div()
+                            .max_w(px(260.))
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(radius::BUBBLE)
+                            .bg(t.surface2)
+                            .opacity(0.7)
+                            .type_style(Type::Callout)
+                            .text_color(t.text_secondary)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(quoted);
+                        let bar = div().w(px(3.)).rounded(radius::FULL).bg(t.border_subtle);
+                        d.child(div().px(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(format!("{who} replied to {whose}")))
+                            .child(div().flex().flex_row().gap(px(6.)).pb(px(2.)).children(if mine { [quote, bar] } else { [bar, quote] }))
                     })
                     .child(
                         div()
                             .id("bubble")
                             .relative()
+                            // The Ctrl+F match on screen.
+                            .when(hit, |d| d.rounded(radius::BUBBLE).border_2().border_color(t.accent))
                             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                                 if e.click_count() == 2 {
                                     this.heart(ix, cx);
@@ -2363,7 +2903,8 @@ impl MessagesView {
                 .flex_1()
                 .into_any_element()
         };
-        div().size_full().flex().flex_col().child(header).child(body).into_any_element()
+        let search = self.search_bar(window, cx);
+        div().size_full().flex().flex_col().child(header).children(search).child(body).into_any_element()
     }
 
     /// Instagram's inbox header: account name, compose, a search pill, then "Messages · Requests".
@@ -2371,7 +2912,15 @@ impl MessagesView {
     fn notes_tray(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let me = user(cx, 0).clone();
         let mut items = vec![note_item("note-me", &me, "Your note".into(), self.my_note.clone(), window, cx).on_click(cx.listener(|this, _, window, cx| this.open_note(0, window, cx)))];
-        for th in self.threads.iter().flatten().filter(|th| th.note.is_some()) {
+        // Instagram's own tray has everyone; per-thread notes are only the fallback (mock mode).
+        for (u, note, _) in &self.tray {
+            let (id, who) = (*u, user(cx, *u).clone());
+            items.push(
+                note_item(ElementId::NamedInteger("tray-note".into(), id), &who, who.username.clone().into(), Some(note.clone()), window, cx)
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_note(id, window, cx))),
+            );
+        }
+        for th in self.threads.iter().flatten().filter(|th| th.note.is_some() && self.tray.is_empty()) {
             let u = user(cx, th.user).clone();
             let id = th.id;
             items.push(
@@ -2409,7 +2958,7 @@ impl MessagesView {
                             .items_center()
                             .gap_1()
                             .cursor_pointer()
-                            .on_click(|_, _, cx| crate::shell::toast(cx, "Switching accounts isn't available yet", "Lumen uses one account at a time.", 2))
+                            .on_click(|_, _, cx| crate::shell::open_accounts(cx))
                             .child(div().type_style(Type::Title2).text_color(t.text).child(me))
                             .child(ui::icon("chevron-down", 16., t.text)),
                     )
@@ -2585,10 +3134,7 @@ impl MessagesView {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.mute.insert(tid, !muted);
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_mute(tid, cx)))
                     .child(div().flex_1().type_style(Type::Body).text_color(t.text).child("Mute messages"))
                     .child(switch(muted, &t)),
             )
@@ -2602,6 +3148,63 @@ impl MessagesView {
                     .on_click(move |_, _, cx| crate::shell::open_profile(cx, uid))
                     .child(div().type_style(Type::Body).text_color(t.text).child("View profile")),
             )
+            .child(self.shared_media(window, cx))
+            .into_any_element()
+    }
+
+    /// Photos and videos in the loaded part of the chat, newest first; a tile opens the viewer.
+    fn shared_media(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        let Some(p) = self.pane.as_ref() else { return div().into_any_element() };
+        let items: Vec<(u64, u64, f32, Option<String>)> = p
+            .messages
+            .iter()
+            .rev()
+            .filter_map(|m| match &m.body {
+                MessageBody::Image { seed, aspect } => Some((m.id, *seed, aspect.ratio(), None)),
+                MessageBody::Video { seed, aspect, url } => Some((m.id, *seed, aspect.ratio(), url.clone())),
+                _ => None,
+            })
+            .take(60)
+            .collect();
+        let tile = 92.;
+        let _ = window;
+        div()
+            .id("shared-media")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .border_t_1()
+            .border_color(t.border_subtle)
+            .child(div().px_4().pt_4().pb_2().type_style(Type::BodyStrong).text_color(t.text).child("Media"))
+            .child(if items.is_empty() {
+                div().px_4().type_style(Type::Callout).text_color(t.text_secondary).child("Photos and videos you share appear here.").into_any_element()
+            } else {
+                div()
+                    .px_2()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(2.))
+                    .children(items.into_iter().map(|(mid, seed, ratio, video)| {
+                        let is_video = video.is_some();
+                        let (rect, tracker) = crate::media_view::track(ElementId::NamedInteger("shared-rect".into(), mid), window, cx);
+                        div()
+                            .id(ElementId::NamedInteger("shared".into(), mid))
+                            .relative()
+                            .size(px(tile))
+                            .cursor_pointer()
+                            .on_click(move |e, _, cx| {
+                                let key = if video.is_some() { format!("dm-{mid}") } else { format!("photo-{seed}") };
+                                let origin = rect.get().unwrap_or_else(|| crate::media_view::origin_around(e.position(), tile, tile));
+                                crate::shell::open_media(cx, crate::media_view::MediaOpen { key, seed, ratio, video: video.clone(), origin });
+                            })
+                            .child(tracker)
+                            .child(photo(ElementId::NamedInteger("shared-img".into(), mid), seed, tile, tile))
+                            .when(is_video, |d| d.child(div().absolute().top(px(6.)).right(px(6.)).child(ui::icon("play", 14., gpui_kit::white()))))
+                    }))
+                    .into_any_element()
+            })
             .into_any_element()
     }
 
@@ -2734,6 +3337,22 @@ impl MessagesView {
                     });
                 }, cx))
         });
+        let editing_bar = self.editing.map(|_| {
+            div()
+                .px_2()
+                .pb_2()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().type_style(Type::Caption).text_color(t.accent).child("Editing message"))
+                .child(IconButton::new("cancel-edit", "x").side(14.).on_click(cx.listener(|this, _, window, cx| {
+                    this.editing = None;
+                    this.composer.update(cx, |c, cx| c.set_value("", window, cx));
+                    this.set_has_text(false, cx);
+                    cx.notify();
+                })))
+        });
         let reply = self.reply_to.clone().map(|name| {
             div()
                 .px_2()
@@ -2758,7 +3377,8 @@ impl MessagesView {
             .children(picker)
             .children(gif_panel)
             .children(recording_bar)
-            .children(self.attachment_tray(cx))
+            .children(self.attachment_tray(window, cx))
+            .children(editing_bar)
             .children(reply)
             // Ctrl+V with an image or files: attach instead of pasting text.
             .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
@@ -2837,6 +3457,11 @@ fn note_item(id: impl Into<ElementId>, u: &mock::User, name: SharedString, note:
         Some(n) => (n, t.text),
         None => ("Note...".to_string(), t.text_tertiary),
     };
+    // Text + song notes: the song rides above the text in small type.
+    let (song, text) = match text.split_once('\n') {
+        Some((body, song)) => (Some(song.to_string()), body.to_string()),
+        None => (None, text),
+    };
     Pressable::new(id)
         .radius(radius::LG)
         .w(px(96.))
@@ -2858,7 +3483,21 @@ fn note_item(id: impl Into<ElementId>, u: &mock::User, name: SharedString, note:
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(div().flex_shrink_0().max_w(px(140.)).px(px(10.)).py(px(6.)).rounded(px(20.)).bg(t.surface3).shadow(t.e1()).type_style(Type::Caption).text_color(color).truncate().child(emoji_text(&text)))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(140.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(20.))
+                        .bg(t.surface3)
+                        .shadow(t.e1())
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .when_some(song, |d, s| d.child(div().max_w_full().truncate().type_style(Type::Caption).text_color(t.text_secondary).child(s)))
+                        .child(div().max_w_full().truncate().type_style(Type::Caption).text_color(color).child(emoji_text(&text))),
+                )
                 .child(div().ml(px(-20.)).mt(px(2.)).size(px(6.)).rounded(radius::FULL).bg(t.surface3)),
         )
 }
@@ -2912,8 +3551,10 @@ impl Render for MessagesView {
         // Advance every spring this view owns; frames continue only while something moves.
         let mut moving = self.send.tick() | self.emoji_p.tick() | self.note_anim.tick();
         // The note popup finished closing.
-        if self.note_open.is_some() && self.note_reply.is_none() && self.note_anim.is_settled() && self.note_anim.value() < 0.01 {
+        if self.note_closing && (self.note_anim.is_settled() || self.note_anim.value() < 0.03) {
             self.note_open = None;
+            self.note_reply = None;
+            self.note_closing = false;
         }
         if let Some(p) = self.pane.as_mut() {
             moving |= p.appear.tick() | p.bar.tick();
@@ -3062,6 +3703,8 @@ impl Render for MessagesView {
         };
         let new_msg = self.new_msg.is_some().then(|| self.new_message_view(window, cx));
         let note_popup = self.note_popup(window, cx);
+        let thread_menu = self.thread_menu_view(window, cx);
+        let forward = self.forward_view(window, cx);
 
         div()
             .size_full()
@@ -3083,6 +3726,9 @@ impl Render for MessagesView {
             .child(pane)
             .children(new_msg)
             .children(note_popup)
+            .children(forward)
+            .children(thread_menu)
+            .capture_key_down(cx.listener(Self::on_key))
             // Drop photos / videos anywhere on Messages to attach them to the open chat.
             .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _, cx| {
                 if this.pane.is_some() {
@@ -3097,12 +3743,12 @@ mod tests {
     use super::*;
 
     fn msg(id: u64, mine: bool, text: &str) -> Message {
-        Message { id, thread: 1, from_me: mine, sender: if mine { 0 } else { 1 }, sent_at: 0, body: MessageBody::Text(text.into()), reactions: vec![], reactors: vec![] }
+        Message { id, thread: 1, from_me: mine, sender: if mine { 0 } else { 1 }, sent_at: 0, body: MessageBody::Text(text.into()), reactions: vec![], reactors: vec![], nickname: None, reply: None }
     }
 
     #[test]
     fn only_newly_arrived_incoming_messages_notify() {
-        let t = |id: u64, last_at: i64, unread: bool, preview: &str| Thread { id, user: 0, members: vec![0], title: None, last_from_me: preview.starts_with("You: "), seen_at: None, preview: preview.into(), last_at, unread, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None };
+        let t = |id: u64, last_at: i64, unread: bool, preview: &str| Thread { id, user: 0, members: vec![0], title: None, last_from_me: preview.starts_with("You: "), seen_at: None, preview: preview.into(), last_at, unread, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false };
         let old = vec![t(1, 10, true, "hey"), t(2, 10, false, "ok"), t(3, 10, false, "x")];
         let new = vec![t(1, 10, true, "hey"), t(2, 20, true, "new!"), t(3, 20, false, "You: mine"), t(4, 5, true, "first")];
         let ids: Vec<u64> = new_incoming(&old, &new).iter().map(|t| t.id).collect();

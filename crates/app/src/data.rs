@@ -41,6 +41,10 @@ pub trait DataSource: Send + Sync + 'static {
     fn my_note(&self) -> Option<String> {
         None
     }
+    /// Everyone else's notes above the inbox: (user, note, music preview url).
+    fn notes_tray(&self) -> Vec<(u64, String, Option<String>)> {
+        Vec::new()
+    }
     /// Replies under one comment ("View replies (n)").
     fn replies(&self, _post: &Post, _comment: &CommentData) -> Vec<CommentData> {
         Vec::new()
@@ -139,6 +143,51 @@ pub trait DataSource: Send + Sync + 'static {
     fn send_voice(&self, _thread: &Thread, _m4a: &[u8], _amplitudes: &[f32]) -> Result<(), String> {
         Ok(())
     }
+    /// Someone's current story, if they have one (profile avatar ring).
+    fn story_of(&self, _user: u64) -> Option<Story> {
+        None
+    }
+    /// Reels tab: first page, then (`more`) the next ones.
+    fn reels(&self, _more: bool) -> Vec<Post> {
+        Vec::new()
+    }
+    /// Explore grid: first page, then (`more`) the next ones.
+    fn explore(&self, _more: bool) -> Vec<Post> {
+        Vec::new()
+    }
+    /// Saved posts: all, or one collection.
+    fn saved(&self, _collection: Option<&str>) -> Vec<Post> {
+        Vec::new()
+    }
+    fn collections(&self) -> Vec<SavedCollection> {
+        Vec::new()
+    }
+    /// Your profile's editable fields.
+    fn profile_form(&self) -> Option<ProfileForm> {
+        None
+    }
+    fn save_profile(&self, _form: &ProfileForm) -> Result<(), String> {
+        Ok(())
+    }
+    fn pin_thread(&self, _thread: &Thread, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn mute_thread(&self, _thread: &Thread, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn delete_thread(&self, _thread: &Thread) -> Result<(), String> {
+        Ok(())
+    }
+    fn edit_message(&self, _thread: &Thread, _message: &Message, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn unsend(&self, _thread: &Thread, _message: &Message) -> Result<(), String> {
+        Ok(())
+    }
+    /// Send a message (text, photo, video or shared post) on to another chat.
+    fn forward(&self, _from: &Thread, _message: &Message, _to: &Thread) -> Result<(), String> {
+        Ok(())
+    }
     fn set_repost(&self, _post: &Post, _on: bool) -> Result<(), String> {
         Ok(())
     }
@@ -165,6 +214,23 @@ pub trait DataSource: Send + Sync + 'static {
     }
     /// Tell Instagram a story frame was viewed.
     fn mark_story_seen(&self, _story: &Story, _segment: usize) {}
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedCollection {
+    pub id: String,
+    pub name: String,
+    pub cover: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ProfileForm {
+    pub name: String,
+    pub username: String,
+    pub bio: String,
+    pub website: String,
+    /// Fields Instagram expects back unchanged (email, phone, gender, …).
+    pub keep: Vec<(String, String)>,
 }
 
 /// A GIF / sticker search result.
@@ -326,6 +392,8 @@ pub fn set_reposted(cx: &mut App, post: &Post, on: bool) {
     let before = overrides(cx).reposted.get(&id).copied();
     cx.global_mut::<Overrides>().reposted.insert(id, on);
     crate::shell::toast(cx, if on { "Reposted" } else { "Repost removed" }, "", 0);
+    // The Reposts tab was cached when first opened.
+    crate::profile::reload(cx);
     cx.refresh_windows();
     act(
         cx,

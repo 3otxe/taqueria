@@ -12,7 +12,7 @@ use gpui_kit::{App, AppContext as _, Context, Entity, Global, RenderImage};
 /// Generated images are rounded up to this many device pixels so tiny resizes reuse entries.
 const BUCKET: u32 = 32;
 /// Texture/memory budget for generated images (4 bytes per pixel).
-const BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const BUDGET_BYTES: usize = 32 * 1024 * 1024;
 /// At most this many generations in flight; extra requests wait for the next frame's ask.
 const MAX_IN_FLIGHT: usize = 6;
 
@@ -60,10 +60,15 @@ fn urls() -> &'static RwLock<HashMap<u64, String>> {
 
 /// Seed for a remote image. The top bit is set so it can never collide with a procedural seed.
 pub fn url_seed(url: &str) -> u64 {
+    // CDN links re-sign (oh=, oe=, _nc_*) on every fetch: key on the path and the size (`stp`) so a
+    // refresh keeps the same image instead of flashing grey while it downloads again.
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let stp = query.split('&').find(|kv| kv.starts_with("stp=")).unwrap_or("");
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    url.hash(&mut h);
+    (path, stp).hash(&mut h);
     let seed = h.finish() | 1 << 63;
-    urls().write().unwrap().entry(seed).or_insert_with(|| url.to_owned());
+    // The newest signature, for the next download.
+    urls().write().unwrap().insert(seed, url.to_owned());
     seed
 }
 

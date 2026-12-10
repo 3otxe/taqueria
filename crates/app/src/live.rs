@@ -15,7 +15,7 @@ use mock::{Aspect, Message, MessageBody, Post, Story, Thread, User};
 use net::api::{self, Client};
 
 use crate::{
-    data::{ActivityItem, CollectionKey, CommentData, DataSource, GifItem, HighlightData, ProfileData, SearchHits, Suggestion},
+    data::{ActivityItem, CollectionKey, CommentData, DataSource, GifItem, HighlightData, ProfileData, ProfileForm, SavedCollection, SearchHits, Suggestion},
     images::url_seed,
 };
 
@@ -43,12 +43,23 @@ struct Registry {
     media: HashMap<u64, String>,
     /// Lumen post id → shortcode, for the post's link.
     codes: HashMap<u64, String>,
+    /// Lumen message id → attachment id (forwarding photos / videos).
+    attachments: HashMap<u64, String>,
+    /// Lumen message id → shared post's media id (forwarding shares).
+    shares: HashMap<u64, String>,
+    reels_cursor: Option<String>,
+    explore_cursor: Option<String>,
     /// Lumen message id → Instagram message id (reactions).
     msgs: HashMap<u64, String>,
     /// (story user, segment) → (reel id, frame), for the seen mutation.
     frames: HashMap<(u64, usize), (String, api::Post)>,
     /// Where the feed continues; `None` once Instagram says there's no more.
     feed_cursor: Option<String>,
+    /// After the timeline ends the feed keeps going with Explore posts, like Instagram's suggested
+    /// posts: `None` not started, `Some(cursor)` going, `Some(None)` Explore ran out too.
+    feed_recs: Option<Option<String>>,
+    /// Posts already in the feed, so suggestions never repeat one.
+    feed_seen: std::collections::HashSet<u64>,
     /// Instagram user id → (fetched at, note and music preview). Notes change rarely; the inbox refreshes every 20 s.
     notes: HashMap<String, (std::time::Instant, Option<(String, Option<String>)>)>,
 }
@@ -194,6 +205,7 @@ impl InstagramDataSource {
             unread_count: t.unread as u32,
             note: None,
             note_audio: None,
+            pinned: t.pinned,
         }
     }
 
@@ -240,7 +252,7 @@ impl InstagramDataSource {
                             media_id: x.target_id,
                         }
                     }
-                    (Some(x), _, _) if m.sticker => MessageBody::Sticker { seed: url_seed(&x.url), aspect: aspect(x.width, x.height) },
+                    (Some(x), _, _) if m.sticker || x.animated.is_some() => MessageBody::Sticker { seed: url_seed(&x.url), aspect: aspect(x.width, x.height), anim: x.animated.clone() },
                     (Some(x), _, _) if x.video => MessageBody::Video { seed: url_seed(&x.url), aspect: aspect(x.width, x.height), url: x.video_url.clone() },
                     (Some(x), _, _) => MessageBody::Image { seed: url_seed(&x.url), aspect: aspect(x.width, x.height) },
                     (None, Some(ms), _) => MessageBody::Voice { ms, url: m.audio_url.clone() },
@@ -256,9 +268,19 @@ impl InstagramDataSource {
                     body,
                     reactions: m.reactions.iter().filter_map(|(r, _)| r.chars().next()).collect(),
                     reactors: m.reactions.iter().filter(|(r, _)| !r.is_empty()).map(|(_, who)| by_fbid.get(who).copied().unwrap_or(other)).collect(),
+                    nickname: Some(m.sender_name.clone()).filter(|n| !n.is_empty() && !from_me),
+                    reply: m.reply.as_ref().map(|(fbid, name, text)| (if fbid == viewer_fbid { "you".to_owned() } else { name.clone() }, text.clone())),
                 }
             })
             .collect();
+        for m in &msgs {
+            if let Some(f) = m.media.as_ref().map(|x| x.fbid.clone()).filter(|f| !f.is_empty()) {
+                reg.attachments.insert(msg_id(&m.id), f);
+            }
+            if let Some(t) = m.share.as_ref().map(|x| x.target_id.clone()).filter(|t| !t.is_empty()) {
+                reg.shares.insert(msg_id(&m.id), t);
+            }
+        }
         drop(reg);
         out.sort_by_key(|m| m.sent_at);
         out
@@ -327,7 +349,40 @@ impl InstagramDataSource {
     fn feed_page(&self, cursor: Option<&str>) -> Result<Vec<Post>, String> {
         let page = self.client.feed(cursor)?;
         self.reg.lock().unwrap().feed_cursor = page.next_cursor.clone();
-        Ok(page.items.iter().filter_map(|p| self.post(p)).collect())
+        let posts: Vec<Post> = page.items.iter().filter_map(|p| self.post(p)).collect();
+        let mut reg = self.reg.lock().unwrap();
+        Ok(posts.into_iter().filter(|p| reg.feed_seen.insert(p.id)).collect())
+    }
+
+    fn feed_more_once(&self) -> Vec<Post> {
+        let (cursor, recs) = {
+            let reg = self.reg.lock().unwrap();
+            (reg.feed_cursor.clone(), reg.feed_recs.clone())
+        };
+        if let Some(cursor) = cursor {
+            return self.feed_page(Some(&cursor)).unwrap_or_else(|e| {
+                eprintln!("[live] feed more: {e}");
+                Vec::new()
+            });
+        }
+        // Caught up: suggested posts from Explore, endlessly (until Explore itself ends).
+        let after = match recs {
+            Some(None) => return Vec::new(),
+            Some(Some(c)) => Some(c),
+            None => None,
+        };
+        match self.client.explore(after.as_deref()) {
+            Ok(p) => {
+                self.reg.lock().unwrap().feed_recs = Some(p.next_cursor.clone());
+                let posts: Vec<Post> = p.items.iter().filter_map(|x| self.post(x)).collect();
+                let mut reg = self.reg.lock().unwrap();
+                posts.into_iter().filter(|p| reg.feed_seen.insert(p.id)).collect()
+            }
+            Err(e) => {
+                eprintln!("[live] feed suggestions: {e}");
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -498,7 +553,12 @@ impl DataSource for InstagramDataSource {
     fn feed(&self) -> Vec<Post> {
         self.me();
         // Two pages up front (~10–20 posts); `feed_more` continues from the stored cursor.
-        self.reg.lock().unwrap().feed_cursor = None;
+        {
+            let mut reg = self.reg.lock().unwrap();
+            reg.feed_cursor = None;
+            reg.feed_recs = None;
+            reg.feed_seen.clear();
+        }
         let mut posts = Vec::new();
         for i in 0..2 {
             let cursor = if i == 0 { None } else { self.reg.lock().unwrap().feed_cursor.clone() };
@@ -517,12 +577,17 @@ impl DataSource for InstagramDataSource {
     }
 
     fn feed_more(&self) -> Vec<Post> {
-        let Some(cursor) = self.reg.lock().unwrap().feed_cursor.clone() else { return Vec::new() };
-        self.feed_page(Some(&cursor)).unwrap_or_else(|e| {
-            eprintln!("[live] feed more: {e}");
-            Vec::new()
-        })
+        // A page of only repeats would read as "the end": try a few more pages first.
+        for _ in 0..3 {
+            let posts = self.feed_more_once();
+            let done = { let reg = self.reg.lock().unwrap(); reg.feed_cursor.is_none() && reg.feed_recs == Some(None) };
+            if !posts.is_empty() || done {
+                return posts;
+            }
+        }
+        Vec::new()
     }
+
 
     fn likers(&self, post: &Post) -> Vec<u64> {
         self.people("likers", self.media_pk(post).and_then(|pk| self.client.likers(&pk)))
@@ -548,6 +613,16 @@ impl DataSource for InstagramDataSource {
         self.me();
         let pk = self.reg.lock().unwrap().pks.get(&0).cloned()?;
         self.notes(&[pk.clone()]).remove(&pk).flatten().map(|(text, _)| text)
+    }
+
+    fn notes_tray(&self) -> Vec<(u64, String, Option<String>)> {
+        self.me();
+        let rows = self.client.notes_tray().unwrap_or_else(|e| {
+            eprintln!("[live] notes tray: {e}");
+            Vec::new()
+        });
+        let mut reg = self.reg.lock().unwrap();
+        rows.iter().map(|(u, text, audio)| (reg.user_ref(u), text.clone(), audio.clone())).filter(|(u, ..)| *u != 0).collect()
     }
 
     fn thread_for_user(&self, user: u64) -> Option<u64> {
@@ -695,6 +770,128 @@ impl DataSource for InstagramDataSource {
         let t = self.thread(thread.id).map_err(|_| "Send a text message first to start this chat".to_owned())?;
         let id = self.client.upload_attachment(m4a, "voice.m4a", "audio/mp4", Some((amplitudes.to_vec(), net::capture::WAVE_RATE)))?;
         self.client.send_attachment(&t.fbid, &id, None).map(drop)
+    }
+
+    fn story_of(&self, user: u64) -> Option<Story> {
+        let pk = self.user_pk_of(user).ok()?;
+        let f = self.client.story_reel(&pk).map_err(|e| eprintln!("[live] story: {e}")).ok().filter(|f| !f.is_empty())?;
+        let mut reg = self.reg.lock().unwrap();
+        for (i, p) in f.iter().enumerate() {
+            reg.frames.insert((user, i), (pk.clone(), p.clone()));
+        }
+        let shown: Vec<&api::Post> = f.iter().filter(|p| p.image.is_some()).collect();
+        Some(Story { user, seen: false, segments: shown.iter().filter_map(|p| p.image.as_ref()).map(|i| url_seed(&i.url)).collect(), videos: shown.iter().map(|p| p.video_url.clone()).collect() })
+    }
+
+    fn reels(&self, more: bool) -> Vec<Post> {
+        let after = if more { self.reg.lock().unwrap().reels_cursor.clone() } else { None };
+        if more && after.is_none() {
+            return Vec::new();
+        }
+        match self.client.reels(after.as_deref()) {
+            Ok(p) => {
+                self.reg.lock().unwrap().reels_cursor = p.next_cursor.clone();
+                p.items.iter().filter_map(|x| self.post(x)).collect()
+            }
+            Err(e) => {
+                eprintln!("[live] reels: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn explore(&self, more: bool) -> Vec<Post> {
+        let after = if more { self.reg.lock().unwrap().explore_cursor.clone() } else { None };
+        if more && after.is_none() {
+            return Vec::new();
+        }
+        match self.client.explore(after.as_deref()) {
+            Ok(p) => {
+                self.reg.lock().unwrap().explore_cursor = p.next_cursor.clone();
+                p.items.iter().filter_map(|x| self.post(x)).collect()
+            }
+            Err(e) => {
+                eprintln!("[live] explore: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn saved(&self, collection: Option<&str>) -> Vec<Post> {
+        self.posts_or_log("saved", self.client.saved(collection))
+    }
+
+    fn collections(&self) -> Vec<SavedCollection> {
+        match self.client.collections() {
+            Ok(c) => c.into_iter().map(|(id, name, cover)| SavedCollection { id, name, cover: cover.map(|i| url_seed(&i.url)) }).collect(),
+            Err(e) => {
+                eprintln!("[live] collections: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn profile_form(&self) -> Option<ProfileForm> {
+        let form = self.client.profile_form().map_err(|e| eprintln!("[live] profile form: {e}")).ok()?;
+        let me = self.profile(0)?;
+        let text = |k: &str| form[k].as_str().map(str::to_owned).or_else(|| form[k].as_i64().map(|n| n.to_string()));
+        // Everything Instagram sent besides what the dialog edits goes back unchanged.
+        let keep = ["email", "phone_number", "gender", "custom_gender", "chaining_enabled"]
+            .iter()
+            .filter_map(|k| Some((k.to_string(), match &form[*k] { serde_json::Value::Bool(b) => if *b { "on".into() } else { String::new() }, _ => text(k)? })))
+            .collect();
+        Some(ProfileForm {
+            name: text("first_name").unwrap_or_else(|| self.reg.lock().unwrap().users[0].name.clone()),
+            username: text("username").unwrap_or_else(|| self.reg.lock().unwrap().users[0].username.clone()),
+            bio: text("biography").unwrap_or_else(|| me.bio.clone()),
+            website: text("external_url").unwrap_or_default(),
+            keep,
+        })
+    }
+
+    fn save_profile(&self, f: &ProfileForm) -> Result<(), String> {
+        let mut fields: Vec<(&str, &str)> = vec![("first_name", &f.name), ("username", &f.username), ("biography", &f.bio), ("external_url", &f.website)];
+        fields.extend(f.keep.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        self.client.save_profile(&fields)
+    }
+
+    fn pin_thread(&self, thread: &Thread, on: bool) -> Result<(), String> {
+        self.client.pin_thread(&self.thread(thread.id)?.fbid, on)
+    }
+
+    fn mute_thread(&self, thread: &Thread, on: bool) -> Result<(), String> {
+        self.client.mute_thread(&self.thread(thread.id)?.fbid, on)
+    }
+
+    fn delete_thread(&self, thread: &Thread) -> Result<(), String> {
+        self.client.delete_thread(&self.thread(thread.id)?.fbid)
+    }
+
+    fn edit_message(&self, thread: &Thread, message: &Message, text: &str) -> Result<(), String> {
+        let t = self.thread(thread.id)?;
+        let mid = self.reg.lock().unwrap().msgs.get(&message.id).cloned().ok_or("message not loaded from Instagram")?;
+        self.client.edit_message(&t.fbid, &mid, text)
+    }
+
+    fn unsend(&self, thread: &Thread, message: &Message) -> Result<(), String> {
+        let t = self.thread(thread.id)?;
+        let mid = self.reg.lock().unwrap().msgs.get(&message.id).cloned().ok_or("message not loaded from Instagram")?;
+        let tid = if t.thread_id.is_empty() { t.fbid.clone() } else { t.thread_id.clone() };
+        self.client.unsend(&tid, &mid)
+    }
+
+    fn forward(&self, from: &Thread, message: &Message, to: &Thread) -> Result<(), String> {
+        let to_ids = self.thread(to.id).map_err(|_| "Open that chat once, then forward to it".to_owned())?;
+        let (att, share) = {
+            let reg = self.reg.lock().unwrap();
+            (reg.attachments.get(&message.id).cloned(), reg.shares.get(&message.id).cloned())
+        };
+        match (&message.body, att, share) {
+            (MessageBody::Text(text), _, _) => self.client.send_text(&to_ids.fbid, text).map(drop),
+            (_, _, Some(media_id)) => self.client.share_media(&media_id, Some(&to_ids.fbid), ""),
+            (_, Some(fbid), _) => self.client.forward_media(&to_ids.fbid, &fbid, &self.thread(from.id)?.fbid),
+            _ => Err("This kind of message can't be forwarded from Lumen yet".into()),
+        }
     }
 
     fn set_repost(&self, post: &Post, on: bool) -> Result<(), String> {

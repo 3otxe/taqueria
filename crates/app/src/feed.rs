@@ -702,7 +702,7 @@ impl FeedView {
                 .child(action)
         };
         let name = div().type_style(Type::Body).text_color(t.text_secondary).truncate().child(me.name.clone()).into_any_element();
-        let switch = semi(Type::Caption, t.accent).cursor_pointer().child("Switch").into_any_element();
+        let switch = semi(Type::Caption, t.accent).id("rail-switch").cursor_pointer().on_click(|_, _, cx| crate::shell::open_accounts(cx)).child("Switch").into_any_element();
         let live = crate::data::is_live(cx);
         let mut col = div()
             .w(px(64. + RAIL_W + 32.))

@@ -49,8 +49,15 @@ struct ProfileUi {
     users: HashMap<u64, ProfileState>,
     list: Option<PeopleList>,
     focus: Option<FocusHandle>,
-    /// (user, tab) → Reposts / Tagged posts; `None` while loading.
+    /// (user, tab) → Saved / Reposts / Tagged posts (a saved collection: tab 1000 + index);
+    /// `None` while loading.
     tabs: HashMap<(u64, usize), Option<Vec<Post>>>,
+    /// Your saved collections (`None` until loaded).
+    collections: Option<Vec<crate::data::SavedCollection>>,
+    /// Saved tab: the collection picked (index into `collections`).
+    saved_pick: Option<usize>,
+    /// Bumped to reload every profile (after editing yours).
+    epoch: u64,
 }
 impl Global for ProfileUi {}
 
@@ -153,6 +160,56 @@ pub(crate) fn post_grid(prefix: &'static str, posts: &[Post], tile_w: f32, tile_
                 .into_any_element()
 }
 
+/// Saved tab: "All posts" and one chip per collection (none shown when you have no collections).
+fn saved_collections(cx: &mut App) -> Option<gpui_kit::AnyElement> {
+    if cx.default_global::<ProfileUi>().collections.is_none() {
+        cx.default_global::<ProfileUi>().collections = Some(Vec::new());
+        let source = cx.global::<Data>().0.clone();
+        cx.spawn(async move |cx| {
+            let cols = cx.background_executor().spawn(async move { source.collections() }).await;
+            let _ = cx.update(|cx| {
+                cx.default_global::<ProfileUi>().collections = Some(cols);
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+    let ui = cx.default_global::<ProfileUi>();
+    let cols = ui.collections.clone().unwrap_or_default();
+    if cols.is_empty() {
+        return None;
+    }
+    let pick = ui.saved_pick;
+    let t = theme(cx).clone();
+    let chip = |id: gpui_kit::ElementId, label: String, on: bool, value: Option<usize>| {
+        div()
+            .id(id)
+            .px_3()
+            .py_1()
+            .rounded(radius::FULL)
+            .bg(if on { t.text } else { t.surface2 })
+            .text_color(if on { t.bg_app } else { t.text })
+            .type_style(Type::CalloutStrong)
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                cx.default_global::<ProfileUi>().saved_pick = value;
+                cx.refresh_windows();
+            })
+            .child(label)
+    };
+    Some(
+        div()
+            .py_3()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap_2()
+            .child(chip(ElementId::Name("saved-all".into()), "All posts".into(), pick.is_none(), None))
+            .children(cols.iter().enumerate().map(|(i, c)| chip(ElementId::NamedInteger("saved-col".into(), i as u64), c.name.clone(), pick == Some(i), Some(i))))
+            .into_any_element(),
+    )
+}
+
 /// Posts of the Reposts (2) or Tagged (3) tab: cached, else `None` while a load starts.
 fn tab_posts(user: u64, tab: usize, cx: &mut App) -> Option<Vec<Post>> {
     if let Some(cached) = cx.default_global::<ProfileUi>().tabs.get(&(user, tab)) {
@@ -161,7 +218,21 @@ fn tab_posts(user: u64, tab: usize, cx: &mut App) -> Option<Vec<Post>> {
     cx.default_global::<ProfileUi>().tabs.insert((user, tab), None);
     let source = cx.global::<Data>().0.clone();
     cx.spawn(async move |cx| {
-        let posts = cx.background_executor().spawn(async move { if tab == 2 { source.reposts(user) } else { source.tagged(user) } }).await;
+        let posts = cx
+            .background_executor()
+            .spawn(async move {
+                match tab {
+                    1 => source.saved(None),
+                    2 => source.reposts(user),
+                    3 => source.tagged(user),
+                    _ => {
+                        // A saved collection (1000 + index).
+                        let cols = source.collections();
+                        cols.get(tab - 1000).map(|c| source.saved(Some(&c.id))).unwrap_or_default()
+                    }
+                }
+            })
+            .await;
         let _ = cx.update(|cx| {
             crate::data::refresh_users(cx);
             cx.default_global::<ProfileUi>().tabs.insert((user, tab), Some(posts));
@@ -183,9 +254,43 @@ struct Profile {
 }
 
 /// Load `user`'s profile once per run (keyed by user), then re-render.
+/// `user`'s current story, fetched once per visit (`None` while loading or when there's none).
+fn profile_story(user: u64, window: &mut Window, cx: &mut App) -> Option<mock::Story> {
+    let epoch = cx.default_global::<ProfileUi>().epoch;
+    let state = window.use_keyed_state(ElementId::NamedInteger("profile-story".into(), user ^ (epoch << 48)), cx, |_, _| (false, None::<mock::Story>));
+    if !state.read(cx).0 {
+        state.update(cx, |s, _| s.0 = true);
+        let source = cx.global::<Data>().0.clone();
+        let state = state.clone();
+        cx.spawn(async move |cx| {
+            let story = cx.background_executor().spawn(async move { source.story_of(user) }).await;
+            let _ = cx.update(|cx| {
+                state.update(cx, |s, cx| {
+                    s.1 = story;
+                    cx.notify();
+                });
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+    state.read(cx).1.clone()
+}
+
+/// Load profiles again (after you edited yours).
+pub fn reload(cx: &mut App) {
+    let ui = cx.default_global::<ProfileUi>();
+    ui.epoch += 1;
+    ui.tabs.clear();
+    ui.collections = None;
+    cx.refresh_windows();
+}
+
 fn load(user: u64, window: &mut Window, cx: &mut App) -> Option<ProfileData> {
-    let data = window.use_keyed_state(ElementId::NamedInteger("profile-data".into(), user), cx, |_, _| None::<ProfileData>);
-    let started = window.use_keyed_state(ElementId::NamedInteger("profile-started".into(), user), cx, |_, _| false);
+    let epoch = cx.default_global::<ProfileUi>().epoch;
+    let key = user ^ (epoch << 48);
+    let data = window.use_keyed_state(ElementId::NamedInteger("profile-data".into(), key), cx, |_, _| None::<ProfileData>);
+    let started = window.use_keyed_state(ElementId::NamedInteger("profile-started".into(), key), cx, |_, _| false);
     if !*started.read(cx) {
         started.update(cx, |s, _| *s = true);
         let source = cx.global::<Data>().0.clone();
@@ -272,7 +377,25 @@ impl RenderOnce for Profile {
                 .justify_center()
                 .child(div().relative().type_style(Type::BodyStrong).text_color(if primary { t.on_accent } else { t.text }).child(label))
         };
-        let avatar = user_avatar(&u, 150., window, cx);
+        // Their current story: gradient ring, click plays it out of the avatar.
+        let story = profile_story(self.user, window, cx);
+        let seen_story = story.as_ref().is_some_and(|s| crate::data::overrides(cx).seen_stories.contains(&s.user));
+        let (avatar_rect, avatar_tracker) = crate::media_view::track(ElementId::NamedInteger("profile-avatar-rect".into(), self.user), window, cx);
+        let avatar = match story {
+            Some(st) => div()
+                .id("profile-story")
+                .relative()
+                .cursor_pointer()
+                .on_click(move |e, _, cx| {
+                    let pos = e.position();
+                    let origin = avatar_rect.get().unwrap_or_else(|| Bounds::new(point(pos.x - px(75.), pos.y - px(75.)), size(px(150.), px(150.))));
+                    crate::shell::open_story(cx, crate::feed::OpenStory { stories: Arc::new(vec![st.clone()]), index: 0, origin, origins: vec![] });
+                })
+                .child(story_ring(user_avatar(&u, 150., window, cx), 150., seen_story, cx))
+                .child(avatar_tracker)
+                .into_any_element(),
+            None => user_avatar(&u, 150., window, cx).into_any_element(),
+        };
         let bio = &p.bio;
         let long_bio = bio.chars().count() > BIO_CUT;
         let bio_text: String = if bio_open || !long_bio { bio.clone() } else { format!("{}…", bio.chars().take(BIO_CUT).collect::<String>().trim_end()) };
@@ -284,7 +407,7 @@ impl RenderOnce for Profile {
                 .flex()
                 .flex_row()
                 .gap_2()
-                .child(big_button("edit-profile", "Edit profile", false).on_click(|_, _, cx| not_yet(cx, "Editing your profile")))
+                .child(big_button("edit-profile", "Edit profile", false).on_click(|_, _, cx| crate::shell::open_edit_profile(cx)))
                 .child(big_button("view-archive", "View archive", false).on_click(|_, _, cx| not_yet(cx, "The archive")))
         } else {
             div()
@@ -408,6 +531,7 @@ impl RenderOnce for Profile {
                         .children(p.highlights.iter().enumerate().map(|(i, h)| {
                             let key = h.key.clone();
                             let owner = self.user;
+                            let (rect, tracker) = crate::media_view::track(ElementId::NamedInteger("highlight-rect".into(), i as u64), window, cx);
                             div()
                                 .id(ElementId::NamedInteger("highlight".into(), i as u64))
                                 .w(px(88.))
@@ -417,11 +541,12 @@ impl RenderOnce for Profile {
                                 .gap_2()
                                 .cursor_pointer()
                                 .on_click(move |e, _, cx| {
+                                    // The cover's real rect (any zoom); the click point only before first paint.
                                     let pos = e.position();
-                                    let origin = Bounds::new(point(pos.x - px(38.), pos.y - px(38.)), size(px(77.), px(77.)));
+                                    let origin = rect.get().unwrap_or_else(|| Bounds::new(point(pos.x - px(38.), pos.y - px(38.)), size(px(77.), px(77.))));
                                     open_highlight(owner, key.clone(), origin, cx);
                                 })
-                                .child(story_ring(photo(ElementId::NamedInteger("highlight-cover".into(), h.cover), h.cover, 77., 77.).radius(radius::FULL), 77., true, cx))
+                                .child(div().relative().child(story_ring(photo(ElementId::NamedInteger("highlight-cover".into(), h.cover), h.cover, 77., 77.).radius(radius::FULL), 77., true, cx)).child(tracker))
                                 .child(div().w_full().flex().justify_center().type_style(Type::Caption).text_color(t.text).truncate().child(h.title.clone()))
                         })),
                 )
@@ -464,14 +589,17 @@ impl RenderOnce for Profile {
         let slide = (1. - enter) * 24. * (tab as f32 - from as f32).signum();
 
         // Reposts (2) and Tagged (3) load the first time their tab opens.
-        let extra: Option<Vec<Post>> = if !locked && (tab == 2 || tab == 3) { tab_posts(self.user, tab, cx) } else { None };
+        let saved_tab = own && tab == 1;
+        let pick = cx.default_global::<ProfileUi>().saved_pick;
+        let extra: Option<Vec<Post>> = if !locked && (tab == 2 || tab == 3 || saved_tab) { tab_posts(self.user, if saved_tab { pick.map_or(1, |i| 1000 + i) } else { tab }, cx) } else { None };
+        let saved_chips = saved_tab.then(|| saved_collections(cx)).flatten();
         let body = if locked {
             empty_state("lock", "This account is private", "Follow this account to see their photos and videos.", None, &t)
         } else if tab == 0 && !p.grid.is_empty() {
             post_grid("grid", &p.grid, tile_w, tile_h, window, cx)
         } else if let Some(posts) = extra.as_ref().filter(|x| !x.is_empty()) {
             post_grid("tabgrid", posts, tile_w, tile_h, window, cx)
-        } else if (tab == 2 || tab == 3) && extra.is_none() {
+        } else if (tab == 2 || tab == 3 || saved_tab) && extra.is_none() {
             div().w_full().py(px(48.)).flex().justify_center().type_style(Type::Callout).text_color(t.text_secondary).child("Loading…").into_any_element()
         } else {
             match (tab, own) {
@@ -514,6 +642,7 @@ impl RenderOnce for Profile {
                     .items_center()
                     .child(header)
                     .when(!locked, |d| d.child(tabs))
+                    .children(saved_chips)
                     .child(div().relative().left(px(slide)).opacity(enter).child(body))
                     .child(footer),
             )

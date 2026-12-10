@@ -79,14 +79,17 @@ fn slot(c: Bounds<Pixels>, o: f32) -> Bounds<Pixels> {
     let (w, h) = (c.size.width.as_f32(), c.size.height.as_f32());
     let pw = w * PREVIEW_SCALE;
     let a = o.abs();
+    let (gap, step) = (PREVIEW_GAP * ui::zoom::zoom(), 24. * ui::zoom::zoom());
     let (dx, s) = if a < 1.0 {
-        ((w / 2. + PREVIEW_GAP + pw / 2.) * a, 1.0 + (PREVIEW_SCALE - 1.0) * a)
+        ((w / 2. + gap + pw / 2.) * a, 1.0 + (PREVIEW_SCALE - 1.0) * a)
     } else {
-        (w / 2. + PREVIEW_GAP + pw / 2. + (a - 1.0) * (pw + 24.), PREVIEW_SCALE)
+        (w / 2. + gap + pw / 2. + (a - 1.0) * (pw + step), PREVIEW_SCALE)
     };
     let cx = c.origin.x.as_f32() + w / 2. + dx * o.signum();
     let cy = c.origin.y.as_f32() + h / 2.;
-    Bounds::new(point(px(cx - w * s / 2.), px(cy - h * s / 2.)), size(px(w * s), px(h * s)))
+    // Already real pixels: ui::px would zoom them twice.
+    let rpx = gpui_kit::px;
+    Bounds::new(point(rpx(cx - w * s / 2.), rpx(cy - h * s / 2.)), size(rpx(w * s), rpx(h * s)))
 }
 
 fn story_age(seed: u64) -> String {
@@ -115,6 +118,8 @@ pub struct StoryViewer {
     index: usize,
     segment: usize,
     progress: f32,
+    /// When closing started (the viewer is dropped at most 600 ms later).
+    close_at: Option<Instant>,
     /// Measured bounds of the page under the title bar (last layout).
     page: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// The story video last started (so a failed start isn't retried every frame).
@@ -175,6 +180,7 @@ impl StoryViewer {
             segment: 0,
             progress: 0.0,
             video_tried: None,
+            close_at: None,
             page: Default::default(),
             origin: ev.origin,
             origins: ev.origins.clone(),
@@ -208,7 +214,8 @@ impl StoryViewer {
             let vp = window.viewport_size();
             Bounds::new(point(px(0.), px(TITLE_H)), size(vp.width, (vp.height - px(TITLE_H)).max(px(320.))))
         });
-        let h = (page.size.height * 0.96).min(page.size.width * (16.0 / 9.0) * 0.96);
+        // Fills the page, up to a size that grows with Ctrl +/- zoom.
+        let h = (page.size.height * 0.96).min(page.size.width * (16.0 / 9.0) * 0.96).min(px(860.));
         let w = h * (9.0 / 16.0);
         Bounds::new(point(page.origin.x + (page.size.width - w) / 2., page.origin.y + (page.size.height - h) / 2.), size(w, h))
     }
@@ -275,11 +282,15 @@ impl StoryViewer {
         }
         crate::media::stop(cx);
         self.closing = true;
+        self.close_at = Some(Instant::now());
         self.menu = false;
         // Fold the drag offset into the frame so the return flight starts where the card is.
         let mut b = self.shown;
-        b.origin.y += px(self.drag_y.value());
+        b.origin.y += gpui_kit::px(self.drag_y.value());
         self.frame.snap(b);
+        // Dismiss is quicker than open and fades out on the way, so nothing lingers on the avatar.
+        self.frame.set_spring(Spring::SNAPPY);
+        self.scrim.set_spring(Spring::SNAPPY);
         self.frame.animate_to(origin_of(&self.origins, self.origin, self.start, self.index));
         self.drag_y.snap(0.0);
         self.scrim.animate_to(0.0);
@@ -443,7 +454,8 @@ impl Render for StoryViewer {
         let dt = self.last_tick.map_or(0.0, |t| (now - t).as_secs_f32().min(0.05)) * motion::time_scale();
         self.last_tick = Some(now);
         let settling = self.frame.tick() | self.scrim.tick() | self.drag_y.tick() | self.rail.tick();
-        if self.closing && !settling && !self.closed {
+        let timed_out = self.close_at.is_some_and(|t| t.elapsed().as_millis() > 600);
+        if self.closing && (!settling || timed_out) && !self.closed {
             self.closed = true;
             // Let the parent drop us. A refresh while drawing is ignored, so ask after this frame.
             crate::shell::overlay_done(cx);
@@ -483,7 +495,11 @@ impl Render for StoryViewer {
             }
         }
         // Progress needs every frame while playing; paused (and settled) the viewer goes idle.
-        motion::drive(window, !self.closed && (playing || settling));
+        // Keep frames coming while closing so the timeout fallback always gets to run.
+        motion::drive(window, !self.closed && (playing || settling || self.closing));
+        if self.closed {
+            return div().id("story-viewer");
+        }
 
         let t = theme(cx).clone();
         let white = gpui_kit::white();
@@ -500,7 +516,7 @@ impl Render for StoryViewer {
         if !self.closing {
             self.shown = main;
         }
-        main.origin.y += px(drag);
+        main.origin.y += gpui_kit::px(drag);
 
         let n = self.stories.len();
         let psize = (target.size.width.as_f32() * PREVIEW_SCALE, target.size.height.as_f32() * PREVIEW_SCALE);
@@ -531,10 +547,15 @@ impl Render for StoryViewer {
         // Generate once at the final size; the zoom just scales that texture.
         let key = ImageKey::new(seed, target.size.width.as_f32(), target.size.height.as_f32(), window.scale_factor());
         let image = images::get(key, cx);
+        // Warm the next frame and the neighbours' first frames so tapping through never waits on a download.
+        let ahead = [story.segments.get(self.segment + 1).copied(), self.stories.get(self.index + 1).and_then(|s| s.segments.first().copied()), self.index.checked_sub(1).and_then(|i| self.stories.get(i)).and_then(|s| s.segments.first().copied())];
+        for s in ahead.into_iter().flatten() {
+            images::get(ImageKey::new(s, target.size.width.as_f32(), target.size.height.as_f32(), window.scale_factor()), cx);
+        }
         // A playing video frame replaces the still.
         let image = crate::media::frame(cx, &format!("story-{}-{}", story.user, self.segment)).or(image);
         // Round as the avatar it zooms out of, square-ish (8 px) once open.
-        let corner = px(8.0 + (1.0 - open) * main.size.width.min(main.size.height).as_f32() / 2.);
+        let corner = px(8.0) + gpui_kit::px((1.0 - open) * main.size.width.min(main.size.height).as_f32() / 2.);
         let has_prev = self.index > 0 || self.segment > 0;
         let has_next = self.index + 1 < n || self.segment + 1 < segs;
         let mid_y = main.origin.y + main.size.height / 2. - px(24.);
@@ -737,14 +758,18 @@ impl Render for StoryViewer {
                     .left_0()
                     .right_0()
                     .bottom_0()
-                    .occlude()
+                    // Clicks reach the app again the moment you dismiss.
+                    .when(!self.closing, |d| d.occlude())
                     .bg(gpui_kit::rgb(0x1A1A1A))
                     .opacity(fade)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus, cx);
                         if this.menu {
                             this.menu = false;
                             cx.notify();
+                        } else if !this.shown.contains(&e.position) {
+                            // The backdrop beside the card dismisses, like Instagram.
+                            this.close(cx);
                         }
                     }))
                     .on_mouse_move(cx.listener(Self::on_move))
@@ -784,6 +809,7 @@ impl Render for StoryViewer {
                     .h(main.size.height)
                     .rounded(corner)
                     .overflow_hidden()
+                    .when(self.closing, |d| d.opacity(open * open))
                     .bg(gpui_kit::black())
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
                     .when_some(image, |d, im| d.child(img(ImageSource::Render(im)).size_full().object_fit(gpui_kit::ObjectFit::Cover)))

@@ -33,6 +33,8 @@ pub enum Section {
     Messages,
     Profile,
     Settings,
+    Reels,
+    Explore,
     /// A hashtag's or place's posts (`App::collection`).
     Collection,
     /// Screens Lumen doesn't have yet (Reels, Create, More-menu entries).
@@ -54,9 +56,10 @@ enum Nav {
 
 /// (target, icon, active icon, label). An empty icon is the profile avatar.
 type NavItem = (Nav, &'static str, &'static str, &'static str);
-const NAV: [NavItem; 7] = [
+const NAV: [NavItem; 8] = [
     (Nav::Go(Section::Home), "house", "house-fill", "Home"),
-    (Nav::Go(Section::Soon("Reels")), "clapperboard", "clapperboard-fill", "Reels"),
+    (Nav::Go(Section::Explore), "grid-3x3", "grid-3x3-fill", "Explore"),
+    (Nav::Go(Section::Reels), "clapperboard", "clapperboard-fill", "Reels"),
     (Nav::Go(Section::Messages), "send", "send-fill", "Messages"),
     (Nav::Panel(Panel::Search), "search", "search-bold", "Search"),
     (Nav::Panel(Panel::Notifications), "heart", "heart-fill", "Notifications"),
@@ -160,6 +163,28 @@ pub fn overlay_done(cx: &mut gpui_kit::App) {
     });
 }
 
+/// The "Switch accounts" dialog.
+pub fn open_accounts(cx: &mut gpui_kit::App) {
+    let Some(app) = cx.try_global::<Navigator>().map(|n| n.app.clone()) else { return };
+    cx.defer(move |cx| {
+        let _ = app.update(cx, |a, cx| {
+            a.accounts_open = true;
+            cx.notify();
+        });
+    });
+}
+
+/// The "Edit profile" dialog.
+pub fn open_edit_profile(cx: &mut gpui_kit::App) {
+    let Some((app, window)) = cx.try_global::<Navigator>().map(|n| (n.app.clone(), n.window)) else { return };
+    cx.defer(move |cx| { let _ = window.update(cx, |_, window, cx| {
+        let _ = app.update(cx, |a, cx| {
+            a.edit_profile = Some(cx.new(|cx| crate::edit_profile::EditProfile::new(window, cx)));
+            cx.notify();
+        });
+    }); });
+}
+
 /// Open a photo or video full size, story-style.
 pub fn open_media(cx: &mut gpui_kit::App, open: crate::media_view::MediaOpen) {
     let Some((app, window)) = cx.try_global::<Navigator>().map(|n| (n.app.clone(), n.window)) else { return };
@@ -204,12 +229,19 @@ pub struct AppView {
     search: Entity<SearchPanel>,
     messages: Entity<MessagesView>,
     feed: Entity<FeedView>,
+    reels: Entity<crate::reels::ReelsView>,
+    explore: Entity<crate::reels::ExploreView>,
     palette: Option<Entity<Palette>>,
     /// The palette is open (false while it animates out).
     palette_open: bool,
     story: Option<Entity<StoryViewer>>,
     /// Full-size photo / video viewer.
     media_view: Option<Entity<crate::media_view::MediaViewer>>,
+    edit_profile: Option<Entity<crate::edit_profile::EditProfile>>,
+    /// "Switch accounts" dialog.
+    accounts_open: bool,
+    /// Likes / follows / comments: polled in the background, Windows notifications when away.
+    _activity: Option<gpui_kit::Task<()>>,
     toasts: Entity<Toasts>,
     focus: FocusHandle,
     slow_motion: bool,
@@ -262,6 +294,9 @@ impl AppView {
         Self {
             section: Section::Home,
             media_view: None,
+            edit_profile: None,
+            accounts_open: false,
+            _activity: None,
             profile_user: 0,
             collection: None,
             post_view: None,
@@ -276,6 +311,8 @@ impl AppView {
             search,
             messages,
             feed,
+            reels: cx.new(crate::reels::ReelsView::new),
+            explore: cx.new(|_| crate::reels::ExploreView::new()),
             palette: None,
             palette_open: false,
             story: None,
@@ -360,6 +397,124 @@ impl AppView {
             )
             .child(body)
             .into_any_element()
+    }
+
+    /// Check activity every minute; anything new while Lumen isn't in front becomes a Windows
+    /// notification.
+    fn start_activity_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        let toasts = net::toast::Toasts::start(|_| {});
+        let data = cx.global::<crate::data::Data>().0.clone();
+        self._activity = Some(cx.spawn(async move |this, cx| {
+            let mut seen: Option<std::collections::HashSet<(u64, String, i64)>> = None;
+            loop {
+                let d = data.clone();
+                let items = cx.background_spawn(async move { d.activity() }).await;
+                let keys: std::collections::HashSet<(u64, String, i64)> = items.iter().map(|a| (a.user, a.text.clone(), a.at)).collect();
+                // The first check only learns what's already there.
+                if let Some(old) = &seen {
+                    let fresh: Vec<_> = items.iter().filter(|a| !old.contains(&(a.user, a.text.clone(), a.at))).cloned().collect();
+                    let away = handle.update(cx, |_, window, _| !window.is_window_active()).unwrap_or(true);
+                    if !fresh.is_empty() {
+                        cx.update(|cx| {
+                            crate::data::refresh_users(cx);
+                            if away {
+                                for a in fresh.iter().take(3) {
+                                    let name = crate::data::user(cx, a.user).username.to_string();
+                                    let line = if a.text.starts_with(&name) { a.text.clone() } else { format!("{name} {}", a.text) };
+                                    toasts.show_plain("activity", "Instagram", &line);
+                                }
+                            }
+                        });
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    }
+                }
+                seen = Some(keys);
+                cx.background_executor().timer(std::time::Duration::from_secs(60)).await;
+            }
+        }));
+    }
+
+    /// Your accounts; picking one (or "Add account") restarts Lumen signed in as it.
+    fn accounts_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.accounts_open {
+            return None;
+        }
+        let t = theme(cx).clone();
+        let a = crate::widgets::enter("accounts-in", Spring::SMOOTH, window, cx);
+        let current = crate::settings::account();
+        let me = crate::data::user(cx, 0).clone();
+        let switch = |id: String| {
+            move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| match crate::settings::switch_to(&id) {
+                Ok(()) => cx.quit(),
+                Err(e) => toast(cx, "Couldn't switch accounts", e.to_string(), 3),
+            }
+        };
+        let rows: Vec<AnyElement> = crate::settings::accounts()
+            .into_iter()
+            .map(|(id, username)| {
+                let here = id == current;
+                let name = if here { me.username.to_string() } else if username.is_empty() { "Account".to_owned() } else { username.clone() };
+                let row = ui::Pressable::new(gpui_kit::ElementId::Name(format!("acct-{id}").into()))
+                    .radius(radius::LG)
+                    .h(px(56.))
+                    .px_3()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(if here { user_avatar(&me, 40., window, cx).into_any_element() } else { div().size(px(40.)).rounded(radius::FULL).bg(t.surface3).flex().items_center().justify_center().type_style(Type::BodyStrong).text_color(t.text).child(name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element() })
+                    .child(div().flex_1().type_style(Type::BodyStrong).text_color(t.text).child(name))
+                    .when(here, |d| d.child(icon("circle-check", 20., t.accent)));
+                if here { row.into_any_element() } else { row.on_click(switch(id)).into_any_element() }
+            })
+            .collect();
+        let new_id = format!("a{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+        Some(
+            div()
+                .id("accounts")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui_kit::hsla(0., 0., 0., 0.6 * a))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.accounts_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("accounts-card")
+                        .relative()
+                        .top(px((1. - a) * 16.))
+                        .opacity(a)
+                        .w(px(400.))
+                        .p_4()
+                        .rounded(radius::XL)
+                        .bg(t.surface2)
+                        .shadow(t.e3())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(div().pb_2().flex().justify_center().type_style(Type::Headline).text_color(t.text).child("Switch accounts"))
+                        .children(rows)
+                        .child(div().my_2().h(px(1.)).bg(t.border_subtle))
+                        .child(
+                            ui::Pressable::new("acct-add")
+                                .radius(radius::LG)
+                                .h(px(48.))
+                                .px_3()
+                                .flex()
+                                .items_center()
+                                .on_click(switch(new_id))
+                                .child(div().type_style(Type::BodyStrong).text_color(t.accent).child("Add account")),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     pub fn show_profile(&mut self, user: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -703,6 +858,7 @@ impl AppView {
                     match label {
                         "Settings" => this.select(Section::Settings, cx),
                         "Switch appearance" => window.dispatch_action(Box::new(ToggleTheme), cx),
+                        "Switch accounts" => this.accounts_open = true,
                         // shortcut: placeholder screen instead of a "Coming soon" toast; Toasts has no custom-text push yet.
                         _ => this.select(Section::Soon(label), cx),
                     }
@@ -891,6 +1047,8 @@ impl AppView {
             Section::Messages => self.messages.clone().into_any_element(),
             Section::Profile => crate::profile::profile(self.profile_user, window, cx).into_any_element(),
             Section::Settings => self.settings(cx).into_any_element(),
+            Section::Reels => self.reels.clone().into_any_element(),
+            Section::Explore => self.explore.clone().into_any_element(),
             Section::Collection => self.collection_screen(window, cx),
             Section::Soon(label) => div()
                 .size_full()
@@ -926,6 +1084,24 @@ impl AppView {
             .flex_col()
             .gap_3()
             .child(div().type_style(Type::Title1).text_color(t.text).mb_2().child("Settings"))
+            .child(div().type_style(Type::Micro).text_color(t.text_tertiary).child("APP"))
+            .child({
+                let on = crate::settings::tray();
+                row("set-tray", "Keep running in the tray when closed", if on { "On: closing hides Lumen; notifications keep coming" } else { "Off: closing quits Lumen" }).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::settings::set("tray", !on);
+                    cx.notify();
+                }))
+            })
+            .child({
+                let on = crate::settings::start_with_windows();
+                row("set-autostart", "Start Lumen with Windows", if on { "On: starts hidden in the tray" } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
+                    match net::tray::set_start_with_windows(!on) {
+                        Ok(()) => crate::settings::set("start_with_windows", !on),
+                        Err(e) => toast(cx, "Couldn't change that", e, 3),
+                    }
+                    cx.notify();
+                }))
+            })
             .child(div().type_style(Type::Micro).text_color(t.text_tertiary).child("APPEARANCE"))
             .child(row("set-theme", "Switch light / dark", "Ctrl+Shift+L").on_click(cx.listener(|_, _, w, cx| w.dispatch_action(Box::new(ToggleTheme), cx))))
             .child(div().type_style(Type::Micro).text_color(t.text_tertiary).mt_4().child("DEBUG"))
@@ -952,6 +1128,21 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // gpui-kit's inputs take caret / selection colors from its own theme: keep it on Lumen's
+        // (white caret in dark mode). Only written on change; carets observe this global.
+        let (text, accent) = (theme(cx).text, theme(cx).accent);
+        if gpui_kit::base::Theme::global(cx).tokens.colors.foreground != text {
+            let base = gpui_kit::base::Theme::global_mut(cx);
+            base.tokens.colors.foreground = text;
+            base.tokens.colors.selection = accent.opacity(0.35);
+        }
+        let me = crate::data::user(cx, 0).username.to_string();
+        if crate::data::is_live(cx) && me != "you" && !me.is_empty() {
+            crate::settings::remember_account(&crate::settings::account(), &me);
+        }
+        if self._activity.is_none() && crate::data::is_live(cx) {
+            self.start_activity_watch(window, cx);
+        }
         self.expand.animate_to(if self.nav_hover && self.panel.is_none() { 1.0 } else { 0.0 });
         self.panel_p.animate_to(if self.panel.is_some() { 1.0 } else { 0.0 });
         self.more_p.animate_to(if self.more_open { 1.0 } else { 0.0 });
@@ -971,6 +1162,9 @@ impl Render for AppView {
         if self.post_view.as_ref().is_some_and(|p| p.read(cx).is_closed()) {
             self.post_view = None;
         }
+        if self.edit_profile.as_ref().is_some_and(|m| m.read(cx).is_closed()) {
+            self.edit_profile = None;
+        }
         if self.media_view.as_ref().is_some_and(|m| m.read(cx).is_closed()) {
             self.media_view = None;
             window.focus(&self.focus, cx);
@@ -986,6 +1180,7 @@ impl Render for AppView {
             .key_context("Lumen")
             // Window-wide text selection (messages, comments); must be the root's first child.
             .child(gpui_kit::base::TextSelectionLayer)
+            .child(crate::smooth_scroll::hook())
             .track_focus(&self.focus)
             .size_full()
             .relative()
@@ -1109,6 +1304,8 @@ impl Render for AppView {
             .when_some(self.story.clone(), |d, s| d.child(div().absolute().inset_0().child(s)))
             .when_some(self.post_view.clone(), |d, p| d.child(div().absolute().inset_0().child(p)))
             .when_some(self.media_view.clone(), |d, m| d.child(div().absolute().inset_0().child(m)))
+            .when_some(self.edit_profile.clone(), |d, m| d.child(div().absolute().inset_0().child(m)))
+            .children(self.accounts_dialog(window, cx))
             .when_some(self.palette.clone(), |d, p| d.child(div().absolute().inset_0().child(p)))
             .children(self.shortcuts_dialog(cx))
     }

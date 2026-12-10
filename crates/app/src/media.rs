@@ -22,10 +22,31 @@ struct Wake {
     waker: Option<Waker>,
 }
 
-#[derive(Default)]
 pub struct Media {
     now: Option<NowPlaying>,
     wake: Arc<Mutex<Wake>>,
+    /// Volume for everything that plays (0 – 1), kept across videos.
+    volume: f32,
+}
+
+impl Default for Media {
+    fn default() -> Self {
+        Self { now: None, wake: Arc::default(), volume: 1.0 }
+    }
+}
+
+pub fn volume(cx: &App) -> f32 {
+    cx.try_global::<Media>().map_or(1.0, |m| m.volume)
+}
+
+/// Set the volume (and unmute) for what plays now and later.
+pub fn set_volume(cx: &mut App, v: f32) {
+    let m = cx.default_global::<Media>();
+    m.volume = v.clamp(0., 1.);
+    if let Some(n) = &m.now {
+        n.player.set_volume(m.volume);
+        n.player.set_muted(false);
+    }
 }
 impl Global for Media {}
 
@@ -131,7 +152,10 @@ pub fn toggle_video(cx: &mut App, key: &str, url: &str, w: f32, h: f32, looping:
         }
     };
     match Player::video(url, (w * scale) as u32, (h * scale) as u32, looping, on_frame) {
-        Ok(player) => cx.default_global::<Media>().now = Some(NowPlaying { key: key.to_owned(), player, image: None }),
+        Ok(player) => {
+            player.set_volume(volume(cx));
+            cx.default_global::<Media>().now = Some(NowPlaying { key: key.to_owned(), player, image: None });
+        }
         Err(e) => {
             eprintln!("[media] video: {e}");
             crate::shell::toast(cx, "Couldn't play this video", "", 3);
@@ -146,7 +170,10 @@ pub fn toggle_audio(cx: &mut App, key: &str, url: &str) {
     }
     stop(cx);
     match Player::audio(url, false) {
-        Ok(player) => cx.default_global::<Media>().now = Some(NowPlaying { key: key.to_owned(), player, image: None }),
+        Ok(player) => {
+            player.set_volume(volume(cx));
+            cx.default_global::<Media>().now = Some(NowPlaying { key: key.to_owned(), player, image: None });
+        }
         Err(e) => {
             eprintln!("[media] audio: {e}");
             crate::shell::toast(cx, "Couldn't play this audio", "", 3);

@@ -41,6 +41,8 @@ pub struct MediaViewer {
     bar: Rc<Cell<Option<Bounds<Pixels>>>>,
     seeking: bool,
     started: bool,
+    /// When closing started (dropped at most 600 ms later).
+    close_at: Option<std::time::Instant>,
 }
 
 const TOP: f32 = crate::shell::TITLE_H;
@@ -53,7 +55,7 @@ impl MediaViewer {
         frame.animate_to(Self::fit(None, open.ratio, window));
         let mut scrim = Animated::fade(0.0, Spring::SMOOTH);
         scrim.animate_to(1.0);
-        Self { open, frame, scrim, closing: false, closed: false, focus, page: Default::default(), bar: Default::default(), seeking: false, started: false }
+        Self { open, frame, scrim, closing: false, closed: false, focus, page: Default::default(), bar: Default::default(), seeking: false, started: false, close_at: None }
     }
 
     /// The media at its aspect ratio, as large as fits 92% of the page under the title bar.
@@ -73,7 +75,10 @@ impl MediaViewer {
             return;
         }
         self.closing = true;
+        self.close_at = Some(std::time::Instant::now());
         crate::media::stop_if(cx, &self.open.key);
+        self.frame.set_spring(motion::Spring::SNAPPY);
+        self.scrim.set_spring(motion::Spring::SNAPPY);
         self.frame.animate_to(self.open.origin);
         self.scrim.animate_to(0.0);
         cx.notify();
@@ -121,7 +126,8 @@ impl MediaViewer {
 impl Render for MediaViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settling = self.frame.tick() | self.scrim.tick();
-        if self.closing && !settling && !self.closed {
+        let timed_out = self.close_at.is_some_and(|t| t.elapsed().as_millis() > 600);
+        if self.closing && (!settling || timed_out) && !self.closed {
             self.closed = true;
             // A refresh while drawing is ignored; ask after this frame so the shell drops us.
             crate::shell::overlay_done(cx);
@@ -141,7 +147,10 @@ impl Render for MediaViewer {
             }
         }
         let playing = crate::media::is_playing(cx, &key);
-        motion::drive(window, !self.closed && (settling || playing));
+        motion::drive(window, !self.closed && (settling || playing || self.closing));
+        if self.closed {
+            return div().id("media-viewer");
+        }
 
         let still = images::get(ImageKey::new(self.open.seed, target.size.width.as_f32(), target.size.height.as_f32(), window.scale_factor()), cx);
         let image = crate::media::frame(cx, &key).or(still);
@@ -245,7 +254,7 @@ impl Render for MediaViewer {
                     .left_0()
                     .right_0()
                     .bottom_0()
-                    .occlude()
+                    .when(!self.closing, |d| d.occlude())
                     .bg(gpui_kit::hsla(0., 0., 0., 0.92 * open))
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
                     .child({
@@ -281,7 +290,8 @@ impl Render for MediaViewer {
                     .rounded(corner)
                     .overflow_hidden()
                     .bg(gpui_kit::black())
-                    .occlude()
+                    .when(self.closing, |d| d.opacity(open * open))
+                    .when(!self.closing, |d| d.occlude())
                     // Click the video itself: play / pause.
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle(cx);
@@ -317,6 +327,14 @@ pub fn click(cx: &mut App, click_count: usize, open: MediaOpen) {
         }
     })
     .detach();
+}
+
+/// Records an element's on-screen rect every frame, so the viewer flies out of (and back into) the
+/// real photo at any zoom. Put the returned canvas inside the element; read the cell on click.
+pub fn track(id: impl Into<gpui_kit::ElementId>, window: &mut Window, cx: &mut App) -> (Rc<Cell<Option<Bounds<Pixels>>>>, gpui_kit::AnyElement) {
+    let cell = window.use_keyed_state(id.into(), cx, |_, _| Rc::<Cell<Option<Bounds<Pixels>>>>::default()).read(cx).clone();
+    let c = cell.clone();
+    (cell, gpui_kit::canvas(move |b, _, _| c.set(Some(b)), |_, _, _, _| {}).absolute().inset_0().into_any_element())
 }
 
 /// Bounds of something `w × h` that was clicked at `at` (its exact origin isn't known in the handler).

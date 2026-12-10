@@ -1,7 +1,9 @@
 // Release builds are GUI-subsystem: no console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod anim;
 mod data;
+mod edit_profile;
 mod emoji_picker;
 mod feed;
 mod images;
@@ -13,8 +15,10 @@ mod overlays;
 mod profile;
 mod panels;
 mod post_view;
+mod reels;
 mod settings;
 mod shell;
+mod smooth_scroll;
 mod widgets;
 
 use std::sync::Arc;
@@ -56,7 +60,10 @@ fn start_live() -> live::InstagramDataSource {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(mock::NOW, |d| d.as_secs() as i64);
     mock::set_now(now);
     mock::set_utc_offset(net::local_utc_offset());
-    let net = net::Net::start(net::Net::default_profile_dir(), |event| {
+    let net = net::Net::start(settings::profile_dir(net::Net::default_profile_dir(), &settings::account()), |event| {
+        if event == net::Event::Realtime {
+            return net::watch::poke_all();
+        }
         eprintln!("[net] {event:?}");
         // No session yet: Instagram's own login page, once.
         if event == (net::Event::Ready { user_id: None }) {
@@ -71,6 +78,44 @@ fn start_live() -> live::InstagramDataSource {
         net.show_login();
     }
     live::InstagramDataSource::new(Arc::new(net::api::Client::new(net)))
+}
+
+/// Tray icon: Open brings the window back, Quit exits.
+fn start_tray(cx: &mut gpui_kit::App) {
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Mail {
+        events: Vec<net::tray::TrayEvent>,
+        waker: Option<std::task::Waker>,
+    }
+    let mail: Arc<Mutex<Mail>> = Arc::default();
+    let m = mail.clone();
+    net::tray::start("Lumen", move |e| {
+        let mut m = m.lock().unwrap();
+        m.events.push(e);
+        if let Some(w) = m.waker.take() {
+            w.wake();
+        }
+    });
+    cx.spawn(async move |cx| loop {
+        let events = std::future::poll_fn(|c| {
+            let mut m = mail.lock().unwrap();
+            if m.events.is_empty() {
+                m.waker = Some(c.waker().clone());
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(std::mem::take(&mut m.events))
+            }
+        })
+        .await;
+        for e in events {
+            match e {
+                net::tray::TrayEvent::Open => net::tray::show_main_window(),
+                net::tray::TrayEvent::Quit => cx.update(|cx| cx.quit()),
+            }
+        }
+    })
+    .detach();
 }
 
 fn main() {
@@ -88,6 +133,7 @@ fn main() {
         cx.set_global(Data(source));
         images::init(cx);
         media::init(cx);
+        emoji_picker::init(cx);
         // gpui-base read Windows "Animation effects" into App::reduce_motion during init.
         motion::set_reduced_motion(cx.reduce_motion());
 
@@ -128,11 +174,29 @@ fn main() {
                 window.set_rem_size(gpui_kit::px(16. * ui::zoom::zoom()));
             }
             let view = cx.new(|cx| shell::AppView::new(window, cx));
+            // Closing hides Lumen to the tray (it keeps notifying); Quit from the tray menu exits.
+            window.on_window_should_close(cx, |_, _| {
+                if settings::tray() {
+                    net::tray::hide_main_window();
+                    false
+                } else {
+                    true
+                }
+            });
             // Cold-start metric: time from process start to the first frame being scheduled.
             window.on_next_frame(move |_, _| eprintln!("first frame after {:?}", started.elapsed()));
             view
         })
         .expect("failed to open window");
         cx.activate(true);
+        start_tray(cx);
+        // Started with Windows: stay in the tray until opened.
+        if std::env::args().any(|a| a == "--background") {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+                net::tray::hide_main_window();
+            })
+            .detach();
+        }
     });
 }

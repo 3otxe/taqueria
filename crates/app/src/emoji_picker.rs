@@ -10,13 +10,70 @@ use std::{
 use gpui_kit::{AnyElement, App, ElementId, Global, InteractiveElement, IntoElement, ParentElement, RenderImage, StatefulInteractiveElement, Styled, Window, div};
 use ui::{Type, TypeExt, px, radius, theme};
 
-/// Emoji drawn by Windows (GPUI can't draw color font glyphs), rendered once in the background.
+/// Emoji drawn by Windows (GPUI can't draw color font glyphs). One worker thread renders them in
+/// order, off GPUI's thread pool, and hands results back in batches.
 #[derive(Default)]
 struct EmojiCache {
     images: HashMap<char, Arc<RenderImage>>,
     pending: HashSet<char>,
+    worker: Option<std::sync::mpsc::Sender<char>>,
 }
 impl Global for EmojiCache {}
+
+#[derive(Default)]
+struct Done {
+    ready: Vec<(char, Vec<u8>)>,
+    waker: Option<std::task::Waker>,
+}
+
+const SIDE: u32 = 72;
+
+/// Start the emoji worker and the task that files its results (once, at startup).
+pub fn init(cx: &mut App) {
+    let done: Arc<std::sync::Mutex<Done>> = Arc::default();
+    let (tx, rx) = std::sync::mpsc::channel::<char>();
+    let d = done.clone();
+    std::thread::Builder::new()
+        .name("emoji".into())
+        .spawn(move || {
+            let Some(r) = net::emoji::Renderer::new() else { return };
+            while let Ok(e) = rx.recv() {
+                let px = r.render(&e.to_string(), SIDE).unwrap_or_default();
+                let mut d = d.lock().unwrap();
+                d.ready.push((e, px));
+                if let Some(w) = d.waker.take() {
+                    w.wake();
+                }
+            }
+        })
+        .expect("spawn emoji thread");
+    cx.default_global::<EmojiCache>().worker = Some(tx);
+    cx.spawn(async move |cx| loop {
+        let batch = std::future::poll_fn(|c| {
+            let mut d = done.lock().unwrap();
+            if d.ready.is_empty() {
+                d.waker = Some(c.waker().clone());
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(std::mem::take(&mut d.ready))
+            }
+        })
+        .await;
+        // Let a burst finish rendering before repainting once.
+        cx.background_executor().timer(std::time::Duration::from_millis(60)).await;
+        let more = std::mem::take(&mut done.lock().unwrap().ready);
+        cx.update(|cx| {
+            let cache = cx.default_global::<EmojiCache>();
+            for (e, px) in batch.into_iter().chain(more) {
+                if let Some(img) = (!px.is_empty()).then(|| ui::assets::bgra_to_render_image(SIDE, SIDE, px)).flatten() {
+                    cache.images.insert(e, img);
+                }
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
 
 /// An emoji as an image: Lumen's bundled set, else one Windows draws (blank for a moment while
 /// it renders).
@@ -27,17 +84,10 @@ pub fn emoji_image(e: char, side: f32, cx: &mut App) -> AnyElement {
         if let Some(i) = cache.images.get(&e) {
             return Some(i.clone());
         }
-        if cache.pending.insert(e) {
-            cx.spawn(async move |cx| {
-                let px = cx.background_executor().spawn(async move { net::emoji::render(&e.to_string(), 72) }).await;
-                let _ = cx.update(|cx| {
-                    if let Some(img) = px.and_then(|b| ui::assets::bgra_to_render_image(72, 72, b)) {
-                        cx.default_global::<EmojiCache>().images.insert(e, img);
-                        cx.refresh_windows();
-                    }
-                });
-            })
-            .detach();
+        if cache.pending.insert(e)
+            && let Some(w) = &cache.worker
+        {
+            let _ = w.send(e);
         }
         None
     });
