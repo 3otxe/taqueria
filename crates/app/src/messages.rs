@@ -162,6 +162,25 @@ fn merge_pending(local: &[Message], mut server: Vec<Message>) -> Vec<Message> {
     server
 }
 
+/// Instagram's inbox sometimes lists a single member for a group; a group name (only groups get
+/// one) marks it too.
+fn is_group(t: &Thread) -> bool {
+    t.members.len() > 1 || t.title.is_some()
+}
+
+impl Pane {
+    /// Everyone else in the chat: the inbox's list plus whoever sent the loaded messages.
+    fn people(&self) -> Vec<u64> {
+        let mut out = self.thread.members.clone();
+        for m in self.messages.iter().filter(|m| !m.from_me && m.sender != 0) {
+            if !out.contains(&m.sender) {
+                out.push(m.sender);
+            }
+        }
+        out
+    }
+}
+
 /// A group's name, else its members' names ("Ana, Bo and 2 others"), else the other person's name.
 fn thread_name(cx: &gpui_kit::App, t: &Thread) -> String {
     if let Some(title) = &t.title {
@@ -2223,7 +2242,7 @@ impl MessagesView {
                     .items_center()
                     .child(user_avatar(&u, 96., window, cx))
                     .child(div().mt_3().type_style(Type::Title2).text_color(t.text).child(thread_name(cx, &p.thread)))
-                    .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(if p.thread.members.len() > 1 { format!("{} members", p.thread.members.len() + 1) } else { format!("{} · Lumen", u.username) }))
+                    .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(if is_group(&p.thread) { format!("{} members", p.people().len() + 1) } else { format!("{} · Lumen", u.username) }))
                     .child(
                         // Placeholder: Lumen has no profile route for chat partners yet; press state only.
                         Pressable::new("view-profile")
@@ -2294,7 +2313,7 @@ impl MessagesView {
         let bar = if p.picker == Some(row_ix) { p.pick.value() } else { 0.0 };
         let pop = p.pops.get(&m.id).map_or(1.0, |a| a.value());
         let flight = p.flight.as_ref().filter(|(id, _)| *id == m.id).map_or(0.0, |(_, a)| a.value());
-        let group = p.thread.members.len() > 1;
+        let group = is_group(&p.thread);
         let seen_at = p.thread.seen_at;
         // In groups each incoming message shows who sent it.
         let other = user(cx, if group && !mine { m.sender } else { p.thread.user }).clone();
@@ -2857,7 +2876,9 @@ impl MessagesView {
         let u = user(cx, p.thread.user).clone();
         let loading = p.loading;
         let list_state = p.list.clone();
-        let active = p.thread.active_ago;
+        let group = is_group(&p.thread);
+        let active = p.thread.active_ago.filter(|_| !group);
+        let subtitle = if group { format!("{} members", p.people().len() + 1) } else { active.map_or_else(|| u.username.to_string(), active_label) };
         let no_calls = |_: &ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| crate::shell::toast(cx, "Calls aren't available in Lumen yet", "Use the Instagram app to call.", 2);
         let header = div()
             .min_h(px(44.))
@@ -2869,7 +2890,7 @@ impl MessagesView {
             .gap_3()
             .border_b_1()
             .border_color(t.border_subtle)
-            .child(crate::widgets::profile_link("thread-header-avatar", u.id, presence(user_avatar(&u, 44., window, cx), 44., active == Some(0), t.bg_app, &t)))
+            .child(if group { user_avatar(&u, 44., window, cx).into_any_element() } else { crate::widgets::profile_link("thread-header-avatar", u.id, presence(user_avatar(&u, 44., window, cx), 44., active == Some(0), t.bg_app, &t)).into_any_element() })
             .child(
                 div()
                     .flex_1()
@@ -2877,7 +2898,7 @@ impl MessagesView {
                     .flex()
                     .flex_col()
                     .child(div().type_style(Type::Headline).text_color(t.text).truncate().child(thread_name(cx, &p.thread)))
-                    .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(active.map_or_else(|| u.username.clone(), active_label))),
+                    .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(subtitle)),
             )
             .child(IconButton::new("call", "phone").side(24.).color(t.text).on_click(no_calls))
             .child(IconButton::new("video", "video").side(24.).color(t.text).on_click(no_calls))
@@ -3106,6 +3127,38 @@ impl MessagesView {
         let (tid, uid) = (p.thread.id, p.thread.user);
         let u = user(cx, uid).clone();
         let muted = self.mute.get(&tid).copied().unwrap_or(p.thread.muted);
+        let group = is_group(&p.thread);
+        let people = p.people();
+        let (title, subtitle) = if group { (thread_name(cx, &p.thread), format!("{} members", people.len() + 1)) } else { (u.name.to_string(), u.username.to_string()) };
+        let members: Vec<AnyElement> = if group {
+            people
+                .iter()
+                .map(|&id| {
+                    let m = user(cx, id).clone();
+                    Pressable::new(ElementId::NamedInteger("details-member".into(), id))
+                        .radius(px(0.))
+                        .h(px(56.))
+                        .px_4()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .on_click(move |_, _, cx| crate::shell::open_profile(cx, id))
+                        .child(user_avatar(&m, 40., window, cx))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(div().type_style(Type::Body).text_color(t.text).truncate().child(m.name.clone()))
+                                .child(div().type_style(Type::Caption).text_color(t.text_secondary).truncate().child(m.username.clone())),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         div()
             .w(px(300.))
             .h_full()
@@ -3123,8 +3176,8 @@ impl MessagesView {
                     .items_center()
                     .gap_1()
                     .child(user_avatar(&u, 72., window, cx))
-                    .child(div().mt_2().type_style(Type::Headline).text_color(t.text).child(u.name.clone()))
-                    .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(u.username.clone())),
+                    .child(div().mt_2().type_style(Type::Headline).text_color(t.text).child(title))
+                    .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(subtitle)),
             )
             .child(
                 Pressable::new("details-mute")
@@ -3138,16 +3191,22 @@ impl MessagesView {
                     .child(div().flex_1().type_style(Type::Body).text_color(t.text).child("Mute messages"))
                     .child(switch(muted, &t)),
             )
-            .child(
-                Pressable::new("details-profile")
-                    .radius(px(0.))
-                    .h(px(48.))
-                    .px_4()
-                    .flex()
-                    .items_center()
-                    .on_click(move |_, _, cx| crate::shell::open_profile(cx, uid))
-                    .child(div().type_style(Type::Body).text_color(t.text).child("View profile")),
-            )
+            .when(!group, |d| {
+                d.child(
+                    Pressable::new("details-profile")
+                        .radius(px(0.))
+                        .h(px(48.))
+                        .px_4()
+                        .flex()
+                        .items_center()
+                        .on_click(move |_, _, cx| crate::shell::open_profile(cx, uid))
+                        .child(div().type_style(Type::Body).text_color(t.text).child("View profile")),
+                )
+            })
+            .when(group, |d| {
+                d.child(div().px_4().pt_3().pb_1().type_style(Type::CalloutStrong).text_color(t.text).child("Members"))
+                    .child(div().id("details-members").max_h(px(280.)).overflow_y_scroll().flex().flex_col().children(members))
+            })
             .child(self.shared_media(window, cx))
             .into_any_element()
     }
