@@ -23,6 +23,8 @@ pub const THREAD_MESSAGES: Op = ("IGDMessageListOffMsysQuery", "2900894493209815
 pub const PROFILE_POSTS: Op = ("PolarisProfilePostsQuery", "29193435673644836", false);
 /// Someone's note (`variables: {user_id}` → `xdt_get_inbox_tray_items`), from the profile's note bubble.
 pub const NOTE: Op = ("PolarisProfileNoteBubbleQuery", "29225111580494134", false);
+/// Everyone's notes above the inbox (`xdt_get_inbox_tray_items`, aliased `response`).
+pub const INBOX_TRAY: Op = ("IGDInboxTrayQuery", "29231580869776032", false);
 pub const COMMENT_LIKE: Op = ("usePolarisCommentLikeMutation", "25746541371686622", false);
 pub const COMMENT_UNLIKE: Op = ("usePolarisCommentUnlikeMutation", "26466515576331833", false);
 pub const COMMENT_DELETE: Op = ("PolarisCommentActionsDeleteMutation", "28973546118903529", false);
@@ -50,6 +52,14 @@ pub const GIFS: Op = ("IGDComposerRichContentGifsV2Query", "26614196041607789", 
 pub const STICKERS: Op = ("IGDComposerRichContentStickersV2Query", "27793508156903587", false);
 /// Send a GIF or sticker by id (`IGDMAPISendThirdPartyGIF` / `…Sticker`).
 pub const ANIMATED_SEND: Op = ("IGDirectAnimatedMediaSendMutation", "28875993872054115", false);
+pub const REELS: Op = ("PolarisClipsTabDesktopPaginationQuery", "29520951424206923", false);
+pub const COLLECTIONS: Op = ("PolarisSavedCollectionPickerQuery", "29115677831365401", false);
+pub const PIN_THREAD: Op = ("useIGDPinThreadMutation", "26491513390471063", false);
+pub const UNPIN_THREAD: Op = ("useIGDUnpinThreadMutation", "26719492947719993", false);
+pub const MUTE_THREAD: Op = ("useIGDMuteThreadMutation", "27113115288379422", false);
+pub const DELETE_THREAD: Op = ("IGDInboxInfoDeleteThreadDialogOffMsysMutation", "35352443081068612", false);
+pub const EDIT_MESSAGE: Op = ("IGDirectEditMessageMutation", "28951492551202915", false);
+pub const FORWARD_MEDIA: Op = ("IGDMediaForwardPublisherMutation", "29536362899300769", false);
 pub const SEND_TEXT: Op = ("IGDirectTextSendMutation", "28737274835943013", false);
 /// Comments under a post (`variables: {media_id}`, from PolarisFeedCommentsDialog.entrypoint).
 pub const COMMENTS: Op = ("PolarisPostCommentsContainerQuery", "28967752479583802", false);
@@ -197,6 +207,7 @@ pub struct InboxThread {
     /// The newest message the inbox query includes, for the row preview.
     pub last_message: Option<DirectMessage>,
     pub is_group: bool,
+    pub pinned: bool,
     /// Newest read-receipt watermark (ms) of anyone in the thread but you; 0 when unknown.
     pub seen_by_others_ms: i64,
 }
@@ -227,6 +238,10 @@ pub struct DirectMessage {
     pub sender_username: String,
     pub sender_avatar: String,
     pub sender_id: String,
+    /// The sender's nickname in this chat (`sender.name`; group nicknames).
+    pub sender_name: String,
+    /// The message this one replies to: (its sender's messaging id, nickname, text).
+    pub reply: Option<(String, String, String)>,
     /// "Reacted ❤ to your message" log entries; Instagram doesn't show them as bubbles.
     pub log: bool,
 }
@@ -268,6 +283,10 @@ pub struct DmMedia {
     pub video: bool,
     /// The playable file, for videos.
     pub video_url: Option<String>,
+    /// Instagram's id of the attachment (forwarding).
+    pub fbid: String,
+    /// Animated WebP of a GIF / sticker.
+    pub animated: Option<String>,
 }
 
 /// A profile header, for you or anyone else.
@@ -693,6 +712,118 @@ impl Client {
         self.call(ANIMATED_SEND, &vars).map(drop)
     }
 
+    /// The Reels tab: a page of reels, then more from `after`.
+    pub fn reels(&self, after: Option<&str>) -> Result<Page<Post>, String> {
+        let mut vars = json!({ "data": { "container_module": "clips_tab_desktop_page" }, "first": 10 });
+        if let Some(a) = after {
+            vars["after"] = a.into();
+        }
+        for k in ["PolarisProductTagIndicatorEnabled", "PolarisReelsRecoDebugOverlayEnabled", "PolarisShortDramaEnabled", "PolarisThreadsStyleCommentsEnabled"] {
+            vars[format!("__relay_internal__pv__{k}relayprovider")] = false.into();
+        }
+        let v = self.call(REELS, &vars)?;
+        let conn = &v["data"]["xdt_api__v1__clips__home__connection_v2"];
+        Ok(Page { items: edges(conn).filter_map(|n| parse_post(&n["media"])).collect(), next_cursor: cursor(conn) })
+    }
+
+    /// The Explore grid (`/api/v1/discover/web/explore_grid/`).
+    pub fn explore(&self, max_id: Option<&str>) -> Result<Page<Post>, String> {
+        let path = match max_id {
+            Some(m) if m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') => format!("/api/v1/discover/web/explore_grid/?max_id={m}"),
+            _ => "/api/v1/discover/web/explore_grid/".to_owned(),
+        };
+        let v = self.rest_get(&path)?;
+        Ok(Page { items: collect_media(&v["sectional_items"]), next_cursor: v["next_max_id"].as_str().map(str::to_owned).filter(|_| v["more_available"].as_bool() == Some(true)) })
+    }
+
+    /// Your saved posts (all of them, or one collection).
+    pub fn saved(&self, collection: Option<&str>) -> Result<Vec<Post>, String> {
+        let path = match collection {
+            Some(id) if id.bytes().all(|b| b.is_ascii_digit()) => format!("/api/v1/feed/collection/{id}/posts/"),
+            Some(_) => return Err("bad collection id".into()),
+            None => "/api/v1/feed/saved/posts/".to_owned(),
+        };
+        Ok(collect_media(&self.rest_get(&path)?["items"]))
+    }
+
+    /// Your saved collections: (id, name, cover image).
+    pub fn collections(&self) -> Result<Vec<(String, String, Option<Image>)>, String> {
+        let v = self.call(COLLECTIONS, &json!({ "first": 50 }))?;
+        Ok(edges(&v["data"]["viewer"]["media_collections"])
+            .filter_map(|n| {
+                let id = n["collection_id"].as_str().map(str::to_owned).or_else(|| n["collection_id"].as_i64().map(|i| i.to_string())).or_else(|| n["id"].as_str().map(str::to_owned))?;
+                let cover = n["cover_media"].as_object().and_then(|_| best_image(&n["cover_media"])).or_else(|| n["cover_media_list"].get(0).and_then(best_image));
+                Some((id, s(&n["collection_name"]), cover))
+            })
+            .collect())
+    }
+
+    /// Edit-profile form values (`form_data`): name, username, bio, website, email, phone, gender.
+    pub fn profile_form(&self) -> Result<Value, String> {
+        Ok(self.rest_get("/api/v1/accounts/edit/web_form_data/")?["form_data"].clone())
+    }
+
+    /// Save the edit-profile form (the web's `/api/v1/web/accounts/edit/`).
+    pub fn save_profile(&self, form: &[(&str, &str)]) -> Result<(), String> {
+        let enc = |v: &str| v.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+        let body = form.iter().map(|(k, v)| format!("{k}={}", enc(v))).collect::<Vec<_>>().join("&");
+        let r = recv(self.net.request(crate::Method::Post, "/api/v1/web/accounts/edit/", Some(body), &[("x-ig-app-id", crate::IG_APP_ID), ("content-type", "application/x-www-form-urlencoded")]))?;
+        let v: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+        if r.status == 200 && v["status"] == "ok" {
+            Ok(())
+        } else {
+            Err(v["message"].as_str().map(str::to_owned).unwrap_or_else(|| format!("HTTP {}", r.status)))
+        }
+    }
+
+    pub fn pin_thread(&self, thread_fbid: &str, on: bool) -> Result<(), String> {
+        self.call(if on { PIN_THREAD } else { UNPIN_THREAD }, &json!({ "pin": on, "thread_fbid": thread_fbid })).map(drop)
+    }
+
+    /// Mute a chat's notifications (forever), or unmute.
+    pub fn mute_thread(&self, thread_fbid: &str, on: bool) -> Result<(), String> {
+        self.call(MUTE_THREAD, &json!({ "mute_seconds": if on { -1 } else { 0 }, "offline_threading_id": offline_threading_id(), "thread_fbid": thread_fbid })).map(drop)
+    }
+
+    /// Delete a chat (for you).
+    pub fn delete_thread(&self, thread_fbid: &str) -> Result<(), String> {
+        self.call(DELETE_THREAD, &json!({ "should_move_future_requests_to_spam": false, "thread_fbid": thread_fbid })).map(drop)
+    }
+
+    pub fn edit_message(&self, thread_fbid: &str, message_id: &str, text: &str) -> Result<(), String> {
+        let vars = json!({ "body": text, "offline_threading_id": offline_threading_id(), "target_item_id": null, "target_message_id": message_id, "thread_id": thread_fbid });
+        self.call(EDIT_MESSAGE, &vars).map(drop)
+    }
+
+    /// Unsend one of your messages (the app API's item delete).
+    pub fn unsend(&self, thread_id: &str, item_id: &str) -> Result<(), String> {
+        let ok = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-$".contains(&b));
+        if !ok(thread_id) || !ok(item_id) {
+            return Err("bad thread or message id".into());
+        }
+        let enc: String = item_id.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        let r = recv(self.net.request(crate::Method::Post, &format!("/api/v1/direct_v2/threads/{thread_id}/items/{enc}/delete/"), Some(String::new()), &[("x-ig-app-id", crate::IG_APP_ID), ("content-type", "application/x-www-form-urlencoded")]))?;
+        let v: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+        if r.status == 200 && v["status"] == "ok" { Ok(()) } else { Err(v["message"].as_str().map(str::to_owned).unwrap_or_else(|| format!("HTTP {}", r.status))) }
+    }
+
+    /// Forward a photo / video from one chat to another.
+    pub fn forward_media(&self, to_thread_fbid: &str, attachment_fbid: &str, from_thread_fbid: &str) -> Result<(), String> {
+        let vars = json!({
+            "attachment_fbid": attachment_fbid, "forwarded_from_thread_id": from_thread_fbid, "forwarded_from_thread_item_id": null,
+            "is_forwarded_from_own_message": null, "offline_threading_id": offline_threading_id(), "recipient_users": null, "thread_id": to_thread_fbid,
+        });
+        self.call(FORWARD_MEDIA, &vars).map(drop)
+    }
+
+    fn rest_get(&self, path: &str) -> Result<Value, String> {
+        let r = recv(self.net.api_get(path))?;
+        if r.status != 200 {
+            return Err(format!("{path}: HTTP {}", r.status));
+        }
+        serde_json::from_str(&r.body).map_err(|_| format!("{path}: non-JSON body"))
+    }
+
     pub fn set_repost(&self, media_pk: &str, on: bool) -> Result<(), String> {
         let input = if on { json!({ "audience": 7, "media_id": media_pk, "note_style": 13, "text": "" }) } else { json!({ "media_id": media_pk }) };
         self.call(if on { REPOST } else { UNREPOST }, &json!({ "input": input })).map(drop)
@@ -850,6 +981,11 @@ impl Client {
         Ok(parse_note(&v).map(|text| (text, parse_note_audio(&v))))
     }
 
+    /// The notes tray: (author, note, music preview), in Instagram's order.
+    pub fn notes_tray(&self) -> Result<Vec<(UserRef, String, Option<String>)>, String> {
+        Ok(parse_notes_tray(&self.call(INBOX_TRAY, &json!({}))?))
+    }
+
     pub fn messages(&self, thread_id: &str, count: u32) -> Result<Vec<DirectMessage>, String> {
         let vars = json!({ "id": thread_id, "first": count, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 });
         let v = self.call(THREAD_MESSAGES, &vars)?;
@@ -940,8 +1076,9 @@ fn s(v: &Value) -> String {
 
 pub fn parse_feed(v: &Value) -> Page<Post> {
     let conn = &v["data"]["xdt_api__v1__feed__timeline__connection"];
-    // Ads, suggestions and explore stories share the edge list; only `media` nodes are posts.
-    Page { items: edges(conn).filter_map(|n| parse_post(&n["media"])).collect(), next_cursor: cursor(conn) }
+    // Posts are `media` nodes; suggested posts come as `explore_story.media` (ads carry `ad` and are skipped).
+    let post = |n: &Value| parse_post(&n["media"]).or_else(|| n["explore_story"]["ad"].is_null().then(|| parse_post(&n["explore_story"]["media"])).flatten());
+    Page { items: edges(conn).filter_map(|n| post(&n)).collect(), next_cursor: cursor(conn) }
 }
 
 fn best_image(m: &Value) -> Option<Image> {
@@ -1238,6 +1375,7 @@ pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
                 viewer_fbid: s(&t["viewer"]["interop_messaging_user_fbid"]),
                 last_message: parse_messages(t).into_iter().filter(|m| !m.log).max_by_key(|m| m.timestamp_ms),
                 is_group: t["is_group"].as_bool().unwrap_or(false),
+                pinned: t["is_pin"].as_bool().unwrap_or(false),
                 seen_by_others_ms: {
                     let me = s(&t["viewer"]["interop_messaging_user_fbid"]);
                     t["slide_read_receipts"]
@@ -1261,6 +1399,33 @@ pub fn parse_thread_ids(v: &Value) -> Vec<(String, String)> {
         .filter_map(|n| Some((n["id"].as_str()?.to_owned(), s(&n["as_ig_direct_thread"]["thread_id"]))))
         .filter(|(_, t)| !t.is_empty())
         .collect()
+}
+
+/// Every post under `v`: objects at a `media` key that parse as posts (Explore's sections, saved
+/// items), in order, without repeats.
+pub fn collect_media(v: &Value) -> Vec<Post> {
+    fn walk(v: &Value, out: &mut Vec<Post>, seen: &mut std::collections::HashSet<String>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(media) = m.get("media").filter(|x| x.is_object())
+                    && let Some(p) = parse_post(media)
+                    && seen.insert(p.id.clone())
+                {
+                    out.push(p);
+                }
+                for (k, x) in m {
+                    if k != "media" {
+                        walk(x, out, seen);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out, seen)),
+            _ => {}
+        }
+    }
+    let (mut out, mut seen) = (Vec::new(), std::collections::HashSet::new());
+    walk(v, &mut out, &mut seen);
+    out
 }
 
 /// `outgoing_request: true` anywhere in a follow response (shape varies: `friendship_status` or flat).
@@ -1298,23 +1463,52 @@ pub fn parse_gifs(v: &Value) -> Vec<Gif> {
         .collect()
 }
 
+pub fn parse_notes_tray(v: &Value) -> Vec<(UserRef, String, Option<String>)> {
+    let d = &v["data"];
+    let items = d["response"]["inbox_tray_items"].as_array().or(d["xdt_get_inbox_tray_items"]["inbox_tray_items"].as_array());
+    items
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            let n = &i["note_dict"];
+            let u = &i["pog_info"]["pog_users"][0];
+            let pk = Some(s(&u["id"])).filter(|p| !p.is_empty()).unwrap_or_else(|| s(&n["author_id"]));
+            let user = UserRef { pk, username: s(&u["username"]), full_name: s(&u["full_name"]), avatar_url: s(&u["profile_pic_url"]), is_verified: false, you_follow: None };
+            Some((user, note_text(n)?, note_audio(n)))
+        })
+        .filter(|(u, ..)| !u.pk.is_empty())
+        .collect()
+}
+
 pub fn parse_note_audio(v: &Value) -> Option<String> {
-    let n = v["data"]["xdt_get_inbox_tray_items"]["inbox_tray_items"].as_array()?.iter().map(|i| &i["note_dict"]).find(|n| n.is_object())?;
+    note_audio(v["data"]["xdt_get_inbox_tray_items"]["inbox_tray_items"].as_array()?.iter().map(|i| &i["note_dict"]).find(|n| n.is_object())?)
+}
+
+fn note_audio(n: &Value) -> Option<String> {
     let song = &n["note_response_info"]["music_note_response_info"]["music_info"]["music_asset_info"];
     song["web_30s_preview_download_url"].as_str().or(song["progressive_download_url"].as_str()).filter(|u| !u.is_empty()).map(str::to_owned)
 }
 
 pub fn parse_note(v: &Value) -> Option<String> {
-    let n = v["data"]["xdt_get_inbox_tray_items"]["inbox_tray_items"].as_array()?.iter().map(|i| &i["note_dict"]).find(|n| n.is_object())?;
-    if let Some(text) = n["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
-        return Some(text.to_owned());
+    note_text(v["data"]["xdt_get_inbox_tray_items"]["inbox_tray_items"].as_array()?.iter().map(|i| &i["note_dict"]).find(|n| n.is_object())?)
+}
+
+fn note_text(n: &Value) -> Option<String> {
+    if !n.is_object() {
+        return None;
     }
+    // Text, a song ("♫ title · artist"), or both on two lines (text first).
+    let text = n["text"].as_str().map(str::trim).filter(|t| !t.is_empty());
     let song = &n["note_response_info"]["music_note_response_info"]["music_info"]["music_asset_info"];
-    let title = song["title"].as_str().filter(|t| !t.is_empty())?;
-    Some(match song["display_artist"].as_str().filter(|a| !a.is_empty()) {
+    let music = song["title"].as_str().filter(|t| !t.is_empty()).map(|title| match song["display_artist"].as_str().filter(|a| !a.is_empty()) {
         Some(artist) => format!("\u{266B} {title} · {artist}"),
         None => format!("\u{266B} {title}"),
-    })
+    });
+    match (text, music) {
+        (Some(t), Some(m)) => Some(format!("{t}\n{m}")),
+        (Some(t), None) => Some(t.to_owned()),
+        (None, m) => m,
+    }
 }
 
 pub fn parse_messages(v: &Value) -> Vec<DirectMessage> {
@@ -1351,9 +1545,11 @@ fn direct_message(n: &Value) -> Option<DirectMessage> {
     // GIFs and GIF stickers: `animated_media[]` with a still and an mp4.
     let gif = c["animated_media"].get(0);
     let image = image.or_else(|| gif.and_then(|g| size(g, &g["preview_cdn_url"])));
+    let fbid = c["attachments"].get(0).or(c["videos"].get(0)).map(|a| s(&a["attachment_fbid"])).unwrap_or_default();
+    let animated = gif.and_then(|g| g["attachment_webp_url"].as_str()).filter(|u| !u.is_empty()).map(str::to_owned);
     let media = match (image, video, xma) {
-        (Some((url, width, height)), _, _) | (None, None, Some((url, width, height))) => Some(DmMedia { url, width, height, video: false, video_url: None }),
-        (None, Some((url, width, height)), _) => Some(DmMedia { url, width, height, video: true, video_url: video_file }),
+        (Some((url, width, height)), _, _) | (None, None, Some((url, width, height))) => Some(DmMedia { url, width, height, video: false, video_url: None, fbid: fbid.clone(), animated: animated.clone() }),
+        (None, Some((url, width, height)), _) => Some(DmMedia { url, width, height, video: true, video_url: video_file, fbid, animated: None }),
         _ => None,
     };
     let text = n["text_body"].as_str().filter(|t| !t.is_empty() && media.is_none()).map(str::to_owned);
@@ -1389,6 +1585,12 @@ fn direct_message(n: &Value) -> Option<DirectMessage> {
         sender_username: s(&user["username"]),
         sender_avatar: s(&user["profile_pic_url"]),
         sender_id: s(&user["id"]),
+        sender_name: s(&n["sender"]["name"]),
+        reply: n["replied_to_message"].is_object().then(|| {
+            let r = &n["replied_to_message"];
+            let text = r["text_body"].as_str().or(r["content"]["text_body"].as_str()).filter(|t| !t.is_empty()).unwrap_or("Attachment");
+            (s(&r["sender_fbid"]), s(&r["sender"]["name"]), text.to_owned())
+        }),
         log: c["is_reaction_action_log"].as_bool().unwrap_or(false) || s(&n["content_type"]).ends_with("_LOG_XMAT"),
     })
 }
@@ -1467,7 +1669,7 @@ mod tests {
             "edges":[{"node":{"id":"fb1","as_ig_direct_thread":{"thread_key":"k1","thread_title":"T","users":[{"username":"a"}],"last_activity_timestamp_ms":"1700","marked_as_unread":true,"is_muted":false,"viewer":{"interop_messaging_user_fbid":"v9"}}}}],
             "page_info":{"has_next_page":false,"end_cursor":"z"}}}}});
         let p = parse_inbox(&inbox);
-        assert_eq!(p.items[0], InboxThread { id: "fb1".into(), thread_key: "k1".into(), title: "T".into(), usernames: vec!["a".into()], avatar_urls: vec![String::new()], user_ids: vec![String::new()], last_activity_ms: 1700, unread: true, muted: false, viewer_fbid: "v9".into(), last_message: None, is_group: false, seen_by_others_ms: 0 });
+        assert_eq!(p.items[0], InboxThread { id: "fb1".into(), thread_key: "k1".into(), title: "T".into(), usernames: vec!["a".into()], avatar_urls: vec![String::new()], user_ids: vec![String::new()], last_activity_ms: 1700, unread: true, muted: false, viewer_fbid: "v9".into(), last_message: None, is_group: false, pinned: false, seen_by_others_ms: 0 });
         assert_eq!(p.next_cursor, None);
         let msgs = json!({"data":{"x":{"slide_messages":{"edges":[{"node":{"message_id":"m1","sender_fbid":"s","text_body":"yo","timestamp_ms":"9"}}]}}}});
         assert_eq!(parse_messages(&msgs), vec![DirectMessage { id: "m1".into(), sender_fbid: "s".into(), text: Some("yo".into()), timestamp_ms: 9, ..Default::default() }]);
@@ -1507,6 +1709,14 @@ mod tests {
     }
 
     #[test]
+    fn media_collected_from_any_shape() {
+        let m = |id: &str| json!({"id": id, "pk": "1", "image_versions2": {"candidates": [{"url": "u", "width": 1, "height": 1}]}});
+        let v = json!([{"layout_content": {"fill_items": [{"media": m("a")}, {"media": m("b")}], "one_by_two_item": {"clips": {"items": [{"media": m("a")}]}}}}]);
+        let ids: Vec<String> = collect_media(&v).into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec!["a", "b"]);
+    }
+
+    #[test]
     fn notes_parse() {
         let tray = |n: Value| json!({"data":{"xdt_get_inbox_tray_items":{"inbox_tray_items":[{"note_dict":n}]}}});
         assert_eq!(parse_note(&tray(json!({"text":" hi "}))).as_deref(), Some("hi"));
@@ -1525,7 +1735,7 @@ mod tests {
             {"node":{"id":"c","content_type":"AUDIOS","timestamp_ms":3,"igd_snippet":"Voice message","content":{"audio_attachments":[{"playable_duration_ms":"4200"}]}}},
             {"node":{"id":"d","content_type":"REACTION_LOG_XMAT","timestamp_ms":4,"content":{"__typename":"SlideMessageAdminText","is_reaction_action_log":true}}}]}});
         let m = parse_messages(&msgs);
-        assert_eq!(m[0].media, Some(DmMedia { url: "img".into(), width: 640, height: 480, video: false, video_url: None }));
+        assert_eq!(m[0].media, Some(DmMedia { url: "img".into(), width: 640, height: 480, video: false, video_url: None, fbid: String::new(), animated: None }));
         assert_eq!((m[0].text.as_deref(), m[0].reactions.clone(), m[0].sender_username.as_str()), (None, vec![("❤".to_owned(), "x".to_owned())], "bob"));
         assert!(m[1].media.as_ref().is_some_and(|x| x.video && x.url == "still"));
         assert_eq!((m[2].audio_ms, m[2].snippet.as_str()), (Some(4200), "Voice message"));

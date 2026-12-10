@@ -15,6 +15,7 @@ pub mod media;
 mod host;
 pub mod session;
 pub mod toast;
+pub mod tray;
 pub mod watch;
 
 use std::{
@@ -63,6 +64,8 @@ pub enum Event {
     LoginClosed,
     /// WebView2 couldn't start (runtime missing, profile locked…). The string is for logs.
     Failed(String),
+    /// Instagram's chat socket (in the hidden realtime page) just carried something: check DMs now.
+    Realtime,
 }
 
 pub(crate) enum Command {

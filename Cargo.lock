@@ -194,6 +194,7 @@ dependencies = [
  "motion",
  "net",
  "serde_json",
+ "smallvec",
  "ui",
 ]
 

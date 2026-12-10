@@ -33,7 +33,8 @@ pub struct Timing {
 
 impl Default for Timing {
     fn default() -> Self {
-        Timing { inbox_every: Duration::from_secs(20), thread_every: Duration::from_secs(10), background_every: Duration::from_secs(30), max_backoff: Duration::from_secs(300) }
+        // Instagram's chat socket pokes us the moment something happens; polling is only the fallback.
+        Timing { inbox_every: Duration::from_secs(12), thread_every: Duration::from_secs(4), background_every: Duration::from_secs(30), max_backoff: Duration::from_secs(120) }
     }
 }
 
@@ -58,6 +59,7 @@ impl Watch {
         U: Fn(Update) + Send + 'static,
     {
         let (tx, rx) = mpsc::channel();
+        LIVE.lock().unwrap().push(tx.clone());
         std::thread::Builder::new()
             .name("dm-watch".into())
             .spawn(move || {
@@ -92,11 +94,13 @@ impl Watch {
                             open = t;
                             continue;
                         }
-                        Ok(Ctl::Poke) => {
+                        // While backing off after errors, pokes wait for the backoff too.
+                        Ok(Ctl::Poke) if backoff.is_zero() => {
                             next_inbox = Instant::now();
                             next_thread = Instant::now();
                             continue;
                         }
+                        Ok(Ctl::Poke) => continue,
                         Err(RecvTimeoutError::Timeout) => {}
                     }
                     let now = Instant::now();
@@ -156,6 +160,14 @@ impl Watch {
     }
 }
 
+/// Every running watch, for `poke_all`.
+static LIVE: std::sync::Mutex<Vec<mpsc::Sender<Ctl>>> = std::sync::Mutex::new(Vec::new());
+
+/// Instagram pushed something: every watch checks now (stopped ones drop out).
+pub fn poke_all() {
+    LIVE.lock().unwrap().retain(|tx| tx.send(Ctl::Poke).is_ok());
+}
+
 impl Drop for Watch {
     fn drop(&mut self) {
         let _ = self.tx.send(Ctl::Stop);
@@ -174,7 +186,7 @@ mod tests {
     const T: Timing = Timing { inbox_every: Duration::from_millis(60), thread_every: Duration::from_millis(30), background_every: Duration::from_millis(1000), max_backoff: Duration::from_millis(200) };
 
     fn thread_(n: usize) -> InboxThread {
-        InboxThread { id: "t".into(), thread_key: "k".into(), title: String::new(), usernames: vec![], avatar_urls: vec![], user_ids: vec![], last_activity_ms: n as i64, unread: false, muted: false, viewer_fbid: String::new(), last_message: None, is_group: false, seen_by_others_ms: 0 }
+        InboxThread { id: "t".into(), thread_key: "k".into(), title: String::new(), usernames: vec![], avatar_urls: vec![], user_ids: vec![], last_activity_ms: n as i64, unread: false, muted: false, viewer_fbid: String::new(), last_message: None, is_group: false, pinned: false, seen_by_others_ms: 0 }
     }
 
     fn page(n: usize) -> Page<InboxThread> {

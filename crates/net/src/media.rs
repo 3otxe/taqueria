@@ -163,6 +163,11 @@ impl Player {
         let _ = self.player.SetIsMuted(muted);
     }
 
+    /// 0.0 – 1.0.
+    pub fn set_volume(&self, v: f32) {
+        let _ = self.player.SetVolume(v.clamp(0., 1.) as f64);
+    }
+
     pub fn is_muted(&self) -> bool {
         self.player.IsMuted().unwrap_or(false)
     }

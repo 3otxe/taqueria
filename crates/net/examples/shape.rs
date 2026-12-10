@@ -10,7 +10,9 @@ use serde_json::Value;
 fn main() {
     let which = std::env::args().nth(1).unwrap_or_else(|| "inbox".into());
     let (tx, rx) = mpsc::channel();
-    let net = Net::start(Net::default_profile_dir(), move |e| {
+    // LUMEN_PROFILE=WebView2-<id> probes another signed-in account.
+    let dir = std::env::var_os("LUMEN_PROFILE").map_or_else(Net::default_profile_dir, |p| Net::default_profile_dir().with_file_name(p));
+    let net = Net::start(dir, move |e| {
         let _ = tx.send(e);
     });
     if !matches!(rx.recv(), Ok(Event::Ready { user_id: Some(_) })) {
@@ -22,6 +24,58 @@ fn main() {
         "inbox" => c.inbox_raw(),
         "activity" => c.activity_raw(),
         "suggested" => c.suggested_raw(5),
+        // Which session markers the home page HTML still carries (presence only).
+        "home-markers" => {
+            let r = net.request(net::Method::Get, "/", None, &[("accept", "text/html")]).recv().unwrap().unwrap();
+            println!("status {} len {}", r.status, r.body.len());
+            if let Some(i) = r.body.find("PolarisViewer") { let seg: String = r.body[i..].chars().take(400).collect(); let shape: String = seg.chars().map(|c| if c.is_alphanumeric() { 'x' } else { c }).collect(); println!("SHAPE {shape}"); let keys: Vec<&str> = seg.split('"').skip(1).step_by(2).filter(|k| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).take(12).collect(); println!("KEYS {keys:?}"); }
+            println!("parsed username: {}", net::session::Tokens::parse(&r.body).is_some_and(|t| t.username.is_some()));
+            for m in ["PolarisViewer", "\"username\":\"", "DTSGInitialData", "LSD", "USER_ID", "IGDMqttWebDeviceID", "profile_pic_url", "\"viewer\"", "XIGSharedData", "CurrentUserInitialData"] { println!("{m}: {}", r.body.matches(m).count()); }
+            Ok(Value::Null)
+        }
+        // Feed paging: per page, edges / parsed posts / node kinds and whether a next page exists (no content).
+        "feed-pages" => {
+            let mut after: Option<String> = None;
+            for i in 0..8 {
+                let Ok(v) = c.feed_raw(after.as_deref()) else { println!("page {i}: error"); break };
+                let conn = &v["data"]["xdt_api__v1__feed__timeline__connection"];
+                let edges = conn["edges"].as_array().cloned().unwrap_or_default();
+                let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+                for e in &edges { let n = &e["node"]; let k: Vec<&String> = n.as_object().map(|m| m.iter().filter(|(_, x)| !x.is_null()).map(|(k, _)| k).collect()).unwrap_or_default(); *kinds.entry(format!("{k:?}")).or_default() += 1; }
+                let parsed = net::api::parse_feed(&v);
+                if let Some(e) = edges.iter().find(|e| e["node"]["end_of_feed_demarcator"].is_object()) { println!("DEMARCATOR {}", serde_json::to_string(&e["node"]["end_of_feed_demarcator"]).unwrap_or_default().chars().take(3000).collect::<String>()); }
+                println!("page {i}: {} edges, {} posts, next={} has_next={:?} kinds={kinds:?}", edges.len(), parsed.items.len(), parsed.next_cursor.is_some(), conn["page_info"]["has_next_page"]);
+                after = parsed.next_cursor;
+                if after.is_none() { break; }
+            }
+            Ok(Value::Null)
+        }
+        // Group chat senders: how many nodes carry sender details, and which sender/thread fields exist (names only).
+        "group-senders" => c.inbox().map(|p| {
+            let Some(t) = p.items.iter().find(|t| t.is_group) else { return Value::Null };
+            let Ok(v) = c.call(net::api::THREAD_MESSAGES, &serde_json::json!({ "id": t.id, "first": 40, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 })) else { return Value::Null };
+            fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+                match v { Value::Object(m) => m.get(key).or_else(|| m.values().find_map(|x| find(x, key))), Value::Array(a) => a.iter().find_map(|x| find(x, key)), _ => None }
+            }
+            let edges = find(&v, "slide_messages").and_then(|c| c["edges"].as_array()).cloned().unwrap_or_default();
+            let named = edges.iter().filter(|e| e["node"]["sender"]["user_dict"]["username"].as_str().is_some_and(|u| !u.is_empty())).count();
+            println!("{} messages, {named} with sender.user_dict.username, members in inbox: {}", edges.len(), t.usernames.len());
+            let mut ks = std::collections::BTreeSet::new();
+            for e in &edges { if let Some(m) = e["node"]["sender"].as_object() { for (k, x) in m { ks.insert(format!("sender.{k}{}", if x.is_null() { "=null" } else { "" })); if let Some(mm) = x.as_object() { for kk in mm.keys() { ks.insert(format!("sender.{k}.{kk}")); } } } } }
+            for k in &ks { println!("{k}"); }
+            let fb = edges.iter().map(|e| e["node"]["sender_fbid"].as_str().unwrap_or("")).collect::<std::collections::BTreeSet<_>>().len();
+            println!("distinct sender_fbid: {fb}");
+            let un = edges.iter().map(|e| e["node"]["sender"]["user_dict"]["username"].as_str().unwrap_or("")).collect::<std::collections::BTreeSet<_>>().len();
+            let nm = edges.iter().map(|e| e["node"]["sender"]["name"].as_str().unwrap_or("")).collect::<std::collections::BTreeSet<_>>().len();
+            let mf = edges.iter().map(|e| e["node"]["sender"]["user_dict"]["interop_messaging_user_fbid"].as_str().unwrap_or("")).collect::<std::collections::BTreeSet<_>>().len();
+            let same = edges.iter().filter(|e| e["node"]["sender_fbid"] == e["node"]["sender"]["user_dict"]["interop_messaging_user_fbid"]).count();
+            for e in &edges { let n = &e["node"]; println!("  {} {:?} {:?} reply={}", n["timestamp_ms"], n["sender"]["name"].as_str(), n["sender"]["user_dict"]["username"].as_str(), n["replied_to_message"].is_object() || n["reply_to"].is_object()); }
+            println!("distinct usernames {un}, names {nm}, user fbids {mf}, sender_fbid==user fbid in {same}; title={:?} first id={}", t.title.len(), t.id.len());
+            if let Some(e) = edges.iter().find(|e| e["node"]["replied_to_message"].is_object()) { println!("replied_to_message:"); print_shape(&e["node"]["replied_to_message"], 2, 4); }
+            if let Some(e) = edges.iter().find(|e| e["node"]["reply_to"].is_object()) { println!("reply_to:"); print_shape(&e["node"]["reply_to"], 2, 4); }
+            for key in ["participants", "users", "members", "thread_participants", "igd_thread_participants", "slide_thread_participants"] { if let Some(x) = find(&v, key) { println!("found {key}"); print_shape(x, 2, 3); } }
+            Value::Null
+        }),
         // Field names / __typename values only (no content): which kinds of DM nodes exist.
         "msg-shape" => c.inbox().map(|p| {
             fn keys(v: &Value, path: &str, depth: usize, out: &mut std::collections::BTreeSet<String>) {
@@ -438,6 +492,45 @@ fn main() {
             }
             Value::Null
         }),
+        // Unique snippets after a token in a page's bundles (public JS). Args: <page> <token> <len>
+        "grep-js" => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            let Ok(Ok(r)) = c.net().request(net::Method::Get, &args[0], None, &[("accept", "text/html")]).recv() else { return };
+            let len: usize = args.get(2).and_then(|x| x.parse().ok()).unwrap_or(40);
+            let mut hits = std::collections::BTreeSet::new();
+            for u in net::docids::bundle_urls(&r.body) {
+                let Ok(bytes) = net::cdn::get(&u) else { continue };
+                let text = String::from_utf8_lossy(&bytes);
+                for (i, _) in text.match_indices(args[1].as_str()) {
+                    hits.insert(text[i..].chars().take(len).collect::<String>());
+                }
+            }
+            for h in hits { println!("{h}"); }
+            Ok(serde_json::Value::Null)
+        }
+        // In-chat search shape (read-only) for the first inbox thread; both id kinds tried.
+        "thread-search" => c.inbox().map(|p| {
+            if let Some(t) = p.items.first() {
+                for (label, id) in [("fbid", t.id.clone()), ("key", t.thread_key.clone())] {
+                    let path = format!("/api/v1/direct_v2/in_thread_message_search/?id={id}&offset=0&query={}", std::env::var("Q").unwrap_or_else(|_| "e".into()));
+                    if let Ok(Ok(r)) = c.net().api_get(&path).recv() {
+                        let v: Value = serde_json::from_str(&r.body).unwrap_or(Value::Null);
+                        println!("{label}: HTTP {} keys={:?}", r.status, v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()));
+                        println!("results {}", v["in_thread_content_results"].as_array().map_or(0, |a| a.len())); if let Some(first) = v["in_thread_content_results"].get(0) { print_shape(first, 1, 4); }
+                    }
+                }
+            }
+            Value::Null
+        }),
+        // Counts only (read-only).
+        "pages" => {
+            println!("reels: {:?}", c.reels(None).map(|p| (p.items.len(), p.items.iter().filter(|x| x.video_url.is_some()).count(), p.next_cursor.is_some())));
+            println!("explore: {:?}", c.explore(None).map(|p| (p.items.len(), p.next_cursor.is_some())));
+            println!("saved: {:?}", c.saved(None).map(|p| p.len()));
+            println!("collections: {:?}", c.collections().map(|p| p.len()));
+            println!("form keys: {:?}", c.profile_form().map(|v| v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>())));
+            Ok(Value::Null)
+        }
         "bundle-ids" => {
             let names = ["PolarisProfilePostsQuery", "PolarisProfilePageContentQuery", "PolarisPostCommentsContainerQuery", "PolarisFeedTimelineRootV2Query", "PolarisStoriesV3ReelPageStandaloneQuery", "PolarisDirectInboxQuery", "IGDMessageListOffMsysQuery", "PolarisActivityFeedStoriesViewQuery", "PolarisSuggestedUserListQuery"];
             let mut urls = std::collections::BTreeSet::new();

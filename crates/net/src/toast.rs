@@ -36,7 +36,7 @@ pub enum Action {
 }
 
 enum Cmd {
-    Show { tag: String, title: String, body: String },
+    Show { tag: String, title: String, body: String, reply: bool },
 }
 
 /// Handle to the notification thread. Cheap to clone.
@@ -63,10 +63,10 @@ impl Toasts {
                 };
                 // Activated only fires while the ToastNotification object is alive; keep recent ones.
                 let mut alive: Vec<ToastNotification> = Vec::new();
-                while let Ok(Cmd::Show { tag, title, body }) = rx.recv() {
+                while let Ok(Cmd::Show { tag, title, body, reply }) = rx.recv() {
                     let shown = (|| -> windows_core::Result<ToastNotification> {
                         let doc = XmlDocument::new()?;
-                        doc.LoadXml(&HSTRING::from(toast_xml(&title, &body)))?;
+                        doc.LoadXml(&HSTRING::from(toast_xml(&title, &body, reply)))?;
                         let toast = ToastNotification::CreateToastNotification(&doc)?;
                         // Same conversation: replace the previous notification instead of stacking.
                         toast.SetTag(&HSTRING::from(tag.chars().take(64).collect::<String>()))?;
@@ -97,7 +97,12 @@ impl Toasts {
 
     /// Show (or replace, per `tag`) a message notification with a Reply box.
     pub fn show(&self, tag: &str, title: &str, body: &str) {
-        let _ = self.tx.send(Cmd::Show { tag: tag.into(), title: title.into(), body: body.into() });
+        let _ = self.tx.send(Cmd::Show { tag: tag.into(), title: title.into(), body: body.into(), reply: true });
+    }
+
+    /// A notification without a Reply box (likes, follows, comments).
+    pub fn show_plain(&self, tag: &str, title: &str, body: &str) {
+        let _ = self.tx.send(Cmd::Show { tag: tag.into(), title: title.into(), body: body.into(), reply: false });
     }
 }
 
@@ -128,9 +133,14 @@ fn register_aumid() {
 }
 
 /// Toast XML; the sender name and message text come from other people, so they're escaped.
-fn toast_xml(title: &str, body: &str) -> String {
+fn toast_xml(title: &str, body: &str, reply: bool) -> String {
+    let actions = if reply {
+        r#"<actions><input id="reply" type="text" placeHolderContent="Reply…"/><action content="Send" arguments="reply" hint-inputId="reply" activationType="foreground"/></actions>"#
+    } else {
+        ""
+    };
     format!(
-        r#"<toast launch="open"><visual><binding template="ToastGeneric"><text hint-maxLines="1">{}</text><text>{}</text></binding></visual><actions><input id="reply" type="text" placeHolderContent="Reply…"/><action content="Send" arguments="reply" hint-inputId="reply" activationType="foreground"/></actions><audio src="ms-winsoundevent:Notification.IM"/></toast>"#,
+        r#"<toast launch="open"><visual><binding template="ToastGeneric"><text hint-maxLines="1">{}</text><text>{}</text></binding></visual>{actions}<audio src="ms-winsoundevent:Notification.IM"/></toast>"#,
         escape(title),
         escape(body)
     )
@@ -159,7 +169,8 @@ mod tests {
 
     #[test]
     fn xml_escapes_untrusted_text() {
-        let x = toast_xml("a<b>", "x\"&'</text><action/>\u{1}");
+        assert!(!toast_xml("a", "b", false).contains("<input"));
+        let x = toast_xml("a<b>", "x\"&'</text><action/>\u{1}", true);
         assert!(x.contains("a&lt;b&gt;"));
         assert!(x.contains("x&quot;&amp;&apos;&lt;/text&gt;&lt;action/&gt;</text>"));
         assert_eq!(x.matches("<action ").count(), 1);

@@ -43,15 +43,17 @@ impl std::fmt::Debug for Tokens {
 
 impl Tokens {
     pub fn parse(html: &str) -> Option<Tokens> {
+        // `PolarisViewer`'s `data`; Instagram sometimes puts other keys before it (Dec 2026).
+        let viewer = html.find(r#""PolarisViewer",[],{"#).and_then(|i| html[i..].find(r#""data":{"#).map(|j| &html[i + j..]));
         Some(Tokens {
             fb_dtsg: after(html, r#""DTSGInitialData",[],{"token":""#)?,
             lsd: after(html, r#""LSD",[],{"token":""#)?,
             actor_id: after(html, r#""NON_FACEBOOK_USER_ID":""#)?,
             device_id: after(html, r#""IGDMqttWebDeviceID",[],{"clientId":""#),
             analytics_device_id: after(html, r#""AnalyticsCoreData",[],{"device_id":""#),
-            username: html.find(r#""PolarisViewer",[],{"data":{"#).and_then(|i| after(&html[i..], r#""username":""#)),
-            avatar_url: html.find(r#""PolarisViewer",[],{"data":{"#).and_then(|i| after(&html[i..], r#""profile_pic_url":""#)).map(|u| unescape(&u)),
-            user_pk: html.find(r#""PolarisViewer",[],{"data":{"#).and_then(|i| after(&html[i..], r#""id":""#)),
+            username: viewer.and_then(|v| after(v, r#""username":""#)),
+            avatar_url: viewer.and_then(|v| after(v, r#""profile_pic_url":""#)).map(|u| unescape(&u)),
+            user_pk: viewer.and_then(|v| after(v, r#""id":""#)),
             page: html.into(),
             fetched: Instant::now(),
         })
@@ -174,6 +176,8 @@ mod tests {
         // 'A'65 + 'B'66 + ':'58 + '1'49 + '2'50 = 288
         assert_eq!(t.jazoest(), "2288");
         assert_eq!(t.username.as_deref(), Some("me_1"));
+        let moved = PAGE.replace(r#""PolarisViewer",[],{"data""#, r#""PolarisViewer",[],{"is_flag":false,"data""#);
+        assert_eq!(Tokens::parse(&moved).and_then(|t| t.username).as_deref(), Some("me_1"));
         assert_eq!(t.user_pk.as_deref(), Some("42"), "fbid must not match the id prefix");
         assert_eq!(t.avatar_url.as_deref(), Some("https://a.cdninstagram.com/p.jpg?x=1&y=2"));
         assert!(t.gate("784") && !t.gate("17816") && !t.gate("10037"));

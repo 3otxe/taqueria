@@ -16,19 +16,27 @@ use windows::{
 use crate::{Command, Event, Response, fetch_script};
 
 pub const BRIDGE_JS: &str = include_str!("bridge.js");
+const REALTIME_JS: &str = include_str!("realtime.js");
+/// Instagram's own web app runs here, hidden, only so its chat socket pushes "new activity" to Lumen.
+const REALTIME_URL: &str = "https://www.instagram.com/direct/inbox/";
 const IDLE_URL: &str = "https://www.instagram.com/robots.txt";
 const LOGIN_URL: &str = "https://www.instagram.com/accounts/login/";
 const LOGIN_SIZE: (i32, i32) = (460, 720);
 /// Slim profile, measured with the probe example: 6 processes / 91 MB private by default → 4 / ~71 MB.
 /// GPU work and the network service run inside the browser process, one renderer, no Translate.
 /// SmartScreen stays on: the login window is a real page and keeps Edge's phishing protection.
-const BROWSER_ARGS: &str = "--disable-gpu --disable-gpu-compositing --in-process-gpu --renderer-process-limit=1 --enable-features=NetworkServiceInProcess2 --disable-features=msEdgeTranslate";
+/// The realtime page is never on screen: keep its timers (socket keepalives) from being throttled.
+const BROWSER_ARGS: &str = "--disable-gpu --disable-gpu-compositing --in-process-gpu --renderer-process-limit=1 --enable-features=NetworkServiceInProcess2 --disable-features=msEdgeTranslate,IntensiveWakeUpThrottling --disable-background-timer-throttling --disable-renderer-backgrounding";
 
 type Reply = Sender<Result<Response, String>>;
 type OnEvent = Box<dyn Fn(Event) + Send>;
 
 struct Host {
     hwnd: HWND,
+    env: ICoreWebView2Environment,
+    /// The hidden realtime page (its own never-shown window, so it can't cover the login window).
+    realtime: Option<ICoreWebView2Controller>,
+    realtime_started: bool,
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
     on_event: OnEvent,
@@ -109,6 +117,7 @@ fn create(profile_dir: &std::path::Path) -> Result<Host, String> {
     .map_err(|e| format!("environment (is the WebView2 runtime installed?): {e:?}"))?;
     let env = rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
 
+    let env_keep = env.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
         Box::new(move |handler| unsafe { env.CreateCoreWebView2Controller(hwnd, &handler).map_err(webview2_com::Error::WindowsError) }),
@@ -178,6 +187,9 @@ fn create(profile_dir: &std::path::Path) -> Result<Host, String> {
 
         Ok(Host {
             hwnd,
+            env: env_keep,
+            realtime: None,
+            realtime_started: false,
             controller,
             webview,
             on_event: Box::new(|_| {}),
@@ -275,6 +287,9 @@ fn handle(cmd: Command) -> bool {
         Command::Shutdown => {
             fail_all(h, "shutting down");
             unsafe {
+                if let Some(rt) = h.realtime.take() {
+                    let _ = rt.Close();
+                }
                 let _ = h.controller.Close();
                 PostQuitMessage(0);
             }
@@ -301,6 +316,9 @@ fn on_message(json: &str) {
             for (id, script) in std::mem::take(&mut h.queued) {
                 exec(h, id, &script);
             }
+            if user.is_some() {
+                start_realtime(h);
+            }
             (h.on_event)(Event::Ready { user_id: user });
         }
         Some("session") if h.logging_in => {
@@ -311,6 +329,107 @@ fn on_message(json: &str) {
         }
         _ => {}
     });
+}
+
+/// Open the hidden realtime page once a session exists. Non-blocking: the controller arrives later
+/// on this thread's message loop (a blocking wait here would drop bridge replies meanwhile).
+fn start_realtime(h: &mut Host) {
+    if std::mem::replace(&mut h.realtime_started, true) {
+        return;
+    }
+    let hwnd = match unsafe { create_window() } {
+        Ok(w) => w,
+        Err(e) => return eprintln!("[net] realtime window: {e}"),
+    };
+    let env = h.env.clone();
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |code, controller| {
+        let Some(c) = controller.filter(|_| code.is_ok()) else {
+            eprintln!("[net] realtime: no controller ({code:?})");
+            return Ok(());
+        };
+        if let Err(e) = unsafe { setup_realtime(&c, &env) } {
+            eprintln!("[net] realtime: {e}");
+        }
+        with_host(|h| h.realtime = Some(c));
+        Ok(())
+    }));
+    if let Err(e) = unsafe { h.env.CreateCoreWebView2Controller(hwnd, &handler) } {
+        eprintln!("[net] realtime: {e}");
+    }
+}
+
+unsafe fn setup_realtime(c: &ICoreWebView2Controller, env: &ICoreWebView2Environment) -> windows::core::Result<()> {
+    unsafe {
+        // Hidden: Chromium paints nothing and drops its tiles. The socket keeps running (timer
+        // throttling is off in BROWSER_ARGS).
+        c.SetIsVisible(false)?;
+        let wv = c.CoreWebView2()?;
+        if let Ok(w19) = wv.cast::<ICoreWebView2_19>() {
+            let _ = w19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+        }
+        // Nobody sees this page: images, video, fonts and CSS are refused before they download.
+        for ctx in [COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET] {
+            wv.AddWebResourceRequestedFilter(w!("*"), ctx)?;
+        }
+        let env = env.clone();
+        let mut blk = 0;
+        wv.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                if let (Some(a), Ok(r)) = (args, env.CreateWebResourceResponse(None::<&IStream>, 403, w!("Blocked"), w!(""))) {
+                    let _ = a.SetResponse(&r);
+                }
+                Ok(())
+            })),
+            &mut blk,
+        )?;
+        let settings = wv.Settings()?;
+        let _ = settings.SetAreDefaultContextMenusEnabled(false);
+        let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
+        // No sounds and no web notifications from Instagram's page: Lumen shows its own.
+        if let Ok(w8) = wv.cast::<ICoreWebView2_8>() {
+            let _ = w8.SetIsMuted(true);
+        }
+        let mut token = 0;
+        wv.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(|_, args| {
+                if let Some(a) = args {
+                    let _ = a.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        wv.add_WebMessageReceived(
+            &WebMessageReceivedEventHandler::create(Box::new(|_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut raw = PWSTR::null();
+                if args.WebMessageAsJson(&mut raw).is_ok() {
+                    let json = CoTaskMemPWSTR::from(raw).to_string();
+                    let kind = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["type"].as_str().map(str::to_owned));
+                    match kind.as_deref() {
+                        Some("rt") => with_host(|h| (h.on_event)(Event::Realtime)),
+                        Some("rt-open") => eprintln!("[net] realtime socket open"),
+                        Some("rt-closed") => eprintln!("[net] realtime socket closed"),
+                        _ => {}
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        // Navigate once the hook is registered, so it's in place before Instagram's code runs.
+        let nav = wv.clone();
+        let js = CoTaskMemPWSTR::from(REALTIME_JS);
+        wv.AddScriptToExecuteOnDocumentCreated(
+            *js.as_ref().as_pcwstr(),
+            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, _| {
+                let url = CoTaskMemPWSTR::from(REALTIME_URL);
+                let _ = nav.Navigate(*url.as_ref().as_pcwstr());
+                Ok(())
+            })),
+        )?;
+        Ok(())
+    }
 }
 
 fn exec(h: &mut Host, id: u64, script: &str) {
