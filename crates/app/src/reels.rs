@@ -374,7 +374,8 @@ impl Render for ReelsView {
         let h = ((vp.height.as_f32() / zoom) - crate::shell::TITLE_H - 32.).clamp(320., 1100.);
         let w = h * 9. / 16.;
         let key = Self::key(&p);
-        if self.started != Some(p.id)
+        // A new reel, or this one was stopped (you left Reels, or something else played): start it.
+        if (self.started != Some(p.id) || !crate::media::is_current(cx, &key))
             && let Some(url) = p.video.clone()
         {
             self.started = Some(p.id);
