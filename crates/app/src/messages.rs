@@ -1579,13 +1579,29 @@ impl MessagesView {
             match entry {
                 gpui_kit::ClipboardEntry::Image(img) => {
                     let ext = match img.format {
-                        gpui_kit::ImageFormat::Png => "png",
-                        gpui_kit::ImageFormat::Jpeg => "jpg",
-                        gpui_kit::ImageFormat::Webp => "webp",
-                        gpui_kit::ImageFormat::Gif => "gif",
-                        _ => "png",
+                        gpui_kit::ImageFormat::Png => Some("png"),
+                        gpui_kit::ImageFormat::Jpeg => Some("jpg"),
+                        gpui_kit::ImageFormat::Webp => Some("webp"),
+                        gpui_kit::ImageFormat::Gif => Some("gif"),
+                        _ => None,
                     };
-                    self.attach(format!("image.{ext}"), img.bytes.clone(), cx);
+                    match ext {
+                        Some(ext) => self.attach(format!("image.{ext}"), img.bytes.clone(), cx),
+                        // Screenshots and most apps put a bitmap on the Windows clipboard,
+                        // which Instagram won't take: turn it into a PNG first.
+                        None => {
+                            let bytes = img.bytes.clone();
+                            cx.spawn(async move |this, cx| {
+                                let png = cx.background_spawn(async move { to_png(&bytes) }).await;
+                                this.update(cx, |v, cx| match png {
+                                    Some(png) => v.attach("image.png".into(), png, cx),
+                                    None => crate::shell::toast(cx, "That image can't be pasted", "Try saving it and attaching the file.", 3),
+                                })
+                                .ok();
+                            })
+                            .detach();
+                        }
+                    }
                     took = true;
                 }
                 gpui_kit::ClipboardEntry::ExternalPaths(paths) => {
@@ -3828,4 +3844,12 @@ mod tests {
         let ids: Vec<u64> = merge_pending(&local, server).iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![1, 2, u64::MAX - 1]);
     }
+}
+
+/// Re-encode any image the `image` crate can read (bitmap, TIFF…) as PNG.
+fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
 }
