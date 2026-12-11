@@ -408,8 +408,14 @@ unsafe fn setup_realtime(c: &ICoreWebView2Controller, env: &ICoreWebView2Environ
                     let kind = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["type"].as_str().map(str::to_owned));
                     match kind.as_deref() {
                         Some("rt") => with_host(|h| (h.on_event)(Event::Realtime)),
-                        Some("rt-open") => eprintln!("[net] realtime socket open"),
-                        Some("rt-closed") => eprintln!("[net] realtime socket closed"),
+                        Some("rt-open") => {
+                            eprintln!("[net] realtime socket open");
+                            crate::watch::set_socket(true);
+                        }
+                        Some("rt-closed") => {
+                            eprintln!("[net] realtime socket closed");
+                            crate::watch::set_socket(false);
+                        }
                         _ => {}
                     }
                 }
