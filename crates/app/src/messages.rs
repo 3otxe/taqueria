@@ -2373,10 +2373,8 @@ impl MessagesView {
                 let playing = crate::media::is_playing(cx, &key);
                 let (pos, dur) = crate::media::progress(cx, &key).unwrap_or((0, *ms));
                 let total = if dur > 0 { dur } else { *ms };
-                if playing {
-                    // The progress line moves while it plays.
-                    window.request_animation_frame();
-                }
+                // The progress line moves while it plays: redrawn on the player's audio tick.
+                crate::media::watch(window, cx, &key);
                 let shown = if crate::media::is_current(cx, &key) { pos } else { total };
                 let fill = if total > 0 && crate::media::is_current(cx, &key) { (pos as f32 / total as f32).clamp(0., 1.) } else { 0. };
                 let fg = if mine { t.on_accent } else { t.text };

@@ -383,13 +383,11 @@ impl Render for ReelsView {
         let moving = self.rail.tick();
         let playing = crate::media::is_playing(cx, &key);
         motion::drive(window, moving);
-        if playing {
-            window.request_animation_frame();
-        }
+        // Video frames redraw this view (media::frame registers it); no per-vsync redraw needed.
         let muted = crate::media::is_muted(cx, &key);
         let volume = if muted { 0. } else { crate::media::volume(cx) };
         let (pos, dur) = crate::media::progress(cx, &key).unwrap_or((0, 0));
-        let frame = crate::media::frame(cx, &key);
+        let frame = crate::media::frame(window, cx, &key);
         let white = gpui_kit::white();
         let rail = self.rail.value();
 

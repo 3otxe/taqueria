@@ -1,19 +1,34 @@
 //! What's playing: one video or sound at a time, like Instagram. Starting something stops the
-//! previous one. Video frames arrive on a Windows worker thread; a GPUI task repaints on each.
+//! previous one. Video frames arrive on a Windows worker thread; a GPUI task redraws only the views
+//! that show what plays (they register through [`frame`] or [`watch`]), not the whole window.
 
 use std::{
     sync::{Arc, Mutex},
     task::{Poll, Waker},
+    time::Duration,
 };
 
-use gpui_kit::{App, Global, RenderImage};
+use gpui_kit::{App, EntityId, Global, RenderImage, Task, Window};
 use net::media::Player;
+
+/// How often views showing an audio clip's progress redraw (audio has no frames to wake them).
+const AUDIO_TICK: Duration = Duration::from_millis(200);
 
 struct NowPlaying {
     key: String,
     player: Player,
     /// The newest frame as a GPUI image, and its frame number.
     image: Option<(u64, Arc<RenderImage>)>,
+    /// Views that drew this in their last render; each new frame notifies only these.
+    watchers: Vec<EntityId>,
+    /// Audio only: redraws the watchers while it plays.
+    _tick: Option<Task<()>>,
+}
+
+impl NowPlaying {
+    fn new(key: &str, player: Player) -> Self {
+        Self { key: key.to_owned(), player, image: None, watchers: Vec::new(), _tick: None }
+    }
 }
 
 #[derive(Default)]
@@ -65,10 +80,32 @@ pub fn init(cx: &mut App) {
                 }
             })
             .await;
-            cx.update(|cx| cx.refresh_windows());
+            cx.update(redraw_watchers);
         }
     })
     .detach();
+}
+
+/// Redraw the views showing what plays. Before any view has registered (the click that started it
+/// may not have redrawn yet), fall back to redrawing every window once so the first frame shows.
+fn redraw_watchers(cx: &mut App) {
+    let watchers = cx.try_global::<Media>().and_then(|m| m.now.as_ref()).map(|n| n.watchers.clone()).unwrap_or_default();
+    if watchers.is_empty() {
+        cx.refresh_windows();
+    }
+    for id in watchers {
+        cx.notify(id);
+    }
+}
+
+/// The view being rendered shows `key` (a progress line, a play button…): redraw it on each new
+/// frame, and every [`AUDIO_TICK`] for audio. Call it from render while `key` is current.
+pub fn watch(window: &Window, cx: &mut App, key: &str) {
+    let Some(n) = cx.default_global::<Media>().now.as_mut().filter(|n| n.key == key) else { return };
+    let id = window.current_view();
+    if !n.watchers.contains(&id) {
+        n.watchers.push(id);
+    }
 }
 
 /// Is `key` the thing loaded (playing or paused)?
@@ -154,7 +191,7 @@ pub fn toggle_video(cx: &mut App, key: &str, url: &str, w: f32, h: f32, looping:
     match Player::video(url, (w * scale) as u32, (h * scale) as u32, looping, on_frame) {
         Ok(player) => {
             player.set_volume(volume(cx));
-            cx.default_global::<Media>().now = Some(NowPlaying { key: key.to_owned(), player, image: None });
+            cx.default_global::<Media>().now = Some(NowPlaying::new(key, player));
         }
         Err(e) => {
             eprintln!("[media] video: {e}");
@@ -172,7 +209,18 @@ pub fn toggle_audio(cx: &mut App, key: &str, url: &str) {
     match Player::audio(url, false) {
         Ok(player) => {
             player.set_volume(volume(cx));
-            cx.default_global::<Media>().now = Some(NowPlaying { key: key.to_owned(), player, image: None });
+            let tick = cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(AUDIO_TICK).await;
+                    let playing = cx.update(|cx| cx.try_global::<Media>().and_then(|m| m.now.as_ref()).is_some_and(|n| n.player.is_playing()));
+                    if playing {
+                        cx.update(redraw_watchers);
+                    }
+                }
+            });
+            let mut now = NowPlaying::new(key, player);
+            now._tick = Some(tick);
+            cx.default_global::<Media>().now = Some(now);
         }
         Err(e) => {
             eprintln!("[media] audio: {e}");
@@ -197,8 +245,9 @@ fn toggle_current(cx: &mut App, key: &str) -> bool {
 }
 
 /// The newest frame of `key` as an image (rebuilt only when a new frame arrived; the old one's
-/// GPU tile is freed).
-pub fn frame(cx: &mut App, key: &str) -> Option<Arc<RenderImage>> {
+/// GPU tile is freed). The view rendering this is redrawn on each new frame (see [`watch`]).
+pub fn frame(window: &Window, cx: &mut App, key: &str) -> Option<Arc<RenderImage>> {
+    watch(window, cx, key);
     let media = cx.default_global::<Media>();
     let n = media.now.as_mut().filter(|n| n.key == key)?;
     let seq = n.player.frame_seq();
@@ -208,7 +257,8 @@ pub fn frame(cx: &mut App, key: &str) -> Option<Arc<RenderImage>> {
     if n.image.as_ref().is_some_and(|(s, _)| *s == seq) {
         return n.image.as_ref().map(|(_, i)| i.clone());
     }
-    let f = n.player.frame()?;
+    // Taken, not copied; None if this frame's number is out but its pixels aren't stored yet.
+    let Some(f) = n.player.take_frame() else { return n.image.as_ref().map(|(_, i)| i.clone()) };
     let img = ui::assets::bgra_to_render_image(f.width, f.height, f.bgra)?;
     let old = n.image.replace((f.seq, img.clone()));
     if let Some((_, old)) = old {

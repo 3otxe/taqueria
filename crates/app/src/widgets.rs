@@ -209,7 +209,7 @@ impl VideoView {
 impl RenderOnce for VideoView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (w, h, r) = (self.w, self.h, self.radius);
-        let frame = crate::media::frame(cx, &self.key);
+        let frame = crate::media::frame(window, cx, &self.key);
         let playing = crate::media::is_playing(cx, &self.key);
         let current = crate::media::is_current(cx, &self.key);
         let volume = if crate::media::is_muted(cx, &self.key) { 0. } else { crate::media::volume(cx) };
