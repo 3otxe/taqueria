@@ -161,8 +161,13 @@ impl Pane {
 /// Instagram's list plus our optimistic bubbles it doesn't have yet (matched by text).
 fn merge_pending(local: &[Message], mut server: Vec<Message>) -> Vec<Message> {
     let pending: Vec<Message> = local.iter().filter(|m| m.id > LOCAL_IDS && !server.iter().any(|s| s.from_me && same_text(s, m))).cloned().collect();
-    server.extend(pending);
-    server
+    // The refresh is only the newest messages: keep the older ones already on screen, so new
+    // messages only ever add to the end and the rows you're reading don't shift.
+    let first = server.first().map(|m| m.sent_at);
+    let mut out: Vec<Message> = local.iter().filter(|m| m.id <= LOCAL_IDS && first.is_some_and(|f| m.sent_at < f) && !server.iter().any(|s| s.id == m.id)).cloned().collect();
+    out.append(&mut server);
+    out.extend(pending);
+    out
 }
 
 /// Instagram's inbox sometimes lists a single member for a group; a group name (only groups get
@@ -802,10 +807,24 @@ impl MessagesView {
         }
         // Reactions or edits change an older row's height: remeasure just those.
         let changed: Vec<u64> = merged.iter().filter(|m| p.messages.iter().find(|o| o.id == m.id).is_some_and(|o| fp(o) != fp(m))).map(|m| m.id).collect();
+        // Scrolled up reading: stay on the same message instead of being pulled to the bottom.
+        let following = p.list.is_following_tail();
+        let top = p.list.logical_scroll_top();
+        let anchor = p.rows.get(top.item_ix..).into_iter().flatten().find_map(|r| match r {
+            Row::Msg { ix, .. } => Some(p.messages[*ix].id),
+            _ => None,
+        });
         p.messages = merged;
         p.rebuild_rows();
         for id in changed {
             p.remeasure_message(id);
+        }
+        if !following
+            && let Some(id) = anchor
+            && let Some(row) = p.rows.iter().position(|r| matches!(r, Row::Msg { ix, .. } if p.messages[*ix].id == id))
+            && row != top.item_ix
+        {
+            p.list.scroll_to(gpui_kit::ListOffset { item_ix: row, offset_in_item: top.offset_in_item });
         }
         cx.notify();
     }
