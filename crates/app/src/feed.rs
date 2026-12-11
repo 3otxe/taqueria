@@ -71,6 +71,8 @@ impl PostFx {
 pub struct FeedView {
     posts: Vec<Post>,
     stories: std::sync::Arc<Vec<Story>>,
+    /// The story tray has come back (posts can show before it does).
+    stories_loaded: bool,
     loaded: bool,
     list: ListState,
     fx: HashMap<u64, PostFx>,
@@ -107,17 +109,45 @@ impl FeedView {
 
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let data = cx.global::<Data>().0.clone();
+        // Posts, stories and suggestions load side by side and each shows as it lands, so the first
+        // posts don't wait for every story reel (one request per person in live mode).
         let load = cx.spawn(async move |this, cx| {
-            let (posts, stories, suggested) = cx.background_spawn(async move { (data.feed(), data.stories(), data.suggested()) }).await;
+            let posts = cx.background_spawn({
+                let data = data.clone();
+                async move { data.feed() }
+            });
+            let stories = cx.background_spawn({
+                let data = data.clone();
+                async move { data.stories() }
+            });
+            let suggested = cx.background_spawn(async move { data.suggested() });
+            let posts = posts.await;
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
-                v.suggested = suggested;
                 // Tray, posts, then the loading row for the next page.
                 v.list.reset(posts.len() + 2);
                 v.posts = posts;
-                v.stories = std::sync::Arc::new(stories);
                 v.loaded = true;
                 v.appear.animate_to(1.0);
+                cx.notify();
+            })
+            .ok();
+            let stories = stories.await;
+            this.update(cx, |v, cx| {
+                crate::data::refresh_users(cx);
+                v.stories = std::sync::Arc::new(stories);
+                v.stories_loaded = true;
+                // The tray row changes height (placeholder to tray, or to the thin gap when empty).
+                if v.loaded {
+                    v.list.splice(0..1, 1);
+                }
+                cx.notify();
+            })
+            .ok();
+            let suggested = suggested.await;
+            this.update(cx, |v, cx| {
+                crate::data::refresh_users(cx);
+                v.suggested = suggested;
                 cx.notify();
             })
             .ok();
@@ -125,6 +155,7 @@ impl FeedView {
         Self {
             posts: Vec::new(),
             stories: Default::default(),
+            stories_loaded: false,
             loaded: false,
             list: ListState::new(0, ListAlignment::Top, px(800.)),
             fx: HashMap::new(),
@@ -238,6 +269,8 @@ impl FeedView {
     fn render_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // List items size to content; center the column explicitly.
         let item = match ix {
+            // Stories still loading: skeleton bubbles at the tray's size, so posts don't jump later.
+            0 if !self.stories_loaded => tray_skeleton(cx).into_any_element(),
             // No stories right now: Instagram shows no tray, not an empty row.
             0 if self.stories.is_empty() => return div().h(px(24.)).into_any_element(),
             0 => self.story_tray(window, cx).into_any_element(),
@@ -653,6 +686,21 @@ impl Render for FeedView {
             .when(a < 0.999, |d| d.child(placeholder))
             .when_some(self.sheet.clone(), |d, s| d.child(s))
     }
+}
+
+/// Story tray placeholder with the tray's own box (margins plus the 124 px strip).
+fn tray_skeleton(cx: &App) -> impl IntoElement {
+    div()
+        .w(px(COLUMN + 32.))
+        .mt_4()
+        .mb_2()
+        .h(px(124.))
+        .pt(px(TRAY_TOP))
+        .flex()
+        .flex_row()
+        .justify_center()
+        .gap_3()
+        .children((0..5).map(|_| skeleton(cx).size(px(STORY_RING)).rounded(radius::FULL)))
 }
 
 /// Loading row under the last post while the next page is fetched.

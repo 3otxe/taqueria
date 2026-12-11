@@ -552,28 +552,18 @@ impl DataSource for InstagramDataSource {
 
     fn feed(&self) -> Vec<Post> {
         self.me();
-        // Two pages up front (~10–20 posts); `feed_more` continues from the stored cursor.
+        // One page up front so the first posts show as soon as it lands; the feed's paging row
+        // asks `feed_more` for the next page from the stored cursor as you scroll.
         {
             let mut reg = self.reg.lock().unwrap();
             reg.feed_cursor = None;
             reg.feed_recs = None;
             reg.feed_seen.clear();
         }
-        let mut posts = Vec::new();
-        for i in 0..2 {
-            let cursor = if i == 0 { None } else { self.reg.lock().unwrap().feed_cursor.clone() };
-            if i > 0 && cursor.is_none() {
-                break;
-            }
-            match self.feed_page(cursor.as_deref()) {
-                Ok(p) => posts.extend(p),
-                Err(e) => {
-                    eprintln!("[live] feed: {e}");
-                    break;
-                }
-            }
-        }
-        posts
+        self.feed_page(None).unwrap_or_else(|e| {
+            eprintln!("[live] feed: {e}");
+            Vec::new()
+        })
     }
 
     fn feed_more(&self) -> Vec<Post> {
