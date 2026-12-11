@@ -259,6 +259,9 @@ pub struct AppView {
 
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Windows resets the frame to the system's light/dark when that changes; put the app's back.
+        cx.observe_window_appearance(window, |_, _, cx| sync_frame(cx)).detach();
+        window.defer(cx, |_, cx| sync_frame(cx));
         let messages = cx.new(|cx| MessagesView::new(window, cx));
         let feed = cx.new(|cx| FeedView::new(window, cx));
         let toasts = cx.new(|_| Toasts::default());
@@ -966,7 +969,8 @@ impl AppView {
             .bottom_0()
             .left_0()
             .w(px(SIDEBAR_W + (SIDEBAR_WIDE - SIDEBAR_W) * e))
-            .when(e > 0.01, |d| d.bg(t.bg_window).border_r_1().border_color(t.border_subtle))
+            .bg(t.bg_window)
+            .when(e > 0.01, |d| d.border_r_1().border_color(t.border_subtle))
             .pt(px(24.))
             .pb(px(24.))
             .px(px(12.))
@@ -1174,7 +1178,6 @@ impl Render for AppView {
             self.story = None;
             window.focus(&self.focus, cx);
         }
-        let mica = mica_supported();
         div()
             .id("root")
             .key_context("Lumen")
@@ -1186,7 +1189,7 @@ impl Render for AppView {
             .relative()
             .font_family(ui::FONT)
             .text_color(t.text)
-            .when(!mica, |d| d.bg(t.bg_window))
+            .bg(t.bg_window)
             .on_action(cx.listener(|this, _: &TogglePalette, w, cx| this.toggle_palette(w, cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, w, cx| this.set_zoom(ui::zoom::step(1), w, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, w, cx| this.set_zoom(ui::zoom::step(-1), w, cx)))
@@ -1215,6 +1218,7 @@ impl Render for AppView {
             .on_action(cx.listener(|_, _: &ToggleTheme, w, cx| {
                 let next = theme(cx).toggled();
                 cx.set_global::<Theme>(next);
+                sync_frame(cx);
                 w.refresh();
             }))
             .child(
@@ -1311,27 +1315,7 @@ impl Render for AppView {
     }
 }
 
-/// Mica needs Windows 11 (build 22000+). On Windows 10 the window stays opaque.
-pub fn mica_supported() -> bool {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct OsVersionInfo {
-            size: u32,
-            major: u32,
-            minor: u32,
-            build: u32,
-            platform: u32,
-            csd: [u16; 128],
-        }
-        #[link(name = "ntdll")]
-        unsafe extern "system" {
-            fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
-        }
-        let mut info = OsVersionInfo { size: std::mem::size_of::<OsVersionInfo>() as u32, major: 0, minor: 0, build: 0, platform: 0, csd: [0; 128] };
-        // SAFETY: `info` is a correctly sized OSVERSIONINFOW that outlives the call.
-        unsafe { RtlGetVersion(&mut info) == 0 && info.build >= 22000 }
-    }
-    #[cfg(not(windows))]
-    false
+/// Keep the window frame dark in dark mode and light in light mode, whatever the system uses.
+fn sync_frame(cx: &gpui_kit::App) {
+    net::tray::set_dark_frame(theme(cx).mode == ui::Mode::Dark);
 }

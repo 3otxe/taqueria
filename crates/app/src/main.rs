@@ -160,11 +160,7 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(960.), px(620.))),
             titlebar: Some(TitlebarOptions { title: Some("Lumen".into()), appears_transparent: true, traffic_light_position: None }),
-            window_background: if shell::mica_supported() {
-                WindowBackgroundAppearance::MicaBackdrop
-            } else {
-                WindowBackgroundAppearance::Opaque
-            },
+            window_background: WindowBackgroundAppearance::Opaque,
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
