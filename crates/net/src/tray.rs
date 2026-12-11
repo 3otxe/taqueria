@@ -79,7 +79,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         } else if event == WM_RBUTTONUP {
             unsafe {
                 if let Ok(menu) = CreatePopupMenu() {
-                    let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open Lumen"));
+                    let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("Open taqueria"));
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
                     let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("Quit"));
                     let mut p = POINT::default();
@@ -101,7 +101,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Lumen's main window: this process's top-level window titled "Lumen".
+/// The main window: this process's top-level window titled [`crate::APP_NAME`].
 fn main_window() -> Option<HWND> {
     struct Find {
         pid: u32,
@@ -114,7 +114,7 @@ fn main_window() -> Option<HWND> {
         if pid == f.pid {
             let mut buf = [0u16; 16];
             let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
-            if String::from_utf16_lossy(&buf[..n]) == "Lumen" {
+            if String::from_utf16_lossy(&buf[..n]) == crate::APP_NAME {
                 f.found = Some(hwnd);
                 return false.into();
             }
@@ -161,10 +161,13 @@ pub fn set_start_with_windows(on: bool) -> Result<(), String> {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let cmd = format!("\"{}\" --live --background", exe.display());
             let wide: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
-            let r = RegSetKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from("Lumen"), REG_SZ.0, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32);
+            // Older builds registered it as "Lumen": drop that one so it never starts twice.
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from("Lumen"));
+            let r = RegSetKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from(crate::APP_NAME), REG_SZ.0, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32);
             if r.is_err() { Err(format!("registry: {r:?}")) } else { Ok(()) }
         } else {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from("Lumen"));
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from(crate::APP_NAME));
             Ok(())
         }
     }

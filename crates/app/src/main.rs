@@ -90,7 +90,7 @@ fn start_tray(cx: &mut gpui_kit::App) {
     }
     let mail: Arc<Mutex<Mail>> = Arc::default();
     let m = mail.clone();
-    net::tray::start("Lumen", move |e| {
+    net::tray::start(net::APP_NAME, move |e| {
         let mut m = m.lock().unwrap();
         m.events.push(e);
         if let Some(w) = m.waker.take() {
@@ -159,7 +159,7 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(960.), px(620.))),
-            titlebar: Some(TitlebarOptions { title: Some("Lumen".into()), appears_transparent: true, traffic_light_position: None }),
+            titlebar: Some(TitlebarOptions { title: Some(net::APP_NAME.into()), appears_transparent: true, traffic_light_position: None }),
             window_background: if shell::mica_supported() {
                 WindowBackgroundAppearance::MicaBackdrop
             } else {
