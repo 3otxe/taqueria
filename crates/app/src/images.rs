@@ -67,10 +67,12 @@ fn urls() -> &'static RwLock<HashMap<u64, String>> {
     URLS.get_or_init(Default::default)
 }
 
-/// Smaller renditions of a remote image, `(width, height, url)` smallest first with the original
-/// last, for seeds made by [`image_seed`].
-fn variants() -> &'static RwLock<HashMap<u64, Vec<(u32, u32, String)>>> {
-    static VARIANTS: OnceLock<RwLock<HashMap<u64, Vec<(u32, u32, String)>>>> = OnceLock::new();
+/// Renditions of one remote image as `(width, height, url)`, smallest first, original last.
+type Sizes = Vec<(u32, u32, String)>;
+
+/// [`Sizes`] for seeds made by [`image_seed`].
+fn variants() -> &'static RwLock<HashMap<u64, Sizes>> {
+    static VARIANTS: OnceLock<RwLock<HashMap<u64, Sizes>>> = OnceLock::new();
     VARIANTS.get_or_init(Default::default)
 }
 
