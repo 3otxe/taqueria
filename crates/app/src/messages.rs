@@ -2522,7 +2522,7 @@ impl MessagesView {
         let ra = if reactors_open { crate::widgets::enter(ElementId::NamedInteger("reactors-in".into(), m.id), Spring::SNAPPY, window, cx) } else { 0. };
         let reactors_list = reactors_open.then(|| {
             let msg_ix = ix;
-            div()
+            let card = div()
                 .id("reactors")
                 .opacity(ra)
                 .occlude()
@@ -2532,11 +2532,10 @@ impl MessagesView {
                         cx.notify();
                     }
                 }))
-                .absolute()
-                .top(px(-8. + (1. - ra) * 6.))
-                .when(mine, |d| d.right(px(0.)))
-                .when(!mine, |d| d.left(px(0.)))
+                .mt(px((1. - ra) * 6.))
                 .w(px(260.))
+                .max_h(px(360.))
+                .overflow_y_scroll()
                 .py_2()
                 .rounded(radius::XL)
                 .bg(t.surface3)
@@ -2573,7 +2572,15 @@ impl MessagesView {
                                 .when(yours, |d| d.child(div().type_style(Type::Caption).text_color(t.text_secondary).child("Click to remove"))),
                         )
                         .child(emoji_image(e, 22., cx))
-                }))
+                }));
+            // Drawn above the chat and the message box, and moved back inside the window near its edges.
+            let corner = if mine { gpui_kit::Anchor::TopRight } else { gpui_kit::Anchor::TopLeft };
+            div()
+                .absolute()
+                .top(px(-8.))
+                .when(mine, |d| d.right(px(0.)))
+                .when(!mine, |d| d.left(px(0.)))
+                .child(gpui_kit::deferred(gpui_kit::anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(card)).with_priority(1))
         });
 
         // "+" on the reaction bar: any emoji.
