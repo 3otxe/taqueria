@@ -589,9 +589,19 @@ impl Client {
 
     /// The inbox response as JSON (for debugging shape changes).
     pub fn inbox_raw(&self) -> Result<Value, String> {
+        self.inbox_raw_after(None)
+    }
+
+    /// The inbox, or the chats after `after` (the previous page's cursor). Like the feed, the root
+    /// query takes `after` itself.
+    pub fn inbox_raw_after(&self, after: Option<&str>) -> Result<Value, String> {
         let t = self.tokens()?;
         let device = t.device_id.clone().ok_or("home page had no IGDMqttWebDeviceID")?;
         let mut vars = json!({ "device_id_for_iris_subscription": device });
+        if let Some(c) = after {
+            vars["after"] = c.into();
+            vars["first"] = 20.into();
+        }
         inbox_flags(&mut vars, &t);
         self.call(INBOX, &vars)
     }

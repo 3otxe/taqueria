@@ -304,6 +304,41 @@ impl InstagramDataSource {
     }
 
     /// Register a list of people; logs and returns nothing on failure.
+    /// One page of the inbox (the first when `after` is `None`) and the next page's cursor.
+    fn inbox_page(&self, after: Option<&str>) -> (Vec<Thread>, Option<String>) {
+        self.me();
+        match self.client.inbox_raw_after(after) {
+            Ok(v) => {
+                let page = api::parse_inbox(&v);
+                let next = page.next_cursor;
+                let inbox = page.items;
+                let mut threads: Vec<Thread> = inbox.iter().map(|t| self.thread_from(t)).collect();
+                // 1:1 partners' notes, refetched at most every 5 minutes each.
+                let partners: Vec<String> = inbox.iter().filter(|t| !t.is_group).filter_map(|t| t.user_ids.first().cloned()).filter(|id| !id.is_empty()).collect();
+                let notes = self.notes(&partners);
+                for (t, raw) in threads.iter_mut().zip(&inbox) {
+                    if !raw.is_group
+                        && let Some((text, audio)) = raw.user_ids.first().and_then(|id| notes.get(id).cloned().flatten())
+                    {
+                        t.note = Some(text);
+                        t.note_audio = audio;
+                    }
+                }
+                let mut reg = self.reg.lock().unwrap();
+                for (fbid, tid) in api::parse_thread_ids(&v) {
+                    if let Some(x) = reg.threads.get_mut(&hash(&fbid)) {
+                        x.thread_id = tid;
+                    }
+                }
+                (threads, next)
+            }
+            Err(e) => {
+                eprintln!("[live] inbox: {e}");
+                (Vec::new(), None)
+            }
+        }
+    }
+
     fn people(&self, what: &str, r: Result<Vec<api::UserRef>, String>) -> Vec<u64> {
         let rows = r.unwrap_or_else(|e| {
             eprintln!("[live] {what}: {e}");
@@ -509,35 +544,15 @@ impl DataSource for InstagramDataSource {
     }
 
     fn threads(&self) -> Vec<Thread> {
-        self.me();
-        match self.client.inbox_raw() {
-            Ok(v) => {
-                let inbox = api::parse_inbox(&v).items;
-                let mut threads: Vec<Thread> = inbox.iter().map(|t| self.thread_from(t)).collect();
-                // 1:1 partners' notes, refetched at most every 5 minutes each.
-                let partners: Vec<String> = inbox.iter().filter(|t| !t.is_group).filter_map(|t| t.user_ids.first().cloned()).filter(|id| !id.is_empty()).collect();
-                let notes = self.notes(&partners);
-                for (t, raw) in threads.iter_mut().zip(&inbox) {
-                    if !raw.is_group
-                        && let Some((text, audio)) = raw.user_ids.first().and_then(|id| notes.get(id).cloned().flatten())
-                    {
-                        t.note = Some(text);
-                        t.note_audio = audio;
-                    }
-                }
-                let mut reg = self.reg.lock().unwrap();
-                for (fbid, tid) in api::parse_thread_ids(&v) {
-                    if let Some(x) = reg.threads.get_mut(&hash(&fbid)) {
-                        x.thread_id = tid;
-                    }
-                }
-                threads
-            }
-            Err(e) => {
-                eprintln!("[live] inbox: {e}");
-                Vec::new()
-            }
-        }
+        self.threads_page().0
+    }
+
+    fn threads_page(&self) -> (Vec<Thread>, Option<String>) {
+        self.inbox_page(None)
+    }
+
+    fn more_threads(&self, cursor: &str) -> (Vec<Thread>, Option<String>) {
+        self.inbox_page(Some(cursor))
     }
 
     fn messages(&self, thread: &Thread) -> Vec<Message> {

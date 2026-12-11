@@ -284,6 +284,15 @@ pub struct MessagesView {
     /// The popup is animating out (dropped once it's gone).
     note_closing: bool,
     live: Option<LiveWatch>,
+    /// Filter box above the chat list.
+    inbox_query: Entity<InputState>,
+    /// What's typed in it, trimmed and lowercased.
+    inbox_filter: String,
+    /// Cursor of the next page of chats; `None` once they're all loaded.
+    inbox_next: Option<String>,
+    /// Chats from later pages, kept when a refresh brings the first page again.
+    older_threads: Vec<Thread>,
+    loading_older: bool,
     _load: Task<()>,
     _subs: Vec<gpui_kit::Subscription>,
 }
@@ -474,17 +483,25 @@ impl MessagesView {
             InputEvent::PressEnter { shift: false, .. } => this.send_message(window, cx),
             _ => {}
         });
+        let inbox_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let query_sub = cx.subscribe(&inbox_query, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.inbox_filter = input.read(cx).value().trim().to_lowercase();
+                cx.notify();
+            }
+        });
         let data = cx.global::<Data>().0.clone();
         let live = data.is_live().then(|| LiveWatch::start(data.clone(), cx));
         if let Some(l) = &live {
             l.watch.set_focused(window.is_window_active());
         }
         let load = cx.spawn(async move |this, cx| {
-            let (threads, my_note, tray) = cx.background_spawn(async move { (data.threads(), data.my_note(), data.notes_tray()) }).await;
+            let ((threads, next), my_note, tray) = cx.background_spawn(async move { (data.threads_page(), data.my_note(), data.notes_tray()) }).await;
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
                 v.my_note = my_note;
                 v.tray = tray;
+                v.inbox_next = next;
                 let mut threads = threads;
                 pin_sort(&mut threads);
                 v.inbox.reset(threads.len());
@@ -526,9 +543,59 @@ impl MessagesView {
             note_anim: Animated::fade(0.0, Spring::SMOOTH),
             note_closing: false,
             live,
+            inbox_query,
+            inbox_filter: String::new(),
+            inbox_next: None,
+            older_threads: Vec::new(),
+            loading_older: false,
             _load: load,
-            _subs: vec![sub],
+            _subs: vec![sub, query_sub],
         }
+    }
+
+    /// Fetch the next page of chats (once at a time) and add the ones not listed yet.
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        let Some(cursor) = self.inbox_next.clone().filter(|_| !self.loading_older && self.threads.is_some()) else { return };
+        self.loading_older = true;
+        let data = cx.global::<Data>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let (more, next) = cx.background_spawn(async move { data.more_threads(&cursor) }).await;
+            this.update(cx, |v, cx| {
+                crate::data::refresh_users(cx);
+                v.loading_older = false;
+                let Some(threads) = v.threads.as_mut() else { return };
+                let fresh: Vec<Thread> = more.into_iter().filter(|t| !threads.iter().any(|x| x.id == t.id)).collect();
+                // A page with nothing new means the end (or a cursor Instagram ignored).
+                v.inbox_next = next.filter(|_| !fresh.is_empty());
+                if !fresh.is_empty() {
+                    let old = threads.len();
+                    threads.extend(fresh.iter().cloned());
+                    v.older_threads.extend(fresh);
+                    v.inbox.splice(old..old, threads.len() - old);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Chats whose name or members match the filter box, as indexes into `threads`.
+    fn inbox_hits(&self, cx: &gpui_kit::App) -> Vec<usize> {
+        let q = &self.inbox_filter;
+        self.threads
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, t)| {
+                thread_name(cx, t).to_lowercase().contains(q)
+                    || std::iter::once(t.user).chain(t.members.iter().copied()).any(|u| {
+                        let u = user(cx, u);
+                        u.username.to_lowercase().contains(q) || u.name.to_lowercase().contains(q)
+                    })
+            })
+            .map(|(ix, _)| ix)
+            .collect()
     }
 
     fn set_has_text(&mut self, has: bool, cx: &mut Context<Self>) {
@@ -668,6 +735,9 @@ impl MessagesView {
             t.unread_count = 0;
         }
         pin_sort(&mut threads);
+        // The refresh is the first page only: keep the older chats loaded by scrolling.
+        self.older_threads.retain(|o| !threads.iter().any(|t| t.id == o.id));
+        threads.extend(self.older_threads.iter().cloned());
         let old = self.threads.as_ref().map_or(0, |t| t.len());
         self.inbox.splice(0..old, threads.len());
         self.threads = Some(threads);
@@ -2156,6 +2226,10 @@ impl MessagesView {
     // ------------------------------------------------------------------ inbox
 
     fn render_inbox_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // Drawing one of the last few chats: fetch the next page.
+        if self.threads.as_ref().is_some_and(|v| ix + 4 >= v.len()) {
+            self.load_older(cx);
+        }
         let t = theme(cx).clone();
         let Some(thread) = self.threads.as_ref().and_then(|v| v.get(ix)).cloned() else {
             return div().into_any_element();
@@ -2979,7 +3053,6 @@ impl MessagesView {
     fn inbox_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let me = user(cx, 0).username.clone();
-        let palette = |_: &gpui_kit::ClickEvent, w: &mut Window, cx: &mut gpui_kit::App| w.dispatch_action(Box::new(crate::shell::TogglePalette), cx);
         div()
             .flex_shrink_0()
             .px(px(24.))
@@ -3010,20 +3083,19 @@ impl MessagesView {
                     .child(IconButton::new("compose", "square-pen").side(22.).color(t.text).on_click(cx.listener(|this, _, w, cx| this.open_new_message(w, cx)))),
             )
             .child(
-                ui::Pressable::new("inbox-search")
-                    .radius(radius::FULL)
-                    .fill(t.surface3)
+                div()
+                    .rounded(radius::FULL)
+                    .bg(t.surface3)
                     .h(px(40.))
                     .px_4()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .on_click(palette)
+                    .type_style(Type::Body)
+                    .text_color(t.text)
                     .child(ui::icon("search", 16., t.text_secondary))
-                    .child(div().type_style(Type::Body).text_color(t.text_secondary).child("Search"))
-                    .child(div().flex_1())
-                    .child(div().type_style(Type::Caption).text_color(t.text_tertiary).child("Ctrl+K")),
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.inbox_query))),
             )
             .child(self.notes_tray(window, cx))
             .child(
@@ -3715,6 +3787,31 @@ impl Render for MessagesView {
                         .child(div().flex().flex_col().gap_2().child(skeleton(cx).h(px(12.)).w(px(140.))).child(skeleton(cx).h(px(10.)).w(px(200.))))
                 }))
                 .into_any_element(),
+            Some(_) if !self.inbox_filter.is_empty() => {
+                let hits = self.inbox_hits(cx);
+                // Searching covers every chat: keep loading pages while there are more.
+                self.load_older(cx);
+                let more = self.inbox_next.is_some();
+                let rows: Vec<AnyElement> = hits.into_iter().map(|ix| div().h(px(ROW_H)).child(self.render_inbox_row(ix, window, cx)).into_any_element()).collect();
+                let empty = rows.is_empty();
+                div()
+                    .id("inbox-hits")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .children(rows)
+                    .when(empty, |d| {
+                        d.child(
+                            div()
+                                .py(px(32.))
+                                .flex()
+                                .justify_center()
+                                .type_style(Type::Callout)
+                                .text_color(t.text_secondary)
+                                .child(if more { "Looking through older chats…" } else { "No chats match." }),
+                        )
+                    })
+                    .into_any_element()
+            }
             Some(_) => list(inbox_list, cx.processor(|this, ix, window, cx| this.render_inbox_row(ix, window, cx))).size_full().into_any_element(),
         };
 

@@ -16,6 +16,14 @@ use mock::{Message, Post, Story, Thread, User};
 pub trait DataSource: Send + Sync + 'static {
     fn users(&self) -> Vec<User>;
     fn threads(&self) -> Vec<Thread>;
+    /// The first page of chats and the cursor of the next one (`None`: that's all of them).
+    fn threads_page(&self) -> (Vec<Thread>, Option<String>) {
+        (self.threads(), None)
+    }
+    /// The chats after `cursor`, and the next cursor.
+    fn more_threads(&self, _cursor: &str) -> (Vec<Thread>, Option<String>) {
+        (Vec::new(), None)
+    }
     fn messages(&self, thread: &Thread) -> Vec<Message>;
     fn feed(&self) -> Vec<Post>;
     fn stories(&self) -> Vec<Story>;
