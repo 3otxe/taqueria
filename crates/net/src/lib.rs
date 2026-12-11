@@ -6,6 +6,9 @@
 //! Everything WebView2 touches lives on one STA thread (`host`); this module is the thread-safe
 //! handle the app talks to.
 
+/// The name people see: window title, tray, notifications. Internal names stay Lumen.
+pub const APP_NAME: &str = "taqueria";
+
 pub mod api;
 pub mod capture;
 pub mod cdn;

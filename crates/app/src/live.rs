@@ -890,7 +890,7 @@ impl DataSource for InstagramDataSource {
             (MessageBody::Text(text), _, _) => self.client.send_text(&to_ids.fbid, text).map(drop),
             (_, _, Some(media_id)) => self.client.share_media(&media_id, Some(&to_ids.fbid), ""),
             (_, Some(fbid), _) => self.client.forward_media(&to_ids.fbid, &fbid, &self.thread(from.id)?.fbid),
-            _ => Err("This kind of message can't be forwarded from Lumen yet".into()),
+            _ => Err("This kind of message can't be forwarded from taqueria yet".into()),
         }
     }
 

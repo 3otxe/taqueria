@@ -1029,7 +1029,7 @@ impl MessagesView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_click(|_, _, cx| crate::shell::toast(cx, "Leaving notes isn't available in Lumen yet", "Use the Instagram app for now.", 2))
+                        .on_click(|_, _, cx| crate::shell::toast(cx, "Leaving notes isn't available in taqueria yet", "Use the Instagram app for now.", 2))
                         .child(div().type_style(Type::BodyStrong).text_color(t.on_accent).child(if note.is_some() { "Leave a new note" } else { "Share a note" })),
                 )
                 .when(note.is_some(), |d| {
@@ -1039,7 +1039,7 @@ impl MessagesView {
                             .cursor_pointer()
                             .type_style(Type::BodyStrong)
                             .text_color(t.accent)
-                            .on_click(|_, _, cx| crate::shell::toast(cx, "Deleting notes isn't available in Lumen yet", "Use the Instagram app for now.", 2))
+                            .on_click(|_, _, cx| crate::shell::toast(cx, "Deleting notes isn't available in taqueria yet", "Use the Instagram app for now.", 2))
                             .child("Delete note"),
                     )
                 })
@@ -2242,7 +2242,7 @@ impl MessagesView {
                     .items_center()
                     .child(user_avatar(&u, 96., window, cx))
                     .child(div().mt_3().type_style(Type::Title2).text_color(t.text).child(thread_name(cx, &p.thread)))
-                    .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(if is_group(&p.thread) { format!("{} members", p.people().len() + 1) } else { format!("{} · Lumen", u.username) }))
+                    .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(if is_group(&p.thread) { format!("{} members", p.people().len() + 1) } else { format!("{} · taqueria", u.username) }))
                     .child(
                         // Placeholder: Lumen has no profile route for chat partners yet; press state only.
                         Pressable::new("view-profile")
@@ -2879,7 +2879,7 @@ impl MessagesView {
         let group = is_group(&p.thread);
         let active = p.thread.active_ago.filter(|_| !group);
         let subtitle = if group { format!("{} members", p.people().len() + 1) } else { active.map_or_else(|| u.username.to_string(), active_label) };
-        let no_calls = |_: &ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| crate::shell::toast(cx, "Calls aren't available in Lumen yet", "Use the Instagram app to call.", 2);
+        let no_calls = |_: &ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| crate::shell::toast(cx, "Calls aren't available in taqueria yet", "Use the Instagram app to call.", 2);
         let header = div()
             .min_h(px(44.))
             .flex_shrink_0()
@@ -3585,7 +3585,7 @@ fn emoji_image(e: char, side: f32, cx: &mut gpui_kit::App) -> AnyElement {
 /// Open a post or reel shared in a chat (looked up by its media id).
 fn open_shared(cx: &mut gpui_kit::App, media_id: String) {
     if media_id.is_empty() {
-        return crate::shell::toast(cx, "This can't be opened in Lumen", "", 2);
+        return crate::shell::toast(cx, "This can't be opened in taqueria", "", 2);
     }
     let data = cx.global::<Data>().0.clone();
     cx.spawn(async move |cx| {

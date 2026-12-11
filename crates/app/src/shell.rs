@@ -925,7 +925,7 @@ impl AppView {
                     .items_center()
                     .pl(px(SIDEBAR_W + 4.))
                     .window_control_area(WindowControlArea::Drag)
-                    .child(div().type_style(Type::CalloutStrong).text_color(t.text_secondary).child("Lumen"))
+                    .child(div().type_style(Type::CalloutStrong).text_color(t.text_secondary).child(net::APP_NAME))
                     .when(self.slow_motion, |d| {
                         d.child(div().ml_3().type_style(Type::Caption).text_color(t.warning).child("0.2× motion"))
                     }),
@@ -992,7 +992,7 @@ impl AppView {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| this.nav_click(Nav::Go(Section::Home), window, cx)))
                     .child(icon("aperture", 24., t.text).flex_shrink_0())
-                    .child(div().ml(px(-16. * (1. - e))).opacity(e).type_style(Type::Title2).text_color(t.text).child("Lumen")),
+                    .child(div().ml(px(-16. * (1. - e))).opacity(e).type_style(Type::Title2).text_color(t.text).child(net::APP_NAME)),
             )
             .children(items)
             .child(div().flex_1())
@@ -1087,14 +1087,14 @@ impl AppView {
             .child(div().type_style(Type::Micro).text_color(t.text_tertiary).child("APP"))
             .child({
                 let on = crate::settings::tray();
-                row("set-tray", "Keep running in the tray when closed", if on { "On: closing hides Lumen; notifications keep coming" } else { "Off: closing quits Lumen" }).on_click(cx.listener(move |_, _, _, cx| {
+                row("set-tray", "Keep running in the tray when closed", if on { "On: closing hides taqueria; notifications keep coming" } else { "Off: closing quits taqueria" }).on_click(cx.listener(move |_, _, _, cx| {
                     crate::settings::set("tray", !on);
                     cx.notify();
                 }))
             })
             .child({
                 let on = crate::settings::start_with_windows();
-                row("set-autostart", "Start Lumen with Windows", if on { "On: starts hidden in the tray" } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
+                row("set-autostart", "Start taqueria with Windows", if on { "On: starts hidden in the tray" } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
                     match net::tray::set_start_with_windows(!on) {
                         Ok(()) => crate::settings::set("start_with_windows", !on),
                         Err(e) => toast(cx, "Couldn't change that", e, 3),

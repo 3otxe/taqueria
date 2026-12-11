@@ -218,7 +218,7 @@ unsafe fn create_window() -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("LumenWebView2Host"),
-            w!("Sign in to Instagram · Lumen"),
+            w!("Sign in to Instagram · taqueria"),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

@@ -71,7 +71,7 @@ fn update_state(user: u64, cx: &mut App, f: impl FnOnce(&mut ProfileState)) {
 }
 
 fn not_yet(cx: &mut App, what: &str) {
-    crate::shell::toast(cx, format!("{what} isn't available in Lumen yet"), "", 2);
+    crate::shell::toast(cx, format!("{what} isn't available in taqueria yet"), "", 2);
 }
 
 fn list_focus(cx: &mut App) -> FocusHandle {
@@ -627,7 +627,7 @@ impl RenderOnce for Profile {
                     .items_center()
                     .gap_4()
                     .child(div().flex().flex_row().items_center().gap_1().child("English").child(icon("chevron-down", 12., t.text_secondary)))
-                    .child("© 2026 Lumen"),
+                    .child("© 2026 TAQUERIA"),
             );
 
         div()

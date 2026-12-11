@@ -126,7 +126,7 @@ fn register_aumid() {
             eprintln!("[toast] registry {name}: {r:?}");
         }
     };
-    set("DisplayName", "Lumen");
+    set("DisplayName", crate::APP_NAME);
     if let Some(icon) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("lumen.png"))).filter(|p| p.exists()) {
         set("IconUri", &icon.to_string_lossy());
     }

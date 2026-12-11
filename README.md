@@ -1,6 +1,6 @@
 # taqueria
 
-native windows instagram client. rust, drawn on the gpu w gpui (gpui-kit 0.12). no electron, no browser ui, every animation is a spring. the app calls itself lumen inside, dont ask
+native windows instagram client. rust, drawn on the gpu w gpui (gpui-kit 0.12). no electron, no browser ui, every animation is a spring. the code still calls it lumen inside (crate names, data folder), the app itself says taqueria
 
 runs on fake data by default so u can poke at it without an insta acc
 

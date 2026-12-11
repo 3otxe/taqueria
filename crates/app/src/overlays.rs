@@ -796,7 +796,7 @@ impl Render for StoryViewer {
                     .gap_2()
                     .opacity(fade)
                     .child(icon("aperture", 24., white))
-                    .child(div().type_style(Type::Title2).text_color(white).child("Lumen")),
+                    .child(div().type_style(Type::Title2).text_color(white).child(net::APP_NAME)),
             )
             .children(previews)
             .child(
