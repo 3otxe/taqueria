@@ -3,6 +3,9 @@
 (() => {
   if (window.__lumen) return;
   const post = (m) => window.chrome.webview.postMessage(m);
+  // Responses go as one plain string, "R <id> <status>\n" + body, so the body isn't escaped into a
+  // JSON message and parsed twice on the Rust side. Control messages stay JSON objects.
+  const respond = (id, status, body) => post("R " + id + " " + status + "\n" + body);
   const cookie = (n) => (document.cookie.match("(?:^|; )" + n + "=([^;]*)") || [])[1] || null;
   const idle = location.pathname === "/robots.txt";
 
@@ -27,9 +30,9 @@
           b = fd;
         }
         const r = await fetch(path, { method, body: b, headers: h, credentials: "include" });
-        post({ type: "response", id, status: r.status, body: await r.text() });
+        respond(id, r.status, await r.text());
       } catch (e) {
-        post({ type: "response", id, status: 0, body: String(e) });
+        respond(id, 0, String(e));
       }
     },
   };

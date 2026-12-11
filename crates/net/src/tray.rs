@@ -151,6 +151,16 @@ pub fn main_window_visible() -> bool {
     main_window().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() })
 }
 
+/// Paint the window frame's own edges (border, resize area) dark or light to match the app's theme,
+/// not the system's, so a dark app never sits in a white frame.
+pub fn set_dark_frame(dark: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    let Some(hwnd) = main_window() else { return };
+    let on = windows::core::BOOL::from(dark);
+    // SAFETY: `on` is a BOOL that outlives the call and the size matches.
+    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, std::mem::size_of_val(&on) as u32) };
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Start Lumen (hidden in the tray) when you sign in to Windows, or stop doing so.

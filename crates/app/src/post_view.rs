@@ -26,6 +26,8 @@ const PANEL_W: f32 = 420.;
 
 pub struct PostView {
     post: Post,
+    /// Its video was started on open (once, so a pause sticks).
+    autoplayed: bool,
     comments: Option<Vec<CommentData>>,
     /// Your comments from this dialog (optimistic until `add_comment` answers).
     mine: Vec<CommentData>,
@@ -85,6 +87,7 @@ impl PostView {
         appear.animate_to(1.0);
         Self {
             post,
+            autoplayed: false,
             comments: None,
             mine: Vec::new(),
             hearts: HashSet::new(),
@@ -421,6 +424,14 @@ impl Render for PostView {
         let vp = window.viewport_size();
         let h = (vp.height.as_f32() - 64.).clamp(320., 900.);
         let media_w = (h * p.aspect.ratio().clamp(0.75, 1.91)).min((vp.width.as_f32() - 120. - PANEL_W).max(240.));
+        // Opened from a grid or a link: its video plays right away, like Instagram.
+        if !self.autoplayed
+            && p.slides.is_empty()
+            && let Some(url) = p.video.clone()
+        {
+            self.autoplayed = true;
+            crate::media::toggle_video(cx, &format!("post-{}", p.id), &url, media_w, h, true);
+        }
 
         let header = div()
             .h(px(60.))

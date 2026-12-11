@@ -174,13 +174,14 @@ pub struct Carousel {
     light: bool,
     /// A single video: (play key, file).
     video: Option<(String, String)>,
+    autoplay: bool,
 }
 
 pub fn carousel(id: impl Into<ElementId>, p: &mock::Post, w: f32, h: f32) -> Carousel {
     let seeds = std::iter::once(p.image_seed).chain(p.slides.iter().copied()).collect();
     // Same key in the feed and the post dialog: opening the post keeps the video playing.
     let video = p.video.clone().filter(|_| p.slides.is_empty()).map(|url| (format!("post-{}", p.id), url));
-    Carousel { id: id.into(), seeds, w, h, radius: px(0.), dots_y: h - 20., light: true, video }
+    Carousel { id: id.into(), seeds, w, h, radius: px(0.), dots_y: h - 20., light: true, video, autoplay: false }
 }
 
 /// A video: its still until frames arrive, then the playing frame; click plays / pauses.
@@ -193,13 +194,20 @@ pub struct VideoView {
     w: f32,
     h: f32,
     radius: Pixels,
+    /// In the feed: plays when it's the most visible video, pauses when scrolled away.
+    autoplay: bool,
 }
 
 pub fn video_view(id: impl Into<ElementId>, key: String, url: String, seed: u64, w: f32, h: f32) -> VideoView {
-    VideoView { id: id.into(), key, url, seed, w, h, radius: px(0.) }
+    VideoView { id: id.into(), key, url, seed, w, h, radius: px(0.), autoplay: false }
 }
 
 impl VideoView {
+    pub fn autoplay(mut self, on: bool) -> Self {
+        self.autoplay = on;
+        self
+    }
+
     pub fn radius(mut self, r: Pixels) -> Self {
         self.radius = r;
         self
@@ -209,7 +217,7 @@ impl VideoView {
 impl RenderOnce for VideoView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (w, h, r) = (self.w, self.h, self.radius);
-        let frame = crate::media::frame(cx, &self.key);
+        let frame = crate::media::frame(window, cx, &self.key);
         let playing = crate::media::is_playing(cx, &self.key);
         let current = crate::media::is_current(cx, &self.key);
         let volume = if crate::media::is_muted(cx, &self.key) { 0. } else { crate::media::volume(cx) };
@@ -222,6 +230,18 @@ impl RenderOnce for VideoView {
         };
         let (key, url) = (self.key.clone(), self.url.clone());
         let mute_key = self.key.clone();
+        let autoplay = self.autoplay;
+        // How much of it showed last frame, for the feed's autoplay.
+        let (seen_at, seen_tracker) = crate::media_view::track(ElementId::Name(format!("{}-seen", self.key).into()), window, cx);
+        if autoplay && let Some(b) = seen_at.get() {
+            let vp = window.viewport_size();
+            let top = b.top().max(px(crate::shell::TITLE_H));
+            let bottom = b.bottom().min(vp.height);
+            let shown = if b.size.height > px(0.) { ((bottom - top) / b.size.height).clamp(0., 1.) } else { 0. };
+            if crate::media::offer(cx, &self.key, &self.url, w, h, shown) {
+                window.refresh();
+            }
+        }
         // Plays right here (like Instagram's feed), with the reels page's mute button and volume slider.
         let controls = div()
             .absolute()
@@ -289,6 +309,10 @@ impl RenderOnce for VideoView {
                 // The second click of a double-click (like) doesn't toggle it back.
                 if e.click_count() == 1 {
                     crate::media::toggle_video(cx, &key, &url, w, h, true);
+                    if autoplay {
+                        let paused = !crate::media::is_playing(cx, &key);
+                        crate::media::hold(cx, &key, paused);
+                    }
                     cx.refresh_windows();
                 }
             })
@@ -304,12 +328,17 @@ impl RenderOnce for VideoView {
                 )
             })
             .when(current, |d| d.child(controls))
+            .when(autoplay, |d| d.child(seen_tracker))
     }
 }
 
 impl Carousel {
     pub fn radius(mut self, r: Pixels) -> Self {
         self.radius = r;
+        self
+    }
+    pub fn autoplay(mut self) -> Self {
+        self.autoplay = true;
         self
     }
 }
@@ -320,7 +349,7 @@ impl RenderOnce for Carousel {
         let (w, h, r) = (self.w, self.h, self.radius);
         if n < 2 {
             if let Some((key, url)) = self.video {
-                return video_view(self.id, key, url, self.seeds[0], w, h).radius(r).into_any_element();
+                return video_view(self.id, key, url, self.seeds[0], w, h).radius(r).autoplay(self.autoplay).into_any_element();
             }
             let seed = self.seeds[0];
             let (rect, tracker) = crate::media_view::track(ElementId::NamedInteger("photo-rect".into(), seed), window, cx);

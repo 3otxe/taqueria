@@ -58,6 +58,8 @@ struct Pane {
     typing_h: Animated<f32>,
     /// Spring-driven scroll to the end after a send: (scroll progress in px, px already applied).
     scroll: Option<(Animated<f32>, f32)>,
+    /// Message briefly outlined after jumping to it from a reply.
+    flash: Option<u64>,
     dots: [Animated<f32>; 3],
     /// Row hovered for the React · Reply · More actions, and their appearance.
     hovered: Option<usize>,
@@ -94,6 +96,7 @@ impl Pane {
             typing: false,
             typing_h: Animated::new(0.0, Spring::MORPH),
             scroll: None,
+            flash: None,
             dots: std::array::from_fn(|_| Animated::new(0.0, Spring::BOUNCY)),
             hovered: None,
             bar: Animated::fade(0.0, Spring::SNAPPY),
@@ -158,8 +161,13 @@ impl Pane {
 /// Instagram's list plus our optimistic bubbles it doesn't have yet (matched by text).
 fn merge_pending(local: &[Message], mut server: Vec<Message>) -> Vec<Message> {
     let pending: Vec<Message> = local.iter().filter(|m| m.id > LOCAL_IDS && !server.iter().any(|s| s.from_me && same_text(s, m))).cloned().collect();
-    server.extend(pending);
-    server
+    // The refresh is only the newest messages: keep the older ones already on screen, so new
+    // messages only ever add to the end and the rows you're reading don't shift.
+    let first = server.first().map(|m| m.sent_at);
+    let mut out: Vec<Message> = local.iter().filter(|m| m.id <= LOCAL_IDS && first.is_some_and(|f| m.sent_at < f) && !server.iter().any(|s| s.id == m.id)).cloned().collect();
+    out.append(&mut server);
+    out.extend(pending);
+    out
 }
 
 /// Instagram's inbox sometimes lists a single member for a group; a group name (only groups get
@@ -284,6 +292,15 @@ pub struct MessagesView {
     /// The popup is animating out (dropped once it's gone).
     note_closing: bool,
     live: Option<LiveWatch>,
+    /// Filter box above the chat list.
+    inbox_query: Entity<InputState>,
+    /// What's typed in it, trimmed and lowercased.
+    inbox_filter: String,
+    /// Cursor of the next page of chats; `None` once they're all loaded.
+    inbox_next: Option<String>,
+    /// Chats from later pages, kept when a refresh brings the first page again.
+    older_threads: Vec<Thread>,
+    loading_older: bool,
     _load: Task<()>,
     _subs: Vec<gpui_kit::Subscription>,
 }
@@ -474,17 +491,25 @@ impl MessagesView {
             InputEvent::PressEnter { shift: false, .. } => this.send_message(window, cx),
             _ => {}
         });
+        let inbox_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let query_sub = cx.subscribe(&inbox_query, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.inbox_filter = input.read(cx).value().trim().to_lowercase();
+                cx.notify();
+            }
+        });
         let data = cx.global::<Data>().0.clone();
         let live = data.is_live().then(|| LiveWatch::start(data.clone(), cx));
         if let Some(l) = &live {
             l.watch.set_focused(window.is_window_active());
         }
         let load = cx.spawn(async move |this, cx| {
-            let (threads, my_note, tray) = cx.background_spawn(async move { (data.threads(), data.my_note(), data.notes_tray()) }).await;
+            let ((threads, next), my_note, tray) = cx.background_spawn(async move { (data.threads_page(), data.my_note(), data.notes_tray()) }).await;
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
                 v.my_note = my_note;
                 v.tray = tray;
+                v.inbox_next = next;
                 let mut threads = threads;
                 pin_sort(&mut threads);
                 v.inbox.reset(threads.len());
@@ -526,9 +551,59 @@ impl MessagesView {
             note_anim: Animated::fade(0.0, Spring::SMOOTH),
             note_closing: false,
             live,
+            inbox_query,
+            inbox_filter: String::new(),
+            inbox_next: None,
+            older_threads: Vec::new(),
+            loading_older: false,
             _load: load,
-            _subs: vec![sub],
+            _subs: vec![sub, query_sub],
         }
+    }
+
+    /// Fetch the next page of chats (once at a time) and add the ones not listed yet.
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        let Some(cursor) = self.inbox_next.clone().filter(|_| !self.loading_older && self.threads.is_some()) else { return };
+        self.loading_older = true;
+        let data = cx.global::<Data>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let (more, next) = cx.background_spawn(async move { data.more_threads(&cursor) }).await;
+            this.update(cx, |v, cx| {
+                crate::data::refresh_users(cx);
+                v.loading_older = false;
+                let Some(threads) = v.threads.as_mut() else { return };
+                let fresh: Vec<Thread> = more.into_iter().filter(|t| !threads.iter().any(|x| x.id == t.id)).collect();
+                // A page with nothing new means the end (or a cursor Instagram ignored).
+                v.inbox_next = next.filter(|_| !fresh.is_empty());
+                if !fresh.is_empty() {
+                    let old = threads.len();
+                    threads.extend(fresh.iter().cloned());
+                    v.older_threads.extend(fresh);
+                    v.inbox.splice(old..old, threads.len() - old);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Chats whose name or members match the filter box, as indexes into `threads`.
+    fn inbox_hits(&self, cx: &gpui_kit::App) -> Vec<usize> {
+        let q = &self.inbox_filter;
+        self.threads
+            .iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, t)| {
+                thread_name(cx, t).to_lowercase().contains(q)
+                    || std::iter::once(t.user).chain(t.members.iter().copied()).any(|u| {
+                        let u = user(cx, u);
+                        u.username.to_lowercase().contains(q) || u.name.to_lowercase().contains(q)
+                    })
+            })
+            .map(|(ix, _)| ix)
+            .collect()
     }
 
     fn set_has_text(&mut self, has: bool, cx: &mut Context<Self>) {
@@ -668,6 +743,9 @@ impl MessagesView {
             t.unread_count = 0;
         }
         pin_sort(&mut threads);
+        // The refresh is the first page only: keep the older chats loaded by scrolling.
+        self.older_threads.retain(|o| !threads.iter().any(|t| t.id == o.id));
+        threads.extend(self.older_threads.iter().cloned());
         let old = self.threads.as_ref().map_or(0, |t| t.len());
         self.inbox.splice(0..old, threads.len());
         self.threads = Some(threads);
@@ -729,10 +807,24 @@ impl MessagesView {
         }
         // Reactions or edits change an older row's height: remeasure just those.
         let changed: Vec<u64> = merged.iter().filter(|m| p.messages.iter().find(|o| o.id == m.id).is_some_and(|o| fp(o) != fp(m))).map(|m| m.id).collect();
+        // Scrolled up reading: stay on the same message instead of being pulled to the bottom.
+        let following = p.list.is_following_tail();
+        let top = p.list.logical_scroll_top();
+        let anchor = p.rows.get(top.item_ix..).into_iter().flatten().find_map(|r| match r {
+            Row::Msg { ix, .. } => Some(p.messages[*ix].id),
+            _ => None,
+        });
         p.messages = merged;
         p.rebuild_rows();
         for id in changed {
             p.remeasure_message(id);
+        }
+        if !following
+            && let Some(id) = anchor
+            && let Some(row) = p.rows.iter().position(|r| matches!(r, Row::Msg { ix, .. } if p.messages[*ix].id == id))
+            && row != top.item_ix
+        {
+            p.list.scroll_to(gpui_kit::ListOffset { item_ix: row, offset_in_item: top.offset_in_item });
         }
         cx.notify();
     }
@@ -1326,6 +1418,38 @@ impl MessagesView {
         self.reveal_hit(cx);
     }
 
+    /// Click on a reply's quote: scroll to the message it answers and outline it for a moment.
+    /// Instagram gives the quoted text, not the message id, so the nearest earlier match is it.
+    fn jump_to_quoted(&mut self, from: usize, mine_quoted: bool, quoted: String, cx: &mut Context<Self>) {
+        let Some(p) = self.pane.as_mut() else { return };
+        let target = p.messages[..from.min(p.messages.len())]
+            .iter()
+            .rev()
+            .find(|m| matches!(&m.body, MessageBody::Text(t) if *t == quoted) && m.from_me == mine_quoted)
+            .or_else(|| p.messages[..from.min(p.messages.len())].iter().rev().find(|m| matches!(&m.body, MessageBody::Text(t) if *t == quoted)))
+            .map(|m| m.id);
+        let Some(id) = target else {
+            return crate::shell::toast(cx, "That message is further back", "Scroll up to load older messages.", 2);
+        };
+        if let Some(row) = p.rows.iter().position(|r| matches!(r, Row::Msg { ix, .. } if p.messages[*ix].id == id)) {
+            p.list.set_follow_mode(gpui_kit::FollowMode::Normal);
+            p.list.scroll_to_reveal_item(row);
+        }
+        p.flash = Some(id);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+            this.update(cx, |v, cx| {
+                if let Some(p) = v.pane.as_mut().filter(|p| p.flash == Some(id)) {
+                    p.flash = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn reveal_hit(&mut self, cx: &mut Context<Self>) {
         let Some(mid) = self.search.as_ref().and_then(|s| s.hits.get(s.at)).copied() else { return cx.notify() };
         if let Some(p) = self.pane.as_mut()
@@ -1579,13 +1703,29 @@ impl MessagesView {
             match entry {
                 gpui_kit::ClipboardEntry::Image(img) => {
                     let ext = match img.format {
-                        gpui_kit::ImageFormat::Png => "png",
-                        gpui_kit::ImageFormat::Jpeg => "jpg",
-                        gpui_kit::ImageFormat::Webp => "webp",
-                        gpui_kit::ImageFormat::Gif => "gif",
-                        _ => "png",
+                        gpui_kit::ImageFormat::Png => Some("png"),
+                        gpui_kit::ImageFormat::Jpeg => Some("jpg"),
+                        gpui_kit::ImageFormat::Webp => Some("webp"),
+                        gpui_kit::ImageFormat::Gif => Some("gif"),
+                        _ => None,
                     };
-                    self.attach(format!("image.{ext}"), img.bytes.clone(), cx);
+                    match ext {
+                        Some(ext) => self.attach(format!("image.{ext}"), img.bytes.clone(), cx),
+                        // Screenshots and most apps put a bitmap on the Windows clipboard,
+                        // which Instagram won't take: turn it into a PNG first.
+                        None => {
+                            let bytes = img.bytes.clone();
+                            cx.spawn(async move |this, cx| {
+                                let png = cx.background_spawn(async move { to_png(&bytes) }).await;
+                                this.update(cx, |v, cx| match png {
+                                    Some(png) => v.attach("image.png".into(), png, cx),
+                                    None => crate::shell::toast(cx, "That image can't be pasted", "Try saving it and attaching the file.", 3),
+                                })
+                                .ok();
+                            })
+                            .detach();
+                        }
+                    }
                     took = true;
                 }
                 gpui_kit::ClipboardEntry::ExternalPaths(paths) => {
@@ -2140,6 +2280,10 @@ impl MessagesView {
     // ------------------------------------------------------------------ inbox
 
     fn render_inbox_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // Drawing one of the last few chats: fetch the next page.
+        if self.threads.as_ref().is_some_and(|v| ix + 4 >= v.len()) {
+            self.load_older(cx);
+        }
         let t = theme(cx).clone();
         let Some(thread) = self.threads.as_ref().and_then(|v| v.get(ix)).cloned() else {
             return div().into_any_element();
@@ -2305,7 +2449,7 @@ impl MessagesView {
         let p = self.pane.as_mut().expect("pane");
         let m = p.messages[ix].clone();
         let mine = m.from_me;
-        let hit = self.search.as_ref().and_then(|s| s.hits.get(s.at)) == Some(&m.id);
+        let hit = self.search.as_ref().and_then(|s| s.hits.get(s.at)) == Some(&m.id) || self.pane.as_ref().is_some_and(|p| p.flash == Some(m.id));
         let p = self.pane.as_mut().expect("pane");
         let menu_open = p.menu == Some(row_ix);
         let actions = if menu_open { 1.0 } else if p.hovered == Some(row_ix) { p.bar.value() } else { 0.0 };
@@ -2373,10 +2517,8 @@ impl MessagesView {
                 let playing = crate::media::is_playing(cx, &key);
                 let (pos, dur) = crate::media::progress(cx, &key).unwrap_or((0, *ms));
                 let total = if dur > 0 { dur } else { *ms };
-                if playing {
-                    // The progress line moves while it plays.
-                    window.request_animation_frame();
-                }
+                // The progress line moves while it plays: redrawn on the player's audio tick.
+                crate::media::watch(window, cx, &key);
                 let shown = if crate::media::is_current(cx, &key) { pos } else { total };
                 let fill = if total > 0 && crate::media::is_current(cx, &key) { (pos as f32 / total as f32).clamp(0., 1.) } else { 0. };
                 let fg = if mine { t.on_accent } else { t.text };
@@ -2524,7 +2666,7 @@ impl MessagesView {
         let ra = if reactors_open { crate::widgets::enter(ElementId::NamedInteger("reactors-in".into(), m.id), Spring::SNAPPY, window, cx) } else { 0. };
         let reactors_list = reactors_open.then(|| {
             let msg_ix = ix;
-            div()
+            let card = div()
                 .id("reactors")
                 .opacity(ra)
                 .occlude()
@@ -2534,11 +2676,10 @@ impl MessagesView {
                         cx.notify();
                     }
                 }))
-                .absolute()
-                .top(px(-8. + (1. - ra) * 6.))
-                .when(mine, |d| d.right(px(0.)))
-                .when(!mine, |d| d.left(px(0.)))
+                .mt(px((1. - ra) * 6.))
                 .w(px(260.))
+                .max_h(px(360.))
+                .overflow_y_scroll()
                 .py_2()
                 .rounded(radius::XL)
                 .bg(t.surface3)
@@ -2575,7 +2716,15 @@ impl MessagesView {
                                 .when(yours, |d| d.child(div().type_style(Type::Caption).text_color(t.text_secondary).child("Click to remove"))),
                         )
                         .child(emoji_image(e, 22., cx))
-                }))
+                }));
+            // Drawn above the chat and the message box, and moved back inside the window near its edges.
+            let corner = if mine { gpui_kit::Anchor::TopRight } else { gpui_kit::Anchor::TopLeft };
+            div()
+                .absolute()
+                .top(px(-8.))
+                .when(mine, |d| d.right(px(0.)))
+                .when(!mine, |d| d.left(px(0.)))
+                .child(gpui_kit::deferred(gpui_kit::anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(card)).with_priority(1))
         });
 
         // "+" on the reaction bar: any emoji.
@@ -2749,9 +2898,11 @@ impl MessagesView {
                 .when(mine, |d| d.justify_end())
                 .opacity(actions)
                 .child(IconButton::new("react", "smile-plus").side(16.).on_click(cx.listener(move |this, _, _, cx| this.open_picker(row_ix, cx))))
-                .child(IconButton::new("reply", "reply").side(16.).on_click(cx.listener(move |this, _, _, cx| {
+                .child(IconButton::new("reply", "reply").side(16.).on_click(cx.listener(move |this, _, window, cx| {
                     this.reply_to = Some(reply_name.clone());
                     this.reply_msg = this.pane.as_ref().and_then(|p| p.messages.get(ix)).cloned();
+                    // Type the reply straight away, like Instagram.
+                    this.composer.update(cx, |c, cx| c.focus(window, cx));
                     cx.notify();
                 })))
                 .child(IconButton::new("more", "ellipsis").side(16.).on_click(cx.listener(move |this, _, _, cx| {
@@ -2806,8 +2957,13 @@ impl MessagesView {
                     // Instagram's reply: "X replied to Y" over a dimmed quote with a bar on the sender's side.
                     .when_some(m.reply.clone(), |d, (whose, quoted)| {
                         let who = if mine { "You".to_string() } else { m.nickname.clone().unwrap_or_else(|| other.username.to_string()) };
+                        let mine_quoted = whose == "you";
                         let whose = if whose.is_empty() { "a message".to_string() } else { whose };
+                        let jump = quoted.clone();
                         let quote = div()
+                            .id("reply-quote")
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| this.jump_to_quoted(ix, mine_quoted, jump.clone(), cx)))
                             .max_w(px(260.))
                             .px(px(12.))
                             .py(px(6.))
@@ -2822,7 +2978,7 @@ impl MessagesView {
                             .child(quoted);
                         let bar = div().w(px(3.)).rounded(radius::FULL).bg(t.border_subtle);
                         d.child(div().px(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(format!("{who} replied to {whose}")))
-                            .child(div().flex().flex_row().gap(px(6.)).pb(px(2.)).children(if mine { [quote, bar] } else { [bar, quote] }))
+                            .child(div().flex().flex_row().gap(px(6.)).pb(px(2.)).children(if mine { [quote.into_any_element(), bar.into_any_element()] } else { [bar.into_any_element(), quote.into_any_element()] }))
                     })
                     .child(
                         div()
@@ -2956,7 +3112,6 @@ impl MessagesView {
     fn inbox_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let me = user(cx, 0).username.clone();
-        let palette = |_: &gpui_kit::ClickEvent, w: &mut Window, cx: &mut gpui_kit::App| w.dispatch_action(Box::new(crate::shell::TogglePalette), cx);
         div()
             .flex_shrink_0()
             .px(px(24.))
@@ -2987,20 +3142,19 @@ impl MessagesView {
                     .child(IconButton::new("compose", "square-pen").side(22.).color(t.text).on_click(cx.listener(|this, _, w, cx| this.open_new_message(w, cx)))),
             )
             .child(
-                ui::Pressable::new("inbox-search")
-                    .radius(radius::FULL)
-                    .fill(t.surface3)
+                div()
+                    .rounded(radius::FULL)
+                    .bg(t.surface3)
                     .h(px(40.))
                     .px_4()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .on_click(palette)
+                    .type_style(Type::Body)
+                    .text_color(t.text)
                     .child(ui::icon("search", 16., t.text_secondary))
-                    .child(div().type_style(Type::Body).text_color(t.text_secondary).child("Search"))
-                    .child(div().flex_1())
-                    .child(div().type_style(Type::Caption).text_color(t.text_tertiary).child("Ctrl+K")),
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.inbox_query))),
             )
             .child(self.notes_tray(window, cx))
             .child(
@@ -3692,6 +3846,31 @@ impl Render for MessagesView {
                         .child(div().flex().flex_col().gap_2().child(skeleton(cx).h(px(12.)).w(px(140.))).child(skeleton(cx).h(px(10.)).w(px(200.))))
                 }))
                 .into_any_element(),
+            Some(_) if !self.inbox_filter.is_empty() => {
+                let hits = self.inbox_hits(cx);
+                // Searching covers every chat: keep loading pages while there are more.
+                self.load_older(cx);
+                let more = self.inbox_next.is_some();
+                let rows: Vec<AnyElement> = hits.into_iter().map(|ix| div().h(px(ROW_H)).child(self.render_inbox_row(ix, window, cx)).into_any_element()).collect();
+                let empty = rows.is_empty();
+                div()
+                    .id("inbox-hits")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .children(rows)
+                    .when(empty, |d| {
+                        d.child(
+                            div()
+                                .py(px(32.))
+                                .flex()
+                                .justify_center()
+                                .type_style(Type::Callout)
+                                .text_color(t.text_secondary)
+                                .child(if more { "Looking through older chats…" } else { "No chats match." }),
+                        )
+                    })
+                    .into_any_element()
+            }
             Some(_) => list(inbox_list, cx.processor(|this, ix, window, cx| this.render_inbox_row(ix, window, cx))).size_full().into_any_element(),
         };
 
@@ -3821,4 +4000,12 @@ mod tests {
         let ids: Vec<u64> = merge_pending(&local, server).iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![1, 2, u64::MAX - 1]);
     }
+}
+
+/// Re-encode any image the `image` crate can read (bitmap, TIFF…) as PNG.
+fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
 }

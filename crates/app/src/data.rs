@@ -16,6 +16,14 @@ use mock::{Message, Post, Story, Thread, User};
 pub trait DataSource: Send + Sync + 'static {
     fn users(&self) -> Vec<User>;
     fn threads(&self) -> Vec<Thread>;
+    /// The first page of chats and the cursor of the next one (`None`: that's all of them).
+    fn threads_page(&self) -> (Vec<Thread>, Option<String>) {
+        (self.threads(), None)
+    }
+    /// The chats after `cursor`, and the next cursor.
+    fn more_threads(&self, _cursor: &str) -> (Vec<Thread>, Option<String>) {
+        (Vec::new(), None)
+    }
     fn messages(&self, thread: &Thread) -> Vec<Message>;
     fn feed(&self) -> Vec<Post>;
     fn stories(&self) -> Vec<Story>;
@@ -64,6 +72,14 @@ pub trait DataSource: Send + Sync + 'static {
     }
     fn following(&self, _user: u64) -> Vec<u64> {
         Vec::new()
+    }
+    /// One page of `user`'s followers (or who they follow), narrowed to `query` when it isn't
+    /// empty, and the cursor for the next page (`None` at the end).
+    fn follow_page(&self, user: u64, followers: bool, _query: &str, cursor: Option<&str>) -> (Vec<u64>, Option<String>) {
+        if cursor.is_some() {
+            return (Vec::new(), None);
+        }
+        (if followers { self.followers(user) } else { self.following(user) }, None)
     }
     /// Users matching a search, best first.
     fn search_users(&self, _query: &str) -> Vec<u64> {
@@ -587,6 +603,19 @@ impl DataSource for MockDataSource {
     fn following(&self, user: u64) -> Vec<u64> {
         self.latency(11 + user);
         mock_people(0x13_0000 + user, 30)
+    }
+    fn follow_page(&self, user: u64, followers: bool, query: &str, cursor: Option<&str>) -> (Vec<u64>, Option<String>) {
+        const PAGE: usize = 40;
+        self.latency(if followers { 10 } else { 11 } + user);
+        let mut all = mock_people(if followers { 0x12_0000 } else { 0x13_0000 } + user, if followers { 200 } else { 130 });
+        let q = query.trim().to_lowercase();
+        if !q.is_empty() {
+            let users = mock::users();
+            all.retain(|id| users.iter().find(|u| u.id == *id).is_some_and(|u| u.username.to_lowercase().contains(&q) || u.name.to_lowercase().contains(&q)));
+        }
+        let from = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0).min(all.len());
+        let to = (from + PAGE).min(all.len());
+        (all[from..to].to_vec(), (to < all.len()).then(|| to.to_string()))
     }
     fn search_users(&self, query: &str) -> Vec<u64> {
         self.latency(12);

@@ -153,7 +153,7 @@ impl Render for MediaViewer {
         }
 
         let still = images::get(ImageKey::new(self.open.seed, target.size.width.as_f32(), target.size.height.as_f32(), window.scale_factor()), cx);
-        let image = crate::media::frame(cx, &key).or(still);
+        let image = crate::media::frame(window, cx, &key).or(still);
         let corner = px(8. + (1. - open) * 8.);
 
         let controls = self.open.video.as_ref().map(|_| {

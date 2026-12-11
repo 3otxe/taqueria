@@ -16,7 +16,7 @@ use net::api::{self, Client};
 
 use crate::{
     data::{ActivityItem, CollectionKey, CommentData, DataSource, GifItem, HighlightData, ProfileData, ProfileForm, SavedCollection, SearchHits, Suggestion},
-    images::url_seed,
+    images::{image_seed, url_seed},
 };
 
 /// Instagram ids of one inbox thread.
@@ -152,7 +152,7 @@ impl InstagramDataSource {
         Some(Post {
             id: hash(&p.id),
             user,
-            image_seed: url_seed(&img.url),
+            image_seed: image_seed(img),
             aspect: Aspect::Exact(img.width as f32 / img.height.max(1) as f32),
             caption: p.caption.clone(),
             likes: p.like_count.min(u32::MAX as u64) as u32,
@@ -161,7 +161,7 @@ impl InstagramDataSource {
             reposts: p.repost_count.min(u32::MAX as u64) as u32,
             shares: p.share_count.min(u32::MAX as u64) as u32,
             posted_at: p.taken_at,
-            slides: p.slides.iter().skip(1).map(|i| url_seed(&i.url)).collect(),
+            slides: p.slides.iter().skip(1).map(image_seed).collect(),
             video: p.video_url.clone(),
         })
     }
@@ -304,6 +304,41 @@ impl InstagramDataSource {
     }
 
     /// Register a list of people; logs and returns nothing on failure.
+    /// One page of the inbox (the first when `after` is `None`) and the next page's cursor.
+    fn inbox_page(&self, after: Option<&str>) -> (Vec<Thread>, Option<String>) {
+        self.me();
+        match self.client.inbox_raw_after(after) {
+            Ok(v) => {
+                let page = api::parse_inbox(&v);
+                let next = page.next_cursor;
+                let inbox = page.items;
+                let mut threads: Vec<Thread> = inbox.iter().map(|t| self.thread_from(t)).collect();
+                // 1:1 partners' notes, refetched at most every 5 minutes each.
+                let partners: Vec<String> = inbox.iter().filter(|t| !t.is_group).filter_map(|t| t.user_ids.first().cloned()).filter(|id| !id.is_empty()).collect();
+                let notes = self.notes(&partners);
+                for (t, raw) in threads.iter_mut().zip(&inbox) {
+                    if !raw.is_group
+                        && let Some((text, audio)) = raw.user_ids.first().and_then(|id| notes.get(id).cloned().flatten())
+                    {
+                        t.note = Some(text);
+                        t.note_audio = audio;
+                    }
+                }
+                let mut reg = self.reg.lock().unwrap();
+                for (fbid, tid) in api::parse_thread_ids(&v) {
+                    if let Some(x) = reg.threads.get_mut(&hash(&fbid)) {
+                        x.thread_id = tid;
+                    }
+                }
+                (threads, next)
+            }
+            Err(e) => {
+                eprintln!("[live] inbox: {e}");
+                (Vec::new(), None)
+            }
+        }
+    }
+
     fn people(&self, what: &str, r: Result<Vec<api::UserRef>, String>) -> Vec<u64> {
         let rows = r.unwrap_or_else(|e| {
             eprintln!("[live] {what}: {e}");
@@ -482,13 +517,14 @@ impl DataSource for InstagramDataSource {
     }
 
     fn highlight_frames(&self, key: &str) -> Vec<u64> {
-        self.client.highlight_frames(key).map(|f| f.iter().map(|i| url_seed(&i.url)).collect()).unwrap_or_else(|e| {
+        self.client.highlight_frames(key).map(|f| f.iter().map(image_seed).collect()).unwrap_or_else(|e| {
             eprintln!("[live] highlight: {e}");
             Vec::new()
         })
     }
 
     fn suggested(&self) -> Vec<Suggestion> {
+        self.me();
         let rows = self.client.suggested(5).unwrap_or_else(|e| {
             eprintln!("[live] suggested: {e}");
             Vec::new()
@@ -508,35 +544,15 @@ impl DataSource for InstagramDataSource {
     }
 
     fn threads(&self) -> Vec<Thread> {
-        self.me();
-        match self.client.inbox_raw() {
-            Ok(v) => {
-                let inbox = api::parse_inbox(&v).items;
-                let mut threads: Vec<Thread> = inbox.iter().map(|t| self.thread_from(t)).collect();
-                // 1:1 partners' notes, refetched at most every 5 minutes each.
-                let partners: Vec<String> = inbox.iter().filter(|t| !t.is_group).filter_map(|t| t.user_ids.first().cloned()).filter(|id| !id.is_empty()).collect();
-                let notes = self.notes(&partners);
-                for (t, raw) in threads.iter_mut().zip(&inbox) {
-                    if !raw.is_group
-                        && let Some((text, audio)) = raw.user_ids.first().and_then(|id| notes.get(id).cloned().flatten())
-                    {
-                        t.note = Some(text);
-                        t.note_audio = audio;
-                    }
-                }
-                let mut reg = self.reg.lock().unwrap();
-                for (fbid, tid) in api::parse_thread_ids(&v) {
-                    if let Some(x) = reg.threads.get_mut(&hash(&fbid)) {
-                        x.thread_id = tid;
-                    }
-                }
-                threads
-            }
-            Err(e) => {
-                eprintln!("[live] inbox: {e}");
-                Vec::new()
-            }
-        }
+        self.threads_page().0
+    }
+
+    fn threads_page(&self) -> (Vec<Thread>, Option<String>) {
+        self.inbox_page(None)
+    }
+
+    fn more_threads(&self, cursor: &str) -> (Vec<Thread>, Option<String>) {
+        self.inbox_page(Some(cursor))
     }
 
     fn messages(&self, thread: &Thread) -> Vec<Message> {
@@ -552,28 +568,18 @@ impl DataSource for InstagramDataSource {
 
     fn feed(&self) -> Vec<Post> {
         self.me();
-        // Two pages up front (~10–20 posts); `feed_more` continues from the stored cursor.
+        // One page up front so the first posts show as soon as it lands; the feed's paging row
+        // asks `feed_more` for the next page from the stored cursor as you scroll.
         {
             let mut reg = self.reg.lock().unwrap();
             reg.feed_cursor = None;
             reg.feed_recs = None;
             reg.feed_seen.clear();
         }
-        let mut posts = Vec::new();
-        for i in 0..2 {
-            let cursor = if i == 0 { None } else { self.reg.lock().unwrap().feed_cursor.clone() };
-            if i > 0 && cursor.is_none() {
-                break;
-            }
-            match self.feed_page(cursor.as_deref()) {
-                Ok(p) => posts.extend(p),
-                Err(e) => {
-                    eprintln!("[live] feed: {e}");
-                    break;
-                }
-            }
-        }
-        posts
+        self.feed_page(None).unwrap_or_else(|e| {
+            eprintln!("[live] feed: {e}");
+            Vec::new()
+        })
     }
 
     fn feed_more(&self) -> Vec<Post> {
@@ -599,6 +605,19 @@ impl DataSource for InstagramDataSource {
 
     fn following(&self, user: u64) -> Vec<u64> {
         self.people("following", self.user_pk_of(user).and_then(|pk| self.client.follow_list(&pk, false)))
+    }
+
+    fn follow_page(&self, user: u64, followers: bool, query: &str, cursor: Option<&str>) -> (Vec<u64>, Option<String>) {
+        match self.user_pk_of(user).and_then(|pk| self.client.follow_page(&pk, followers, query, cursor)) {
+            Ok(page) => {
+                let mut reg = self.reg.lock().unwrap();
+                (page.items.iter().map(|u| reg.user_ref(u)).collect(), page.next_cursor)
+            }
+            Err(e) => {
+                eprintln!("[live] follow list: {e}");
+                (Vec::new(), None)
+            }
+        }
     }
 
     fn search_users(&self, query: &str) -> Vec<u64> {
@@ -780,7 +799,7 @@ impl DataSource for InstagramDataSource {
             reg.frames.insert((user, i), (pk.clone(), p.clone()));
         }
         let shown: Vec<&api::Post> = f.iter().filter(|p| p.image.is_some()).collect();
-        Some(Story { user, seen: false, segments: shown.iter().filter_map(|p| p.image.as_ref()).map(|i| url_seed(&i.url)).collect(), videos: shown.iter().map(|p| p.video_url.clone()).collect() })
+        Some(Story { user, seen: false, segments: shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(), videos: shown.iter().map(|p| p.video_url.clone()).collect() })
     }
 
     fn reels(&self, more: bool) -> Vec<Post> {
@@ -823,7 +842,7 @@ impl DataSource for InstagramDataSource {
 
     fn collections(&self) -> Vec<SavedCollection> {
         match self.client.collections() {
-            Ok(c) => c.into_iter().map(|(id, name, cover)| SavedCollection { id, name, cover: cover.map(|i| url_seed(&i.url)) }).collect(),
+            Ok(c) => c.into_iter().map(|(id, name, cover)| SavedCollection { id, name, cover: cover.as_ref().map(image_seed) }).collect(),
             Err(e) => {
                 eprintln!("[live] collections: {e}");
                 Vec::new()
@@ -933,6 +952,8 @@ impl DataSource for InstagramDataSource {
     }
 
     fn stories(&self) -> Vec<Story> {
+        // Runs alongside feed(): make sure "you" is named before the tray registers your own reel.
+        self.me();
         let tray = match self.client.story_tray() {
             Ok(t) => t,
             Err(e) => {
@@ -966,7 +987,7 @@ impl DataSource for InstagramDataSource {
                             reg.frames.insert((user, i), (r.id.clone(), p.clone()));
                         }
                         let shown: Vec<&api::Post> = f.iter().filter(|p| p.image.is_some()).collect();
-                        (shown.iter().filter_map(|p| p.image.as_ref()).map(|i| url_seed(&i.url)).collect(), shown.iter().map(|p| p.video_url.clone()).collect())
+                        (shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(), shown.iter().map(|p| p.video_url.clone()).collect())
                     }
                     None => (vec![reg.users[user as usize].avatar_seed], Vec::new()),
                 };

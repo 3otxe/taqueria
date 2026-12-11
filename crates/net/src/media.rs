@@ -69,7 +69,10 @@ pub(crate) fn mta() {
 /// A playing (or paused) video or sound. Dropping it stops playback.
 pub struct Player {
     player: MediaPlayer,
+    /// The newest frame, until the UI takes it.
     frame: Arc<Mutex<Option<Frame>>>,
+    /// Sequence number of the newest frame (0 before the first).
+    seq: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Player {
@@ -89,7 +92,7 @@ impl Player {
         let (width, height) = (width.clamp(16, 1920), height.clamp(16, 1920));
         let tex = unsafe { textures(gpu, width, height)? };
         let frame = p.frame.clone();
-        let seq = std::sync::atomic::AtomicU64::new(0);
+        let seq = p.seq.clone();
         let state = Mutex::new(());
         p.player
             .VideoFrameAvailable(&TypedEventHandler::<MediaPlayer, IInspectable>::new(move |sender, _| {
@@ -104,14 +107,23 @@ impl Player {
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     g.ctx.Map(&tex.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                     let row = (width * 4) as usize;
-                    let mut bgra = vec![0u8; row * height as usize];
-                    for y in 0..height as usize {
-                        let src = std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), row);
-                        bgra[y * row..(y + 1) * row].copy_from_slice(src);
-                    }
+                    let len = row * height as usize;
+                    let base = mapped.pData as *const u8;
+                    let bgra = if mapped.RowPitch as usize == row {
+                        // Tightly packed: one copy of the whole frame.
+                        std::slice::from_raw_parts(base, len).to_vec()
+                    } else {
+                        let mut bgra = Vec::with_capacity(len);
+                        for y in 0..height as usize {
+                            bgra.extend_from_slice(std::slice::from_raw_parts(base.add(y * mapped.RowPitch as usize), row));
+                        }
+                        bgra
+                    };
                     g.ctx.Unmap(&tex.staging, 0);
-                    let seq = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    *frame.lock().unwrap() = Some(Frame { width, height, bgra, seq });
+                    // Store first, then publish the number, so a reader that sees it finds the frame.
+                    let next = seq.load(std::sync::atomic::Ordering::Relaxed) + 1;
+                    *frame.lock().unwrap() = Some(Frame { width, height, bgra, seq: next });
+                    seq.store(next, std::sync::atomic::Ordering::Release);
                 }
                 drop(g);
                 on_frame();
@@ -134,17 +146,18 @@ impl Player {
         let uri = Uri::CreateUri(&HSTRING::from(url)).map_err(|e| e.to_string())?;
         player.SetSource(&MediaSource::CreateFromUri(&uri).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         player.SetIsLoopingEnabled(looping).map_err(|e| e.to_string())?;
-        Ok(Player { player, frame: Arc::default() })
+        Ok(Player { player, frame: Arc::default(), seq: Arc::default() })
     }
 
-    /// The newest frame (videos only).
-    pub fn frame(&self) -> Option<Frame> {
-        self.frame.lock().unwrap().clone()
+    /// Take the newest frame (videos only); None until a newer one arrives. Moves the pixels out
+    /// instead of copying them.
+    pub fn take_frame(&self) -> Option<Frame> {
+        self.frame.lock().unwrap().take()
     }
 
-    /// Sequence number of the newest frame, without copying it.
+    /// Sequence number of the newest frame (0 before the first), without touching the pixels.
     pub fn frame_seq(&self) -> u64 {
-        self.frame.lock().unwrap().as_ref().map_or(0, |f| f.seq)
+        self.seq.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn play(&self) {

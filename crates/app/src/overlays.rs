@@ -553,7 +553,7 @@ impl Render for StoryViewer {
             images::get(ImageKey::new(s, target.size.width.as_f32(), target.size.height.as_f32(), window.scale_factor()), cx);
         }
         // A playing video frame replaces the still.
-        let image = crate::media::frame(cx, &format!("story-{}-{}", story.user, self.segment)).or(image);
+        let image = crate::media::frame(window, cx, &format!("story-{}-{}", story.user, self.segment)).or(image);
         // Round as the avatar it zooms out of, square-ish (8 px) once open.
         let corner = px(8.0) + gpui_kit::px((1.0 - open) * main.size.width.min(main.size.height).as_f32() / 2.);
         let has_prev = self.index > 0 || self.segment > 0;

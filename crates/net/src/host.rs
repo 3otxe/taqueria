@@ -155,9 +155,17 @@ fn create(profile_dir: &std::path::Path) -> Result<Host, String> {
             .add_WebMessageReceived(
                 &WebMessageReceivedEventHandler::create(Box::new(|_, args| {
                     if let Some(args) = args {
+                        // Responses are plain strings (read as-is, no JSON); control messages are objects.
                         let mut raw = PWSTR::null();
-                        if args.WebMessageAsJson(&mut raw).is_ok() {
-                            on_message(&CoTaskMemPWSTR::from(raw).to_string());
+                        if args.TryGetWebMessageAsString(&mut raw).is_ok() {
+                            if let Some((id, status, body)) = parse_response(CoTaskMemPWSTR::from(raw).to_string()) {
+                                on_response(id, status, body);
+                            }
+                        } else {
+                            let mut raw = PWSTR::null();
+                            if args.WebMessageAsJson(&mut raw).is_ok() {
+                                on_message(&CoTaskMemPWSTR::from(raw).to_string());
+                            }
                         }
                     }
                     Ok(())
@@ -299,17 +307,31 @@ fn handle(cmd: Command) -> bool {
     keep
 }
 
+/// A bridge response, `"R <id> <status>\n" + body`, split without copying the body.
+fn parse_response(mut msg: String) -> Option<(u64, u16, String)> {
+    let nl = msg.find('\n')?;
+    let mut head = msg[..nl].strip_prefix("R ")?.split(' ');
+    let id = head.next()?.parse().ok()?;
+    let status = head.next()?.parse().ok()?;
+    if head.next().is_some() {
+        return None;
+    }
+    msg.drain(..=nl);
+    Some((id, status, msg))
+}
+
+fn on_response(id: u64, status: u16, body: String) {
+    with_host(|h| {
+        if let Some(reply) = h.pending.remove(&id) {
+            let _ = reply.send(Ok(Response { status, body }));
+        }
+    });
+}
+
 fn on_message(json: &str) {
     let Ok(msg) = serde_json::from_str::<serde_json::Value>(json) else { return };
     let user = msg["user"].as_str().map(str::to_owned);
     with_host(|h| match msg["type"].as_str() {
-        Some("response") => {
-            let id = msg["id"].as_u64().unwrap_or(0);
-            if let Some(reply) = h.pending.remove(&id) {
-                let status = msg["status"].as_u64().unwrap_or(0) as u16;
-                let _ = reply.send(Ok(Response { status, body: msg["body"].as_str().unwrap_or_default().to_owned() }));
-            }
-        }
         Some("ready") if !h.logging_in => {
             h.ready = true;
             slim(h, true);
@@ -408,8 +430,14 @@ unsafe fn setup_realtime(c: &ICoreWebView2Controller, env: &ICoreWebView2Environ
                     let kind = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["type"].as_str().map(str::to_owned));
                     match kind.as_deref() {
                         Some("rt") => with_host(|h| (h.on_event)(Event::Realtime)),
-                        Some("rt-open") => eprintln!("[net] realtime socket open"),
-                        Some("rt-closed") => eprintln!("[net] realtime socket closed"),
+                        Some("rt-open") => {
+                            eprintln!("[net] realtime socket open");
+                            crate::watch::set_socket(true);
+                        }
+                        Some("rt-closed") => {
+                            eprintln!("[net] realtime socket closed");
+                            crate::watch::set_socket(false);
+                        }
                         _ => {}
                     }
                 }
@@ -506,6 +534,22 @@ fn slim(h: &mut Host, low: bool) {
         let level = if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
         unsafe {
             let _ = wv.SetMemoryUsageTargetLevel(level);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_response;
+
+    #[test]
+    fn bridge_responses_split_once() {
+        let body = "{\"a\":\"line\\nbreak\"}\nsecond line";
+        assert_eq!(parse_response(format!("R 7 200\n{body}")), Some((7, 200, body.to_owned())));
+        assert_eq!(parse_response("R 3 0\nTypeError: Failed to fetch".into()), Some((3, 0, "TypeError: Failed to fetch".into())));
+        assert_eq!(parse_response("R 9 204\n".into()), Some((9, 204, String::new())));
+        for bad in ["R 7 200", "X 7 200\n{}", "R x 200\n{}", "R 7\n{}", "R 7 200 1\n{}", "{\"type\":\"ready\"}"] {
+            assert_eq!(parse_response(bad.into()), None, "{bad:?}");
         }
     }
 }

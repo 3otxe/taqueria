@@ -4,11 +4,17 @@
 //!
 //! - focused: inbox every `inbox_every`, the open thread every `thread_every`
 //! - unfocused or minimized: the inbox only, every `background_every` (new-message notifications)
+//! - while Instagram's chat socket is connected (`set_socket`), it pokes on activity, so polling
+//!   relaxes to `socket_every`, a safety net; when the socket drops, check now and go back to the
+//!   normal pace
 //! - `poke()` (open a thread, after sending, on refocus): check now
 //! - errors back off ×2 up to `max_backoff`; unchanged results are not re-sent
 
 use std::{
-    sync::mpsc::{self, RecvTimeoutError, Sender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, Sender},
+    },
     time::{Duration, Instant},
 };
 
@@ -28,19 +34,39 @@ pub struct Timing {
     pub thread_every: Duration,
     /// Inbox interval while Lumen isn't focused.
     pub background_every: Duration,
+    /// Inbox and thread interval while the chat socket is connected (it pokes on activity).
+    pub socket_every: Duration,
     pub max_backoff: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
         // Instagram's chat socket pokes us the moment something happens; polling is only the fallback.
-        Timing { inbox_every: Duration::from_secs(12), thread_every: Duration::from_secs(4), background_every: Duration::from_secs(30), max_backoff: Duration::from_secs(120) }
+        Timing {
+            inbox_every: Duration::from_secs(12),
+            thread_every: Duration::from_secs(4),
+            background_every: Duration::from_secs(30),
+            socket_every: Duration::from_secs(60),
+            max_backoff: Duration::from_secs(120),
+        }
+    }
+}
+
+impl Timing {
+    fn inbox(&self, focused: bool, socket: bool) -> Duration {
+        let base = if focused { self.inbox_every } else { self.background_every };
+        if socket { base.max(self.socket_every) } else { base }
+    }
+
+    fn thread(&self, socket: bool) -> Duration {
+        if socket { self.thread_every.max(self.socket_every / 2) } else { self.thread_every }
     }
 }
 
 enum Ctl {
     Focused(bool),
     Thread(Option<String>),
+    Socket(bool),
     Poke,
     Stop,
 }
@@ -64,10 +90,11 @@ impl Watch {
             .name("dm-watch".into())
             .spawn(move || {
                 let mut focused = false;
+                let mut socket = SOCKET.load(Ordering::SeqCst);
                 let mut open: Option<String> = None;
                 let (mut last_inbox, mut last_thread) = (None, None);
                 // Starts unfocused: the first background check waits a full interval (the app loads the inbox itself).
-                let (mut next_inbox, mut next_thread) = (Instant::now() + timing.background_every, Instant::now());
+                let (mut next_inbox, mut next_thread) = (Instant::now() + timing.inbox(false, socket), Instant::now());
                 let mut backoff = Duration::ZERO;
                 loop {
                     // Unfocused: only the (slower) inbox timer runs.
@@ -81,9 +108,18 @@ impl Watch {
                                 next_inbox = Instant::now();
                                 next_thread = Instant::now();
                             } else if !f && focused {
-                                next_inbox = Instant::now() + timing.background_every;
+                                next_inbox = Instant::now() + timing.inbox(false, socket);
                             }
                             focused = f;
+                            continue;
+                        }
+                        Ok(Ctl::Socket(up)) => {
+                            // Dropped: anything since the last ping may have been missed, check now.
+                            if !up && socket && backoff.is_zero() {
+                                next_inbox = Instant::now();
+                                next_thread = Instant::now();
+                            }
+                            socket = up;
                             continue;
                         }
                         Ok(Ctl::Thread(t)) => {
@@ -112,7 +148,7 @@ impl Watch {
                                     last_inbox = Some(p.clone());
                                     on_update(Update::Inbox(p));
                                 }
-                                next_inbox = now + if focused { timing.inbox_every } else { timing.background_every };
+                                next_inbox = now + timing.inbox(focused, socket);
                             }
                             Err(e) => failed = Some(e),
                         }
@@ -124,7 +160,7 @@ impl Watch {
                                     last_thread = Some(m.clone());
                                     on_update(Update::Thread { id, messages: m });
                                 }
-                                next_thread = now + timing.thread_every;
+                                next_thread = now + timing.thread(socket);
                             }
                             Err(e) => failed = Some(e),
                         }
@@ -160,12 +196,20 @@ impl Watch {
     }
 }
 
-/// Every running watch, for `poke_all`.
+/// Every running watch, for `poke_all` and `set_socket`.
 static LIVE: std::sync::Mutex<Vec<mpsc::Sender<Ctl>>> = std::sync::Mutex::new(Vec::new());
+/// Instagram's chat socket is connected (watches started later read it too).
+static SOCKET: AtomicBool = AtomicBool::new(false);
 
 /// Instagram pushed something: every watch checks now (stopped ones drop out).
 pub fn poke_all() {
     LIVE.lock().unwrap().retain(|tx| tx.send(Ctl::Poke).is_ok());
+}
+
+/// The chat socket connected (`true`) or dropped (`false`): polling relaxes or tightens back.
+pub fn set_socket(up: bool) {
+    SOCKET.store(up, Ordering::SeqCst);
+    LIVE.lock().unwrap().retain(|tx| tx.send(Ctl::Socket(up)).is_ok());
 }
 
 impl Drop for Watch {
@@ -183,7 +227,36 @@ mod tests {
 
     use super::*;
 
-    const T: Timing = Timing { inbox_every: Duration::from_millis(60), thread_every: Duration::from_millis(30), background_every: Duration::from_millis(1000), max_backoff: Duration::from_millis(200) };
+    const T: Timing = Timing {
+        inbox_every: Duration::from_millis(60),
+        thread_every: Duration::from_millis(30),
+        background_every: Duration::from_millis(1000),
+        socket_every: Duration::from_millis(1000),
+        max_backoff: Duration::from_millis(200),
+    };
+
+    #[test]
+    fn socket_relaxes_polling_and_a_drop_checks_now() {
+        let socket = |w: &Watch, up: bool| w.tx.send(Ctl::Socket(up)).unwrap();
+        let (thread_calls, inbox_calls) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (tc, ic) = (thread_calls.clone(), inbox_calls.clone());
+        let w = Watch::start(T, move || { ic.fetch_add(1, Ordering::SeqCst); Ok(page(0)) }, move |_| { tc.fetch_add(1, Ordering::SeqCst); Ok(vec![]) }, |_| {});
+        w.set_thread(Some("t".into()));
+        w.set_focused(true);
+        std::thread::sleep(Duration::from_millis(50));
+        socket(&w, true);
+        // Checks already scheduled at the old pace run once more, then the relaxed pace applies.
+        std::thread::sleep(Duration::from_millis(100));
+        let (t0, i0) = (thread_calls.load(Ordering::SeqCst), inbox_calls.load(Ordering::SeqCst));
+        std::thread::sleep(Duration::from_millis(250));
+        // Unrelaxed, 250 ms would be ~8 thread and ~4 inbox checks; relaxed, none fall due.
+        assert_eq!((thread_calls.load(Ordering::SeqCst), inbox_calls.load(Ordering::SeqCst)), (t0, i0), "socket up: polling relaxes");
+        socket(&w, false);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(inbox_calls.load(Ordering::SeqCst) > i0 && thread_calls.load(Ordering::SeqCst) > t0, "socket drop: checks now");
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(thread_calls.load(Ordering::SeqCst) >= t0 + 3, "and polls at the normal pace again");
+    }
 
     fn thread_(n: usize) -> InboxThread {
         InboxThread { id: "t".into(), thread_key: "k".into(), title: String::new(), usernames: vec![], avatar_urls: vec![], user_ids: vec![], last_activity_ms: n as i64, unread: false, muted: false, viewer_fbid: String::new(), last_message: None, is_group: false, pinned: false, seen_by_others_ms: 0 }

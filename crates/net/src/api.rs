@@ -127,6 +127,9 @@ pub struct Image {
     pub url: String,
     pub width: u32,
     pub height: u32,
+    /// Smaller renditions of the same crop as `(width, height, url)`, smallest first, so a small
+    /// tile can download a small file instead of the original.
+    pub smaller: Vec<(u32, u32, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -364,12 +367,14 @@ pub struct Suggestion {
 pub struct Client {
     net: Net,
     tokens: Mutex<Option<Tokens>>,
+    /// Held while the home page is fetched for tokens, so parallel first calls fetch it once.
+    refreshing: Mutex<()>,
     doc_ids: std::sync::Arc<crate::docids::DocIds>,
 }
 
 impl Client {
     pub fn new(net: Net) -> Self {
-        Client { net, tokens: Mutex::new(None), doc_ids: Default::default() }
+        Client { net, tokens: Mutex::new(None), refreshing: Mutex::new(()), doc_ids: Default::default() }
     }
 
     pub fn net(&self) -> &Net {
@@ -378,8 +383,14 @@ impl Client {
 
     /// Current tokens, fetching the home page HTML when missing or older than 12 h.
     pub fn tokens(&self) -> Result<Tokens, String> {
-        if let Some(t) = self.tokens.lock().unwrap().as_ref().filter(|t| !t.stale()) {
-            return Ok(t.clone());
+        let fresh = || self.tokens.lock().unwrap().as_ref().filter(|t| !t.stale()).cloned();
+        if let Some(t) = fresh() {
+            return Ok(t);
+        }
+        // Feed, stories and suggestions start together: one fetches, the others wait and reuse it.
+        let _one = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = fresh() {
+            return Ok(t);
         }
         self.refresh_tokens()
     }
@@ -578,9 +589,19 @@ impl Client {
 
     /// The inbox response as JSON (for debugging shape changes).
     pub fn inbox_raw(&self) -> Result<Value, String> {
+        self.inbox_raw_after(None)
+    }
+
+    /// The inbox, or the chats after `after` (the previous page's cursor). Like the feed, the root
+    /// query takes `after` itself.
+    pub fn inbox_raw_after(&self, after: Option<&str>) -> Result<Value, String> {
         let t = self.tokens()?;
         let device = t.device_id.clone().ok_or("home page had no IGDMqttWebDeviceID")?;
         let mut vars = json!({ "device_id_for_iris_subscription": device });
+        if let Some(c) = after {
+            vars["after"] = c.into();
+            vars["first"] = 20.into();
+        }
         inbox_flags(&mut vars, &t);
         self.call(INBOX, &vars)
     }
@@ -613,6 +634,34 @@ impl Client {
     /// The first page of someone's followers (`followers`) or of who they follow.
     pub fn follow_list(&self, user_pk: &str, followers: bool) -> Result<Vec<UserRef>, String> {
         Ok(parse_user_list(&self.follow_list_raw(user_pk, followers)?))
+    }
+
+    /// One page of someone's followers (`followers`) or of who they follow, narrowed to `query`
+    /// when it isn't empty (the web's `/api/v1/friendships/{id}/followers|following/`).
+    /// Falls back to the first page of the GraphQL list if that endpoint fails.
+    pub fn follow_page(&self, user_pk: &str, followers: bool, query: &str, max_id: Option<&str>) -> Result<Page<UserRef>, String> {
+        if !user_pk.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("bad user id".into());
+        }
+        let mut path = format!("/api/v1/friendships/{user_pk}/{}/?count=50&search_surface=follow_list_page", if followers { "followers" } else { "following" });
+        let q = query.trim();
+        if !q.is_empty() {
+            path.push_str("&query=");
+            path.push_str(&url_component(q));
+        }
+        if let Some(m) = max_id.filter(|m| !m.is_empty()) {
+            path.push_str("&max_id=");
+            path.push_str(&url_component(m));
+        }
+        match self.rest_get(&path) {
+            Ok(v) => Ok(parse_follow_page(&v)),
+            Err(e) if max_id.is_none() => {
+                eprintln!("[api] follow list: {e}; trying GraphQL");
+                let v = self.call(FOLLOW_LIST, &json!({ "isFollowerList": followers, "query": q, "userID": user_pk }))?;
+                Ok(Page { items: parse_user_list(&v), next_cursor: None })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn search_raw(&self, query: &str) -> Result<Value, String> {
@@ -1082,12 +1131,21 @@ pub fn parse_feed(v: &Value) -> Page<Post> {
 }
 
 fn best_image(m: &Value) -> Option<Image> {
-    m["image_versions2"]["candidates"].as_array().and_then(|c| {
-        c.iter()
-            .filter_map(|c| Some(Image { url: c["url"].as_str()?.into(), width: c["width"].as_u64()? as u32, height: c["height"].as_u64()? as u32 }))
-            // Equal widths: the taller one is the uncropped original (a square crop is also listed).
-            .max_by_key(|i| (i.width, i.height))
-    })
+    let all: Vec<(u32, u32, String)> = m["image_versions2"]["candidates"]
+        .as_array()?
+        .iter()
+        .filter_map(|c| Some((c["width"].as_u64()? as u32, c["height"].as_u64()? as u32, c["url"].as_str()?.to_owned())))
+        .collect();
+    // Equal widths: the taller one is the uncropped original (a square crop is also listed).
+    let (width, height, url) = all.iter().max_by_key(|(w, h, _)| (*w, *h))?.clone();
+    let ratio = width as f32 / height.max(1) as f32;
+    let mut smaller: Vec<(u32, u32, String)> = all
+        .into_iter()
+        .filter(|(w, h, _)| *w < width && (*w as f32 / (*h).max(1) as f32 / ratio - 1.).abs() < 0.03)
+        .collect();
+    smaller.sort_by_key(|(w, _, _)| *w);
+    smaller.dedup_by_key(|(w, _, _)| *w);
+    Some(Image { url, width, height, smaller })
 }
 
 fn video_url(m: &Value) -> Option<String> {
@@ -1198,6 +1256,29 @@ pub fn parse_profile(v: &Value) -> Option<Profile> {
 
 /// The first list of people anywhere under `data` (likers and follow lists hang off root fields
 /// whose names vary): an array of user dicts, or of `{node: user}` / `{user: user}` wrappers.
+/// `{users: [...], next_max_id}` from the friendships endpoints; no `next_max_id` means the end.
+pub fn parse_follow_page(v: &Value) -> Page<UserRef> {
+    let next = match &v["next_max_id"] {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    Page { items: v["users"].as_array().into_iter().flatten().filter_map(parse_user).collect(), next_cursor: next }
+}
+
+/// Percent-encode everything but unreserved characters, for a query-string value.
+fn url_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 pub fn parse_user_list(v: &Value) -> Vec<UserRef> {
     fn user_of(x: &Value) -> Option<UserRef> {
         parse_user(x).or_else(|| parse_user(&x["node"])).or_else(|| parse_user(&x["user"]))
@@ -1597,6 +1678,17 @@ fn direct_message(n: &Value) -> Option<DirectMessage> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn follow_page_reads_users_and_cursor() {
+        let v = json!({"users":[{"pk":"5","username":"a"},{"pk":"6","username":"b"}],"next_max_id":"50"});
+        let p = parse_follow_page(&v);
+        assert_eq!(p.items.len(), 2);
+        assert_eq!(p.next_cursor.as_deref(), Some("50"));
+        let end = parse_follow_page(&json!({"users":[{"pk":"7","username":"c"}]}));
+        assert_eq!(end.next_cursor, None);
+        assert_eq!(url_component("a b&c"), "a%20b%26c");
+    }
+
     use super::*;
 
     #[test]
@@ -1758,6 +1850,9 @@ mod tests {
         assert!(p.is_verified);
         assert_eq!(p.slides.iter().map(|i| i.url.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(p.image.as_ref().map(|i| i.url.as_str()), Some("a"));
+        // The square crop is a different shape, so only same-shape sizes are offered as smaller.
+        assert!(p.slides[0].smaller.is_empty());
+        assert_eq!(p.slides[1].smaller, [(320, 400, "b-small".to_owned())]);
         let single = parse_post(&json!({"id":"3","image_versions2":{"candidates":[{"url":"x","width":10,"height":10}]}})).unwrap();
         assert!(single.slides.is_empty() && !single.is_verified && single.image.is_some());
     }
