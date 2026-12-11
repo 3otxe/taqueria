@@ -58,6 +58,8 @@ struct Pane {
     typing_h: Animated<f32>,
     /// Spring-driven scroll to the end after a send: (scroll progress in px, px already applied).
     scroll: Option<(Animated<f32>, f32)>,
+    /// Message briefly outlined after jumping to it from a reply.
+    flash: Option<u64>,
     dots: [Animated<f32>; 3],
     /// Row hovered for the React · Reply · More actions, and their appearance.
     hovered: Option<usize>,
@@ -94,6 +96,7 @@ impl Pane {
             typing: false,
             typing_h: Animated::new(0.0, Spring::MORPH),
             scroll: None,
+            flash: None,
             dots: std::array::from_fn(|_| Animated::new(0.0, Spring::BOUNCY)),
             hovered: None,
             bar: Animated::fade(0.0, Spring::SNAPPY),
@@ -1396,6 +1399,38 @@ impl MessagesView {
         self.reveal_hit(cx);
     }
 
+    /// Click on a reply's quote: scroll to the message it answers and outline it for a moment.
+    /// Instagram gives the quoted text, not the message id, so the nearest earlier match is it.
+    fn jump_to_quoted(&mut self, from: usize, mine_quoted: bool, quoted: String, cx: &mut Context<Self>) {
+        let Some(p) = self.pane.as_mut() else { return };
+        let target = p.messages[..from.min(p.messages.len())]
+            .iter()
+            .rev()
+            .find(|m| matches!(&m.body, MessageBody::Text(t) if *t == quoted) && m.from_me == mine_quoted)
+            .or_else(|| p.messages[..from.min(p.messages.len())].iter().rev().find(|m| matches!(&m.body, MessageBody::Text(t) if *t == quoted)))
+            .map(|m| m.id);
+        let Some(id) = target else {
+            return crate::shell::toast(cx, "That message is further back", "Scroll up to load older messages.", 2);
+        };
+        if let Some(row) = p.rows.iter().position(|r| matches!(r, Row::Msg { ix, .. } if p.messages[*ix].id == id)) {
+            p.list.set_follow_mode(gpui_kit::FollowMode::Normal);
+            p.list.scroll_to_reveal_item(row);
+        }
+        p.flash = Some(id);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+            this.update(cx, |v, cx| {
+                if let Some(p) = v.pane.as_mut().filter(|p| p.flash == Some(id)) {
+                    p.flash = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn reveal_hit(&mut self, cx: &mut Context<Self>) {
         let Some(mid) = self.search.as_ref().and_then(|s| s.hits.get(s.at)).copied() else { return cx.notify() };
         if let Some(p) = self.pane.as_mut()
@@ -2395,7 +2430,7 @@ impl MessagesView {
         let p = self.pane.as_mut().expect("pane");
         let m = p.messages[ix].clone();
         let mine = m.from_me;
-        let hit = self.search.as_ref().and_then(|s| s.hits.get(s.at)) == Some(&m.id);
+        let hit = self.search.as_ref().and_then(|s| s.hits.get(s.at)) == Some(&m.id) || self.pane.as_ref().is_some_and(|p| p.flash == Some(m.id));
         let p = self.pane.as_mut().expect("pane");
         let menu_open = p.menu == Some(row_ix);
         let actions = if menu_open { 1.0 } else if p.hovered == Some(row_ix) { p.bar.value() } else { 0.0 };
@@ -2903,8 +2938,13 @@ impl MessagesView {
                     // Instagram's reply: "X replied to Y" over a dimmed quote with a bar on the sender's side.
                     .when_some(m.reply.clone(), |d, (whose, quoted)| {
                         let who = if mine { "You".to_string() } else { m.nickname.clone().unwrap_or_else(|| other.username.to_string()) };
+                        let mine_quoted = whose == "you";
                         let whose = if whose.is_empty() { "a message".to_string() } else { whose };
+                        let jump = quoted.clone();
                         let quote = div()
+                            .id("reply-quote")
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| this.jump_to_quoted(ix, mine_quoted, jump.clone(), cx)))
                             .max_w(px(260.))
                             .px(px(12.))
                             .py(px(6.))
@@ -2919,7 +2959,7 @@ impl MessagesView {
                             .child(quoted);
                         let bar = div().w(px(3.)).rounded(radius::FULL).bg(t.border_subtle);
                         d.child(div().px(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(format!("{who} replied to {whose}")))
-                            .child(div().flex().flex_row().gap(px(6.)).pb(px(2.)).children(if mine { [quote, bar] } else { [bar, quote] }))
+                            .child(div().flex().flex_row().gap(px(6.)).pb(px(2.)).children(if mine { [quote.into_any_element(), bar.into_any_element()] } else { [bar.into_any_element(), quote.into_any_element()] }))
                     })
                     .child(
                         div()
