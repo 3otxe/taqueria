@@ -369,7 +369,7 @@ impl FeedView {
             .border_1()
             .border_color(t.border)
             // Dots sit in the action row, 23 px below the media (centre of the 46 px row).
-            .child(carousel(ElementId::NamedInteger("post".into(), p.id), &p, MEDIA_W, img_h).radius(px(5.)))
+            .child(carousel(ElementId::NamedInteger("post".into(), p.id), &p, MEDIA_W, img_h).radius(px(5.)).autoplay())
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if e.click_count() == 2 {
                     this.burst(ix, cx);
@@ -631,6 +631,7 @@ impl gpui_kit::RenderOnce for StoryBubble {
 
 impl Render for FeedView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::media::run_autoplay(cx);
         let mut moving = false;
         self.fx.retain(|_, f| {
             let m = f.tick();

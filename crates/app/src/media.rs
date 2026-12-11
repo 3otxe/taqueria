@@ -282,3 +282,79 @@ pub fn frame(window: &Window, cx: &mut App, key: &str) -> Option<Arc<RenderImage
     }
     Some(img)
 }
+
+/// A feed video drawn in the last frame and how much of it showed (0 – 1).
+struct Seen {
+    key: String,
+    url: String,
+    w: f32,
+    h: f32,
+    shown: f32,
+}
+
+/// Feed autoplay: the most visible video plays, one scrolled out of view pauses.
+#[derive(Default)]
+struct Autoplay {
+    seen: Vec<Seen>,
+    /// Every key that ever autoplayed here, so videos elsewhere (a chat, a post) are left alone.
+    feed_keys: std::collections::HashSet<String>,
+    /// Paused by a click: stays paused until it leaves the screen.
+    held: std::collections::HashSet<String>,
+    /// Keys that already asked for the redraw that starts them (asked once while on screen).
+    asked: std::collections::HashSet<String>,
+}
+impl Global for Autoplay {}
+
+/// A feed video was drawn, `shown` of it on screen. Returns whether a redraw is needed so the
+/// feed can start it.
+pub fn offer(cx: &mut App, key: &str, url: &str, w: f32, h: f32, shown: f32) -> bool {
+    let a = cx.default_global::<Autoplay>();
+    a.feed_keys.insert(key.to_owned());
+    let held = a.held.contains(key);
+    a.seen.push(Seen { key: key.to_owned(), url: url.to_owned(), w, h, shown });
+    let idle = cx.try_global::<Media>().and_then(|m| m.now.as_ref()).is_none_or(|n| n.key != key && !n.player.is_playing());
+    shown >= 0.6 && !held && idle && cx.default_global::<Autoplay>().asked.insert(key.to_owned())
+}
+
+/// The person clicked a feed video: a pause sticks until it scrolls away.
+pub fn hold(cx: &mut App, key: &str, on: bool) {
+    let a = cx.default_global::<Autoplay>();
+    if on {
+        a.held.insert(key.to_owned());
+    } else {
+        a.held.remove(key);
+    }
+}
+
+/// Once per feed render: play the most visible video, pause the one that scrolled away.
+pub fn run_autoplay(cx: &mut App) {
+    let a = cx.default_global::<Autoplay>();
+    let seen = std::mem::take(&mut a.seen);
+    a.held.retain(|k| seen.iter().any(|s| &s.key == k && s.shown > 0.0));
+    a.asked.retain(|k| seen.iter().any(|s| &s.key == k && s.shown > 0.0));
+    let held = a.held.clone();
+    let feed_keys = a.feed_keys.clone();
+    let now = cx.try_global::<Media>().and_then(|m| m.now.as_ref()).map(|n| (n.key.clone(), n.player.is_playing(), n.player.ended()));
+    if let Some((key, playing, _)) = &now
+        && *playing
+        && feed_keys.contains(key)
+        && !seen.iter().any(|s| &s.key == key && s.shown >= 0.3)
+    {
+        set_paused(cx, key, true);
+    }
+    let Some(best) = seen.iter().filter(|s| s.shown >= 0.6).max_by(|a, b| a.shown.total_cmp(&b.shown)) else { return };
+    if held.contains(&best.key) {
+        return;
+    }
+    match &now {
+        Some((key, playing, ended)) if *key == best.key => {
+            if !playing && !ended {
+                set_paused(cx, key, false);
+            }
+        }
+        Some((key, playing, _)) if !feed_keys.contains(key) && *playing => {}
+        _ => {
+            toggle_video(cx, &best.key, &best.url, best.w, best.h, true);
+        }
+    }
+}
