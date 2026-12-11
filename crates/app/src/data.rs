@@ -230,6 +230,10 @@ pub trait DataSource: Send + Sync + 'static {
     }
     /// Tell Instagram a story frame was viewed.
     fn mark_story_seen(&self, _story: &Story, _segment: usize) {}
+    /// The offline banner's "Reconnect": one cheap request, which clears the banner if it succeeds.
+    fn reconnect(&self) {}
+    /// The logged-out banner's "Log in": Instagram's own login window.
+    fn log_in(&self) {}
 }
 
 #[derive(Clone, Debug, PartialEq)]

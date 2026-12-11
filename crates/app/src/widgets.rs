@@ -8,6 +8,7 @@ use gpui_kit::{
     MouseButton, ParentElement, Pixels, Render, RenderOnce, StatefulInteractiveElement as _, Styled, StyledImage as _, Task,
     Window, anchored, deferred, div, hsla, img, prelude::FluentBuilder, 
 };
+use gpui_kit::base::input::{Input, InputEvent, InputState};
 use motion::{Animated, Spring};
 use ui::{IconButton, Pressable, Type, TypeExt as _, icon, radius, skeleton, theme};
 
@@ -33,6 +34,32 @@ pub fn spring_to(id: impl Into<ElementId>, from: f32, target: f32, spring: Sprin
 /// lives with the element, so each opening plays again.
 pub fn enter(id: impl Into<ElementId>, spring: Spring, window: &mut Window, cx: &mut App) -> f32 {
     spring_to(id, 0., 1., spring, true, window, cx)
+}
+
+/// Skeleton for a load in flight: nothing for the first 150 ms (fast loads never flash), then it
+/// fades in on a spring. Callers build it at the size of the real content so nothing jumps.
+pub fn slow_skeleton(id: &'static str, window: &mut Window, cx: &mut App, build: impl FnOnce(&App) -> AnyElement) -> AnyElement {
+    let since = window.use_keyed_state(ElementId::Name(id.into()), cx, |_, _| std::time::Instant::now());
+    if since.read(cx).elapsed() < Duration::from_millis(150) {
+        motion::drive(window, true);
+        return div().into_any_element();
+    }
+    let p = enter(ElementId::NamedInteger(id.into(), 1), Spring::SNAPPY, window, cx);
+    div().w_full().opacity(p).child(build(cx)).into_any_element()
+}
+
+/// "Try again" handler for a view: re-runs `f` on it.
+pub fn retry<V: 'static>(cx: &Context<V>, f: impl Fn(&mut V, &mut Context<V>) + 'static) -> impl Fn(&mut Window, &mut App) + 'static {
+    let this = cx.weak_entity();
+    move |_, app| {
+        this.update(app, |v, cx| f(v, cx)).ok();
+    }
+}
+
+/// Loaded content cross-fades in on a quick spring.
+pub fn fade_in(id: &'static str, content: impl IntoElement, window: &mut Window, cx: &mut App) -> AnyElement {
+    let p = enter(ElementId::NamedInteger(id.into(), 2), Spring::SNAPPY, window, cx);
+    div().w_full().opacity(p).child(content).into_any_element()
 }
 
 /// Procedural photo with a skeleton underneath; fades in only if it wasn't ready on first paint.
@@ -62,7 +89,7 @@ impl RenderOnce for Photo {
         let key = ImageKey::new(self.seed, self.w, self.h, window.scale_factor() * ui::zoom::zoom());
         let image = images::get(key, cx);
         let ready = image.is_some();
-        let fade = window.use_keyed_state(self.id.clone(), cx, |_, _| Animated::fade(if ready { 1.0 } else { 0.0 }, Spring::SMOOTH));
+        let fade = window.use_keyed_state(self.id.clone(), cx, |_, _| Animated::fade(if ready { 1.0 } else { 0.0 }, Spring::QUICK));
         let (moving, opacity) = fade.update(cx, |a, _| {
             if ready {
                 a.animate_to(1.0);
@@ -89,6 +116,7 @@ pub fn profile_link(id: impl Into<ElementId>, user: u64, child: impl IntoElement
         .id(id.into())
         .cursor_pointer()
         .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(gpui_kit::MouseButton::Right, move |e, _, cx| crate::ctxmenu::profile_menu(cx, e.position, user))
         .on_click(move |_, _, cx| crate::shell::open_profile(cx, user))
         .child(child)
 }
@@ -130,7 +158,7 @@ pub fn follow_button(id: impl Into<ElementId>, following: bool, text_only: bool,
     if text_only {
         b.child(text(Type::Caption, if following { t.text } else { t.accent }))
     } else if primary && !following {
-        b.fill(t.accent).h(px(32.)).px_4().justify_center().child(text(Type::Body, t.on_accent))
+        b.fill(t.accent_fill).h(px(32.)).px_4().justify_center().child(text(Type::Body, t.on_accent_fill))
     } else {
         b.fill(t.surface3).h(px(32.)).px_4().justify_center().child(text(Type::Body, t.text))
     }
@@ -159,6 +187,28 @@ struct Slides {
     index: usize,
     /// Strip position in slides (equals `index` at rest).
     x: Animated<f32>,
+}
+
+/// Keyboard stepping of carousels: each reports (slide, count) as it renders; `cmd` asks one to move.
+#[derive(Default)]
+struct SlideNav {
+    at: std::collections::HashMap<ElementId, (usize, usize)>,
+    cmd: Option<(ElementId, i32)>,
+}
+impl gpui_kit::Global for SlideNav {}
+
+/// Step carousel `id` by `dir`; false when it has no slide that way (or isn't on screen).
+pub fn step_slide(cx: &mut App, id: &ElementId, dir: i32) -> bool {
+    let s = cx.default_global::<SlideNav>();
+    let Some(&(i, n)) = s.at.get(id) else { return false };
+    let to = i as i32 + dir;
+    if to < 0 || to >= n as i32 {
+        return false;
+    }
+    s.at.insert(id.clone(), (to as usize, n));
+    s.cmd = Some((id.clone(), dir));
+    cx.refresh_windows();
+    true
 }
 
 /// Photo, or a carousel with round prev/next arrows and dots when the post has slides.
@@ -308,10 +358,11 @@ impl RenderOnce for VideoView {
             .on_click(move |e, _, cx| {
                 // The second click of a double-click (like) doesn't toggle it back.
                 if e.click_count() == 1 {
+                    // Read before toggling: the player pauses asynchronously, so asking after says "playing".
+                    let was_playing = crate::media::is_playing(cx, &key);
                     crate::media::toggle_video(cx, &key, &url, w, h, true);
                     if autoplay {
-                        let paused = !crate::media::is_playing(cx, &key);
-                        crate::media::hold(cx, &key, paused);
+                        crate::media::hold(cx, &key, was_playing);
                     }
                     cx.refresh_windows();
                 }
@@ -367,7 +418,16 @@ impl RenderOnce for Carousel {
                 .into_any_element();
         }
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| Slides { index: 0, x: Animated::new(0., Spring::SMOOTH) });
-        let (moving, x, index) = state.update(cx, |s, _| (s.x.tick(), s.x.value(), s.index));
+        let nav = cx.default_global::<SlideNav>();
+        let step = nav.cmd.take_if(|c| c.0 == self.id).map(|c| c.1);
+        let (moving, x, index) = state.update(cx, |s, _| {
+            if let Some(d) = step {
+                s.index = (s.index as i32 + d).clamp(0, n as i32 - 1) as usize;
+                s.x.animate_to(s.index as f32);
+            }
+            (s.x.tick(), s.x.value(), s.index)
+        });
+        cx.default_global::<SlideNav>().at.insert(self.id.clone(), (index, n));
         motion::drive(window, moving);
         let (rect, tracker) = crate::media_view::track(ElementId::NamedInteger("carousel-rect".into(), self.seeds[0]), window, cx);
         let t = theme(cx);
@@ -539,7 +599,7 @@ pub fn emoji_line(text: &str, side: f32, cx: &mut App) -> gpui_kit::AnyElement {
 
 /// White check on the accent dot (share picks).
 pub fn check_mark(t: &ui::Theme) -> impl IntoElement {
-    ui::icon("circle-check", 18., t.on_accent)
+    ui::icon("circle-check", 18., t.on_accent_fill)
 }
 
 /// Small centered modal over a view (Likes list, post options). The owner renders it as a child,
@@ -550,20 +610,29 @@ pub struct Sheet {
     /// Share: your conversations (`None` while loading) and the ones picked.
     share_threads: Option<Vec<mock::Thread>>,
     share_pick: Vec<u64>,
+    /// Share: search box and the optional message sent with the post (made on first render).
+    share_inputs: Option<(Entity<InputState>, Entity<InputState>)>,
+    share_filter: String,
+    _share_sub: Option<gpui_kit::Subscription>,
+    /// Why the load came back empty (offline, logged out…).
+    error: Option<String>,
     appear: Animated<f32>,
     closing: bool,
     _load: Option<Task<()>>,
 }
 
 impl Sheet {
-    pub fn new(kind: SheetKind, cx: &mut Context<Self>) -> Self {
-        let load = match &kind {
+    /// The data this sheet shows, on a worker; a failed (empty) load records why.
+    fn load_task(kind: &SheetKind, cx: &mut Context<Self>) -> Option<Task<()>> {
+        let data = cx.global::<crate::data::Data>().0.clone();
+        match kind {
             SheetKind::Likers(p) => {
-                let (data, p) = (cx.global::<crate::data::Data>().0.clone(), p.clone());
+                let p = p.clone();
                 Some(cx.spawn(async move |this, cx| {
-                    let ids = cx.background_spawn(async move { data.likers(&p) }).await;
+                    let (ids, err) = cx.background_spawn(async move { net::health::track(|| data.likers(&p)) }).await;
                     this.update(cx, |s, cx| {
                         crate::data::refresh_users(cx);
+                        s.error = err.filter(|_| ids.is_empty());
                         s.likers = Some(ids);
                         cx.notify();
                     })
@@ -571,22 +640,49 @@ impl Sheet {
                 }))
             }
             SheetKind::Options(_) => None,
-            SheetKind::Share(_) => {
-                let data = cx.global::<crate::data::Data>().0.clone();
-                Some(cx.spawn(async move |this, cx| {
-                    let threads = cx.background_spawn(async move { data.threads() }).await;
-                    this.update(cx, |s, cx| {
-                        crate::data::refresh_users(cx);
-                        s.share_threads = Some(threads);
-                        cx.notify();
+            SheetKind::Share(_) => Some(cx.spawn(async move |this, cx| {
+                // Every chat, not just the first page (Instagram's sheet lists them all); capped for huge inboxes.
+                let (threads, err) = cx
+                    .background_spawn(async move {
+                        net::health::track(|| {
+                            let (mut all, mut next) = data.threads_page();
+                            while let Some(c) = next.filter(|_| all.len() < 300) {
+                                let (more, n) = data.more_threads(&c);
+                                if more.is_empty() {
+                                    break;
+                                }
+                                all.extend(more);
+                                next = n;
+                            }
+                            all
+                        })
                     })
-                    .ok();
-                }))
-            }
-        };
+                    .await;
+                this.update(cx, |s, cx| {
+                    crate::data::refresh_users(cx);
+                    s.error = err.filter(|_| threads.is_empty());
+                    s.share_threads = Some(threads);
+                    cx.notify();
+                })
+                .ok();
+            })),
+        }
+    }
+
+    /// "Try again" on a failed load.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.likers = None;
+        self.share_threads = None;
+        self.error = None;
+        self._load = Self::load_task(&self.kind, cx);
+        cx.notify();
+    }
+
+    pub fn new(kind: SheetKind, cx: &mut Context<Self>) -> Self {
+        let load = Self::load_task(&kind, cx);
         let mut appear = Animated::fade(0.0, Spring::SNAPPY);
         appear.animate_to(1.0);
-        Self { kind, likers: None, share_threads: None, share_pick: Vec::new(), appear, closing: false, _load: load }
+        Self { kind, likers: None, error: None, share_threads: None, share_pick: Vec::new(), share_inputs: None, share_filter: String::new(), _share_sub: None, appear, closing: false, _load: load }
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
@@ -602,8 +698,44 @@ impl Sheet {
     /// Instagram's share sheet: your chats as a grid (pick one or more), Send, and Copy link.
     fn share_body(&self, post: &mock::Post, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
-        let grid: AnyElement = match &self.share_threads {
-            None => div().h(px(240.)).flex().items_center().justify_center().type_style(Type::Callout).text_color(t.text_secondary).child("Loading…").into_any_element(),
+        let Some((query, note)) = self.share_inputs.clone() else { return div().into_any_element() };
+        let filter = self.share_filter.clone();
+        let matches = |th: &mock::Thread, cx: &App| {
+            filter.is_empty() || {
+                let u = crate::data::user(cx, th.user);
+                th.title.as_deref().unwrap_or("").to_lowercase().contains(&filter) || u.name.to_lowercase().contains(&filter) || u.username.to_lowercase().contains(&filter)
+            }
+        };
+        let shown: Option<Vec<mock::Thread>> = self.share_threads.as_ref().map(|l| l.iter().filter(|th| matches(th, cx)).cloned().collect());
+        let field = |input: Entity<InputState>, icon_name: Option<&'static str>| {
+            div()
+                .h(px(40.))
+                .px_3()
+                .rounded(radius::LG)
+                .bg(t.surface3)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .type_style(Type::Body)
+                .when_some(icon_name, |d, n| d.child(icon(n, 16., t.text_tertiary)))
+                .child(div().flex_1().child(Input::new(&input)))
+        };
+        let searching = !filter.is_empty();
+        let grid: AnyElement = match &shown {
+            None => crate::widgets::slow_skeleton("share-skel", window, cx, |cx| {
+                div()
+                    .h(px(240.))
+                    .px_3()
+                    .py_3()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .children((0..8).map(|_| div().w(px(94.)).py_2().flex().flex_col().items_center().gap_1().child(skeleton(cx).size(px(64.)).rounded(radius::FULL)).child(skeleton(cx).w(px(56.)).h(px(10.)))))
+                    .into_any_element()
+            }),
+            Some(list) if list.is_empty() && searching => div().h(px(240.)).flex().items_center().justify_center().type_style(Type::Body).text_color(t.text_secondary).child("No one found").into_any_element(),
+            Some(list) if list.is_empty() => div().h(px(240.)).flex().items_center().justify_center().child(self.empty_or_error("send", "No conversations", "Start a chat first.", cx)).into_any_element(),
             Some(list) => div()
                 .id("share-grid")
                 .max_h(px(360.))
@@ -613,7 +745,7 @@ impl Sheet {
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .children(list.iter().take(40).map(|th| {
+                .children(list.iter().map(|th| {
                     let u = crate::data::user(cx, th.user).clone();
                     let (id, picked) = (th.id, self.share_pick.contains(&th.id));
                     let name = th.title.clone().unwrap_or_else(|| u.name.to_string());
@@ -636,7 +768,7 @@ impl Sheet {
                         }))
                         .child(
                             div().relative().child(user_avatar(&u, 64., window, cx)).when(picked, |d| {
-                                d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(22.)).rounded(radius::FULL).bg(t.accent).border_2().border_color(t.surface2).flex().items_center().justify_center().child(crate::widgets::check_mark(&t)))
+                                d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(22.)).rounded(radius::FULL).bg(t.accent_fill).border_2().border_color(t.surface2).flex().items_center().justify_center().child(crate::widgets::check_mark(&t)))
                             }),
                         )
                         .child(div().w_full().text_center().type_style(Type::Caption).text_color(t.text).truncate().child(name))
@@ -648,21 +780,26 @@ impl Sheet {
         div()
             .flex()
             .flex_col()
+            .child(div().px_3().pt_3().child(field(query, Some("search"))))
             .child(grid)
             .child(div().h(px(1.)).bg(t.border))
             .child(if picked {
                 div()
                     .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(field(note, None))
                     .child(
                         Pressable::new("share-send")
                             .radius(radius::LG)
-                            .fill(t.accent)
+                            .fill(t.accent_fill)
                             .h(px(44.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .on_click(cx.listener(move |this, _, _, cx| this.send_share(&p1, cx)))
-                            .child(div().type_style(Type::BodyStrong).text_color(t.on_accent).child(if self.share_pick.len() > 1 { "Send separately" } else { "Send" })),
+                            .child(div().type_style(Type::BodyStrong).text_color(t.on_accent_fill).child(if self.share_pick.len() > 1 { "Send separately" } else { "Send" })),
                     )
                     .into_any_element()
             } else {
@@ -691,10 +828,11 @@ impl Sheet {
     fn send_share(&mut self, post: &mock::Post, cx: &mut Context<Self>) {
         let threads: Vec<mock::Thread> = self.share_threads.iter().flatten().filter(|t| self.share_pick.contains(&t.id)).cloned().collect();
         let (data, post) = (cx.global::<crate::data::Data>().0.clone(), post.clone());
+        let note = self.share_inputs.as_ref().map(|(_, n)| n.read(cx).value().trim().to_string()).unwrap_or_default();
         self.close(cx);
         cx.spawn(async move |_, cx| {
             let n = threads.len();
-            let failed = cx.background_spawn(async move { threads.iter().filter(|t| data.share_post(&post, t).map_err(|e| eprintln!("[action] share: {e}")).is_err()).count() }).await;
+            let failed = cx.background_spawn(async move { threads.iter().filter(|t| data.share_post(&post, t).and_then(|_| if note.is_empty() { Ok(()) } else { data.send_message(t, &note) }).map_err(|e| eprintln!("[action] share: {e}")).is_err()).count() }).await;
             cx.update(|cx| {
                 if failed == 0 {
                     crate::shell::toast(cx, "Sent", "", 0);
@@ -718,23 +856,33 @@ impl Sheet {
         self.close(cx);
     }
 
+    /// The sheet's empty list, or "Couldn't load" with a retry when the load failed.
+    fn empty_or_error(&self, glyph: &str, title: &'static str, body: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        match self.error.clone() {
+            Some(why) => ui::error_state(why, retry(cx, |this, cx| this.reload(cx)), cx),
+            None => ui::empty_state(glyph, title, body, None, cx),
+        }
+    }
+
     fn likers_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
         let Some(ids) = self.likers.clone() else {
-            return div()
-                .p_4()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .children((0..6).map(|i| {
-                    div().flex().flex_row().items_center().gap_3().child(skeleton(cx).size(px(44.)).rounded(radius::FULL)).child(
-                        div().flex().flex_col().gap_2().child(skeleton(cx).w(px(90. + 17. * (i % 4) as f32)).h(px(12.))).child(skeleton(cx).w(px(70.)).h(px(10.))),
-                    )
-                }))
-                .into_any_element();
+            return slow_skeleton("likers-skel", window, cx, |cx| {
+                div()
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .children((0..6).map(|i| {
+                        div().flex().flex_row().items_center().gap_3().child(skeleton(cx).size(px(44.)).rounded(radius::FULL)).child(
+                            div().flex().flex_col().gap_2().child(skeleton(cx).w(px(90. + 17. * (i % 4) as f32)).h(px(12.))).child(skeleton(cx).w(px(70.)).h(px(10.))),
+                        )
+                    }))
+                    .into_any_element()
+            });
         };
         if ids.is_empty() {
-            return div().py(px(48.)).flex().justify_center().type_style(Type::Body).text_color(t.text_secondary).child("No likes yet.").into_any_element();
+            return self.empty_or_error("heart", "No likes yet", "", cx);
         }
         div()
             .id("likers-scroll")
@@ -811,6 +959,18 @@ impl Render for Sheet {
         }
         let a = self.appear.value().clamp(0., 1.);
         let t = theme(cx).clone();
+        if matches!(self.kind, SheetKind::Share(_)) && self.share_inputs.is_none() {
+            let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+            let note = cx.new(|cx| InputState::new(window, cx).placeholder("Write a message…"));
+            self._share_sub = Some(cx.subscribe(&query, |this, input, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.share_filter = input.read(cx).value().trim().to_lowercase();
+                    cx.notify();
+                }
+            }));
+            query.update(cx, |q, cx| q.focus(window, cx));
+            self.share_inputs = Some((query, note));
+        }
         let (title, body) = match &self.kind {
             SheetKind::Likers(_) => (Some("Likes"), self.likers_body(window, cx)),
             SheetKind::Options(p) => (None, self.options_body(&p.clone(), cx)),
@@ -861,7 +1021,7 @@ impl Render for Sheet {
                                             .absolute()
                                             .right(px(2.))
                                             .top(px(1.5))
-                                            .child(IconButton::new("sheet-close", "x").side(22.).color(t.text).on_click(cx.listener(|this, _, _, cx| this.close(cx)))),
+                                            .child(IconButton::new("sheet-close", "x").side(22.).color(t.text).tooltip("Close").on_click(cx.listener(|this, _, _, cx| this.close(cx)))),
                                     ),
                             )
                         })

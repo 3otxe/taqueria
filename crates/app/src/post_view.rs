@@ -4,7 +4,10 @@
 //! Like, save, follow and Post go through `data` (real requests in live mode, optimistic here).
 //! Comment hearts, replies and deleting your own comments go through `data`. "View replies" loads a comment's replies on a worker.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use ui::px;
 use gpui_kit::{
@@ -26,9 +29,14 @@ const PANEL_W: f32 = 420.;
 
 pub struct PostView {
     post: Post,
+    /// Where it was opened from (a grid, the feed) and its place there.
+    list: Arc<Vec<Post>>,
+    index: usize,
     /// Its video was started on open (once, so a pause sticks).
     autoplayed: bool,
     comments: Option<Vec<CommentData>>,
+    /// Why the comments came back empty (offline, logged out…).
+    comments_err: Option<String>,
     /// Your comments from this dialog (optimistic until `add_comment` answers).
     mine: Vec<CommentData>,
     /// Comment rows you hearted (index into comments, then `mine`). Local only.
@@ -64,31 +72,17 @@ impl PostView {
             InputEvent::PressEnter { .. } => this.send_comment(window, cx),
             _ => {}
         });
-        let data = cx.global::<Data>().0.clone();
-        let (p, d2, author) = (post.clone(), data.clone(), post.user);
-        let load = cx.spawn(async move |this, cx| {
-            let comments = cx.background_spawn(async move { data.comments(&p) }).await;
-            this.update(cx, |v, cx| {
-                crate::data::refresh_users(cx);
-                v.comments = Some(comments);
-                cx.notify();
-            })
-            .ok();
-        });
-        let profile = cx.spawn(async move |this, cx| {
-            let follows = cx.background_spawn(async move { d2.profile(author).map(|p| p.you_follow) }).await;
-            this.update(cx, |v, cx| {
-                v.follows_author = follows;
-                cx.notify();
-            })
-            .ok();
-        });
+        let load = Self::comments_task(post.clone(), cx);
+        let profile = Self::follow_task(post.user, cx);
         let mut appear = Animated::fade(0.0, Spring::SNAPPY);
         appear.animate_to(1.0);
         Self {
+            list: Arc::new(vec![post.clone()]),
+            index: 0,
             post,
             autoplayed: false,
             comments: None,
+            comments_err: None,
             mine: Vec::new(),
             hearts: HashSet::new(),
             replies: HashMap::new(),
@@ -105,6 +99,80 @@ impl PostView {
             _profile: profile,
             _sub: sub,
         }
+    }
+
+    /// Whether you follow `author` (drives the header's Follow button).
+    fn follow_task(author: u64, cx: &mut Context<Self>) -> Task<()> {
+        let data = cx.global::<Data>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let follows = cx.background_spawn(async move { data.profile(author).map(|p| p.you_follow) }).await;
+            this.update(cx, |v, cx| {
+                v.follows_author = follows;
+                cx.notify();
+            })
+            .ok();
+        })
+    }
+
+    /// The posts this was opened from, and where in them it is (Left / Right walk them).
+    pub fn set_list(&mut self, list: Arc<Vec<Post>>, index: usize) {
+        self.list = list;
+        self.index = index;
+    }
+
+    /// Show the neighbour post in place: fresh comments, no stale per-post state.
+    fn go(&mut self, dir: i32, cx: &mut Context<Self>) {
+        let Some(next) = usize::try_from(self.index as i32 + dir).ok().and_then(|i| self.list.get(i).cloned().map(|p| (i, p))) else { return };
+        crate::media::stop_if(cx, &format!("post-{}", self.post.id));
+        self.index = next.0;
+        self.post = next.1;
+        self.autoplayed = false;
+        self.comments = None;
+        self.comments_err = None;
+        self.mine.clear();
+        self.hearts.clear();
+        self.reply_to = None;
+        self.replies.clear();
+        self.follows_author = None;
+        self.like_pop = None;
+        self._load = Self::comments_task(self.post.clone(), cx);
+        self._profile = Self::follow_task(self.post.user, cx);
+        cx.notify();
+    }
+
+    /// A navigation key (the shell only sends these while no text box has focus). False: not mine.
+    pub fn nav(&mut self, k: crate::shell::NavKey, cx: &mut Context<Self>) -> bool {
+        use crate::shell::NavKey::*;
+        if self.sheet.is_some() {
+            return false;
+        }
+        match k {
+            Left | Right => {
+                let dir = if k == Left { -1 } else { 1 };
+                // A carousel steps through its photos first, then the next post.
+                if !crate::widgets::step_slide(cx, &ElementId::NamedInteger("pv-img".into(), self.post.id), dir) {
+                    self.go(dir, cx);
+                }
+            }
+            Like => self.toggle_like(false, cx),
+            Save => crate::widgets::toggle_saved(cx, &self.post.clone()),
+            _ => return false,
+        }
+        true
+    }
+
+    fn comments_task(p: Post, cx: &mut Context<Self>) -> Task<()> {
+        let data = cx.global::<Data>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let (comments, err) = cx.background_spawn(async move { net::health::track(|| data.comments(&p)) }).await;
+            this.update(cx, |v, cx| {
+                crate::data::refresh_users(cx);
+                v.comments_err = err.filter(|_| comments.is_empty());
+                v.comments = Some(comments);
+                cx.notify();
+            })
+            .ok();
+        })
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
@@ -347,12 +415,15 @@ impl PostView {
                         let open = self.replies.get(&i);
                         let label = match open {
                             None => format!("View replies ({})", c.replies),
-                            Some(None) => "Loading…".to_owned(),
+                            Some(None) => format!("View replies ({})", c.replies),
                             Some(Some(_)) => "Hide replies".to_owned(),
                         };
                         let rows: Vec<AnyElement> = match open {
                             Some(Some(list)) => list.iter().enumerate().map(|(j, r)| self.reply_row(i, j, r, window, cx)).collect(),
-                            _ => Vec::new(),
+                            Some(None) => vec![crate::widgets::slow_skeleton("pv-replies-skel", window, cx, |cx| {
+                                div().mt_2().flex().flex_row().items_center().gap_2().child(skeleton(cx).size(px(24.)).rounded(radius::FULL)).child(skeleton(cx).w(px(160.)).h(px(10.))).into_any_element()
+                            })],
+                            None => Vec::new(),
                         };
                         let c = c.clone();
                         d.child(
@@ -421,9 +492,9 @@ impl Render for PostView {
         let saved = crate::data::is_saved(cx, p.id, false);
         let like_scale = self.like_pop.as_ref().map_or(1.0, |a| a.value());
 
-        let vp = window.viewport_size();
-        let h = (vp.height.as_f32() - 64.).clamp(320., 900.);
-        let media_w = (h * p.aspect.ratio().clamp(0.75, 1.91)).min((vp.width.as_f32() - 120. - PANEL_W).max(240.));
+        let vp = ui::zoom::viewport(window);
+        let h = (vp.height - 64.).clamp(320., 900.);
+        let media_w = (h * p.aspect.ratio().clamp(0.75, 1.91)).min((vp.width - 120. - PANEL_W).max(240.));
         // Opened from a grid or a link: its video plays right away, like Instagram.
         if !self.autoplayed
             && p.slides.is_empty()
@@ -450,7 +521,7 @@ impl Render for PostView {
                 d.child(div().type_style(Type::Body).text_color(t.text_secondary).child("•")).child(follow_toggle("pv-follow", p.user, false, true, false, cx))
             })
             .child(div().flex_1())
-            .child(IconButton::new("pv-more", "ellipsis").side(22.).color(t.text).on_click({
+            .child(IconButton::new("pv-more", "ellipsis").side(22.).color(t.text).tooltip("More options").on_click({
                 let post = p.clone();
                 cx.listener(move |this, _, window, cx| this.open_sheet(SheetKind::Options(post.clone()), window, cx))
             }));
@@ -480,27 +551,36 @@ impl Render for PostView {
         let n_loaded = loaded.as_ref().map_or(0, |l| l.len());
         let mine: Vec<AnyElement> = self.mine.clone().iter().enumerate().map(|(j, c)| self.comment_row(n_loaded + j, c, window, cx)).collect();
         let comments: AnyElement = match loaded {
-            None => div()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .p_4()
-                .children((0..4).map(|i| {
-                    div().flex().flex_row().gap_3().child(skeleton(cx).size(px(32.)).rounded(radius::FULL)).child(
-                        div().flex().flex_col().gap_2().child(skeleton(cx).w(px(120. + 40. * i as f32)).h(px(12.))).child(skeleton(cx).w(px(80.)).h(px(10.))),
-                    )
-                }))
-                .into_any_element(),
-            Some(list) if list.is_empty() && mine.is_empty() => div()
-                .py(px(48.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_2()
-                .child(div().type_style(Type::Title2).font_weight(FontWeight::BOLD).text_color(t.text).child("No comments yet."))
-                .child(div().type_style(Type::Body).text_color(t.text_secondary).child("Start the conversation."))
-                .into_any_element(),
-            Some(list) => div().flex().flex_col().children(list.iter().enumerate().map(|(i, c)| self.comment_row(i, c, window, cx))).into_any_element(),
+            None => crate::widgets::slow_skeleton("pv-skel", window, cx, |cx| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .p_4()
+                    .children((0..4).map(|i| {
+                        div().flex().flex_row().gap_3().child(skeleton(cx).size(px(32.)).rounded(radius::FULL)).child(
+                            div().flex().flex_col().gap_2().child(skeleton(cx).w(px(120. + 40. * i as f32)).h(px(12.))).child(skeleton(cx).w(px(80.)).h(px(10.))),
+                        )
+                    }))
+                    .into_any_element()
+            }),
+            Some(list) if list.is_empty() && mine.is_empty() => match self.comments_err.clone() {
+                Some(why) => ui::error_state(
+                    why,
+                    crate::widgets::retry(cx, |this, cx| {
+                        this.comments = None;
+                        this.comments_err = None;
+                        this._load = Self::comments_task(this.post.clone(), cx);
+                        cx.notify();
+                    }),
+                    cx,
+                ),
+                None => ui::empty_state("message-circle", "No comments yet", "Start the conversation.", None, cx),
+            },
+            Some(list) => {
+                let rows = div().flex().flex_col().children(list.iter().enumerate().map(|(i, c)| self.comment_row(i, c, window, cx)));
+                crate::widgets::fade_in("pv-comments", rows, window, cx)
+            }
         };
 
         let action = |id: &'static str, glyph: &'static str, color| IconButton::new(id, glyph).side(24.).color(color);
@@ -519,19 +599,20 @@ impl Render for PostView {
                         IconButton::new("pv-like", if liked { "heart-fill" } else { "heart" })
                             .side(24. * like_scale)
                             .color(if liked { t.heart } else { t.text })
+                            .tooltip(if liked { "Unlike" } else { "Like" })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_like(false, cx))),
                     )
-                    .child(action("pv-comment", "message-circle", t.text).on_click(cx.listener(|this, _, window, cx| this.input.update(cx, |s, cx| s.focus(window, cx)))))
+                    .child(action("pv-comment", "message-circle", t.text).tooltip("Comment").on_click(cx.listener(|this, _, window, cx| this.input.update(cx, |s, cx| s.focus(window, cx)))))
                     .child({
                         let (post, on) = (self.post.clone(), crate::data::is_reposted(cx, self.post.id));
-                        action("pv-repost", "repeat-2", if on { t.accent } else { t.text }).on_click(move |_, _, cx| crate::data::set_reposted(cx, &post, !on))
+                        action("pv-repost", "repeat-2", if on { t.accent } else { t.text }).tooltip("Repost").on_click(move |_, _, cx| crate::data::set_reposted(cx, &post, !on))
                     })
                     .child({
                         let post = self.post.clone();
-                        action("pv-share", "send", t.text).on_click(cx.listener(move |this, _, window, cx| this.open_sheet(SheetKind::Share(post.clone()), window, cx)))
+                        action("pv-share", "send", t.text).tooltip("Share").on_click(cx.listener(move |this, _, window, cx| this.open_sheet(SheetKind::Share(post.clone()), window, cx)))
                     })
                     .child(div().flex_1())
-                    .child(action("pv-save", if saved { "bookmark-fill" } else { "bookmark" }, t.text).on_click({
+                    .child(action("pv-save", if saved { "bookmark-fill" } else { "bookmark" }, t.text).tooltip(if saved { "Remove from saved" } else { "Save" }).on_click({
                         let post = p.clone();
                         move |_, _, cx| crate::widgets::toggle_saved(cx, &post)
                     })),
@@ -644,6 +725,10 @@ impl Render for PostView {
                                 .w(px(media_w))
                                 .h(px(h))
                                 .bg(gpui_kit::black())
+                                .on_mouse_down(MouseButton::Right, {
+                                    let post = p.clone();
+                                    move |e, _, cx| crate::ctxmenu::post_menu(cx, e.position, &post)
+                                })
                                 .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
                                     if e.click_count() == 2 {
                                         this.toggle_like(true, cx);

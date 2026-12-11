@@ -47,7 +47,8 @@ pub fn hook() -> impl IntoElement {
                     !std::mem::replace(&mut g.running, true)
                 });
                 if start {
-                    GLIDE.with_borrow_mut(|g| g.last = Some(Instant::now()));
+                    // No timestamp: the first step assumes a 60 Hz frame so the notch moves on the very next frame.
+                    GLIDE.with_borrow_mut(|g| g.last = None);
                     window.on_next_frame(step);
                 }
             });

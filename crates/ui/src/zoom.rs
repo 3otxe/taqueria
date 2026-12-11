@@ -33,6 +33,13 @@ pub fn px(v: f32) -> Pixels {
     gpui_kit::px(v * zoom())
 }
 
+/// The window's size in layout units (unscaled viewport / zoom): compare this, not
+/// `viewport_size()`, against sizes that went through [`px`].
+pub fn viewport(window: &gpui_kit::Window) -> gpui_kit::Size<f32> {
+    let v = window.viewport_size();
+    gpui_kit::size(v.width.as_f32() / zoom(), v.height.as_f32() / zoom())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

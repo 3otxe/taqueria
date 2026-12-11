@@ -23,6 +23,7 @@ use crate::{
 struct CommentsPanel {
     post: Post,
     list: Option<Vec<CommentData>>,
+    error: Option<String>,
     hearts: HashSet<usize>,
     input: Entity<InputState>,
     _sub: gpui_kit::Subscription,
@@ -35,6 +36,9 @@ pub struct ReelsView {
     /// Animated position in `posts`; the column of reels slides to it.
     rail: Animated<f32>,
     loading: bool,
+    tried: bool,
+    /// Why the last load failed (offline, logged out…); cleared when a try starts.
+    error: Option<String>,
     /// The reel whose video was started (so it starts once per reel).
     started: Option<u64>,
     wheel: f32,
@@ -57,6 +61,8 @@ impl ReelsView {
             index: 0,
             rail: Animated::new(0., Spring::SMOOTH),
             loading: false,
+            tried: false,
+            error: None,
             started: None,
             wheel: 0.,
             last_step: Instant::now(),
@@ -74,12 +80,15 @@ impl ReelsView {
             return;
         }
         self.loading = true;
+        self.tried = true;
+        self.error = None;
         let data = cx.global::<Data>().0.clone();
         self._load = Some(cx.spawn(async move |this, cx| {
-            let posts = cx.background_spawn(async move { data.reels(more) }).await;
+            let (posts, err) = cx.background_spawn(async move { net::health::track(|| data.reels(more)) }).await;
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
                 v.loading = false;
+                v.error = err.filter(|_| posts.is_empty());
                 // Reels without a video can't play here.
                 let seen: HashSet<u64> = v.posts.iter().map(|p| p.id).collect();
                 v.posts.extend(posts.into_iter().filter(|p| p.video.is_some() && !seen.contains(&p.id)));
@@ -178,20 +187,25 @@ impl ReelsView {
                 }
             }
         });
-        let (data, p) = (cx.global::<Data>().0.clone(), post.clone());
-        let load = cx.spawn(async move |this, cx| {
-            let list = cx.background_spawn(async move { data.comments(&p) }).await;
+        let load = Self::comments_task(post.clone(), cx);
+        self.comments = Some(CommentsPanel { post, list: None, error: None, hearts: HashSet::new(), input, _sub: sub, _load: load });
+        cx.notify();
+    }
+
+    fn comments_task(p: Post, cx: &mut Context<Self>) -> Task<()> {
+        let data = cx.global::<Data>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let (list, err) = cx.background_spawn(async move { net::health::track(|| data.comments(&p)) }).await;
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
                 if let Some(c) = v.comments.as_mut() {
+                    c.error = err.filter(|_| list.is_empty());
                     c.list = Some(list);
                 }
                 cx.notify();
             })
             .ok();
-        });
-        self.comments = Some(CommentsPanel { post, list: None, hearts: HashSet::new(), input, _sub: sub, _load: load });
-        cx.notify();
+        })
     }
 
     fn post_comment(&mut self, text: String, cx: &mut Context<Self>) {
@@ -244,8 +258,23 @@ impl ReelsView {
         // Slides in from the right (smooth), like an overlay panel.
         let a = crate::widgets::enter(ElementId::NamedInteger("reel-c-in".into(), c.post.id), Spring::SMOOTH, window, cx);
         let rows: Vec<gpui_kit::AnyElement> = match &c.list {
-            None => vec![div().p_6().type_style(Type::Callout).text_color(t.text_secondary).child("Loading…").into_any_element()],
-            Some(l) if l.is_empty() => vec![div().p_6().type_style(Type::Callout).text_color(t.text_secondary).child("No comments yet.").into_any_element()],
+            None => vec![crate::widgets::slow_skeleton("reel-c-skel", window, cx, |cx| {
+                div().children((0..6).map(|_| comment_skeleton(cx))).into_any_element()
+            })],
+            Some(l) if l.is_empty() => vec![match c.error.clone() {
+                Some(why) => ui::error_state(
+                    why,
+                    crate::widgets::retry(cx, |this, cx| {
+                        let Some(c) = this.comments.as_mut() else { return };
+                        c.list = None;
+                        c.error = None;
+                        c._load = Self::comments_task(c.post.clone(), cx);
+                        cx.notify();
+                    }),
+                    cx,
+                ),
+                None => ui::empty_state("message-circle", "No comments yet", "Start the conversation.", None, cx),
+            }],
             Some(l) => l
                 .iter()
                 .enumerate()
@@ -316,7 +345,7 @@ impl ReelsView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(div().absolute().left(px(12.)).child(IconButton::new("reel-c-close", "x").side(22.).color(t.text).on_click(cx.listener(|this, _, _, cx| {
+                        .child(div().absolute().left(px(12.)).child(IconButton::new("reel-c-close", "x").side(22.).color(t.text).tooltip("Close").on_click(cx.listener(|this, _, _, cx| {
                             this.comments = None;
                             cx.notify();
                         }))))
@@ -341,7 +370,7 @@ impl ReelsView {
 impl Render for ReelsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
-        if self.posts.is_empty() && !self.loading {
+        if self.posts.is_empty() && !self.tried {
             self.load(false, cx);
         }
         if self.sheet.as_ref().is_some_and(|s| s.read(cx).is_closed()) {
@@ -364,7 +393,17 @@ impl Render for ReelsView {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.vol_drag = false));
         let Some(p) = self.posts.get(self.index).cloned() else {
-            return root.child(div().type_style(Type::Callout).text_color(t.text_secondary).child(if self.loading { "Loading reels…" } else { "No reels to show." })).into_any_element();
+            let h = ((window.viewport_size().height.as_f32() / ui::zoom::zoom()) - crate::shell::TITLE_H - 32.).clamp(320., 1100.);
+            let body = if self.loading || !self.tried {
+                crate::widgets::slow_skeleton("reels-skel", window, cx, |cx| {
+                    div().flex().justify_center().child(ui::skeleton(cx).w(px(h * 9. / 16.)).h(px(h)).rounded(radius::LG)).into_any_element()
+                })
+            } else if let Some(why) = self.error.clone() {
+                ui::error_state(why, crate::widgets::retry(cx, |this, cx| this.load(false, cx)), cx)
+            } else {
+                ui::empty_state("clapperboard", "No reels to show", "", None, cx)
+            };
+            return root.child(body).into_any_element();
         };
         if self.comments.is_none() && !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
@@ -412,7 +451,11 @@ impl Render for ReelsView {
                 .h(px(h))
                 .rounded(radius::MD)
                 .overflow_hidden()
-                .bg(gpui_kit::black());
+                .bg(gpui_kit::black())
+                .on_mouse_down(gpui_kit::MouseButton::Right, {
+                    let post = q.clone();
+                    move |e, _, cx| crate::ctxmenu::post_menu(cx, e.position, &post)
+                });
             card = match frame.clone().filter(|_| current) {
                 Some(img) => card.child(gpui_kit::img(gpui_kit::ImageSource::Render(img)).size_full().object_fit(gpui_kit::ObjectFit::Cover)),
                 None => card.child(photo(ElementId::NamedInteger("reel-still".into(), q.id), q.image_seed, w, h)),
@@ -470,14 +513,14 @@ impl Render for ReelsView {
             .flex_col()
             .items_center()
             .gap_4()
-            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-like", if liked { "heart-fill" } else { "heart" }).side(28.).color(if liked { t.heart } else { t.text }).on_click(move |_, _, cx| crate::data::set_liked(cx, &pl, !liked))).child(count(likes)))
-            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-comments", "message-circle").side(28.).color(t.text).on_click(cx.listener(|this, _, window, cx| this.open_comments(window, cx)))).child(count(p.comments)))
-            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-repost", "repeat-2").side(28.).color(if reposted { t.accent } else { t.text }).on_click(move |_, _, cx| crate::data::set_reposted(cx, &pr, !reposted))).child(count(p.reposts + reposted as u32)))
-            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-share", "send").side(28.).color(t.text).on_click(cx.listener(move |this, _, _, cx| {
+            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-like", if liked { "heart-fill" } else { "heart" }).side(28.).color(if liked { t.heart } else { t.text }).tooltip(if liked { "Unlike" } else { "Like" }).on_click(move |_, _, cx| crate::data::set_liked(cx, &pl, !liked))).child(count(likes)))
+            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-comments", "message-circle").side(28.).color(t.text).tooltip("Comment").on_click(cx.listener(|this, _, window, cx| this.open_comments(window, cx)))).child(count(p.comments)))
+            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-repost", "repeat-2").side(28.).color(if reposted { t.accent } else { t.text }).tooltip("Repost").on_click(move |_, _, cx| crate::data::set_reposted(cx, &pr, !reposted))).child(count(p.reposts + reposted as u32)))
+            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-share", "send").side(28.).color(t.text).tooltip("Share").on_click(cx.listener(move |this, _, _, cx| {
                 this.sheet = Some(cx.new(|cx| Sheet::new(SheetKind::Share(ps.clone()), cx)));
                 cx.notify();
             }))).child(count(p.shares)))
-            .child(IconButton::new("reel-save", if saved { "bookmark-fill" } else { "bookmark" }).side(28.).color(t.text).on_click(move |_, _, cx| crate::widgets::toggle_saved(cx, &psv)))
+            .child(IconButton::new("reel-save", if saved { "bookmark-fill" } else { "bookmark" }).side(28.).color(t.text).tooltip(if saved { "Remove from saved" } else { "Save" }).on_click(move |_, _, cx| crate::widgets::toggle_saved(cx, &psv)))
             // Volume: the speaker mutes; the bar beneath sets the level (drag or click).
             .child(
                 div()
@@ -485,7 +528,7 @@ impl Render for ReelsView {
                     .flex_col()
                     .items_center()
                     .gap_2()
-                    .child(IconButton::new("reel-mute", if volume == 0. { "volume-x" } else { "volume-2" }).side(24.).color(t.text).on_click(cx.listener(move |_, _, _, cx| {
+                    .child(IconButton::new("reel-mute", if volume == 0. { "volume-x" } else { "volume-2" }).side(24.).color(t.text).tooltip(if volume == 0. { "Unmute" } else { "Mute" }).on_click(cx.listener(move |_, _, _, cx| {
                         crate::media::toggle_mute(cx, &key);
                         cx.notify();
                     })))
@@ -562,12 +605,13 @@ pub struct ExploreView {
     posts: Vec<Post>,
     loading: bool,
     tried: bool,
+    error: Option<String>,
     _load: Option<Task<()>>,
 }
 
 impl ExploreView {
     pub fn new() -> Self {
-        Self { posts: Vec::new(), loading: false, tried: false, _load: None }
+        Self { posts: Vec::new(), loading: false, tried: false, error: None, _load: None }
     }
 
     fn load(&mut self, more: bool, cx: &mut Context<Self>) {
@@ -576,12 +620,14 @@ impl ExploreView {
         }
         self.loading = true;
         self.tried = true;
+        self.error = None;
         let data = cx.global::<Data>().0.clone();
         self._load = Some(cx.spawn(async move |this, cx| {
-            let posts = cx.background_spawn(async move { data.explore(more) }).await;
+            let (posts, err) = cx.background_spawn(async move { net::health::track(|| data.explore(more)) }).await;
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
                 v.loading = false;
+                v.error = err.filter(|_| posts.is_empty() && v.posts.is_empty());
                 let seen: std::collections::HashSet<u64> = v.posts.iter().map(|p| p.id).collect();
                 v.posts.extend(posts.into_iter().filter(|p| !seen.contains(&p.id)));
                 cx.notify();
@@ -597,8 +643,10 @@ impl Render for ExploreView {
         if !self.tried {
             self.load(false, cx);
         }
-        let grid_w = (window.viewport_size().width.as_f32() / ui::zoom::zoom() - crate::shell::SIDEBAR_W - 40.).clamp(300., 935.);
-        let tile_w = ((grid_w - 2.) / 3.).floor();
+        // Instagram's Explore: 4 columns of 3:4 tiles on wide windows (up to ~1480 px), 3 below.
+        let grid_w = (ui::zoom::viewport(window).width - crate::shell::SIDEBAR_W - 80.).clamp(300., 1480.);
+        let cols = if grid_w >= 1100. { 4 } else { 3 };
+        let tile_w = ((grid_w - (cols - 1) as f32) / cols as f32).floor();
         let tile_h = (tile_w * 4. / 3.).floor();
         let posts = self.posts.clone();
         div()
@@ -610,9 +658,16 @@ impl Render for ExploreView {
             .items_center()
             .child(div().w(px(grid_w)).pt(px(32.)).pb_4().type_style(Type::Title1).text_color(t.text).child("Explore"))
             .child(if posts.is_empty() {
-                div().py(px(48.)).type_style(Type::Callout).text_color(t.text_secondary).child(if self.loading { "Loading…" } else { "Nothing to explore right now." }).into_any_element()
+                if self.loading {
+                    crate::widgets::slow_skeleton("explore-skel", window, cx, |cx| crate::profile::grid_skeleton(tile_w, tile_h, cx))
+                } else if let Some(why) = self.error.clone() {
+                    ui::error_state(why, crate::widgets::retry(cx, |this, cx| this.load(false, cx)), cx)
+                } else {
+                    ui::empty_state("search", "Nothing to explore", "Check back in a bit.", None, cx)
+                }
             } else {
-                crate::profile::post_grid("explore", &posts, tile_w, tile_h, window, cx)
+                let grid = crate::profile::post_grid_cols("explore", &posts, cols, tile_w, tile_h, window, cx);
+                crate::widgets::fade_in("explore-grid", div().flex().justify_center().child(grid), window, cx)
             })
             .when(!posts.is_empty(), |d| {
                 d.child(
@@ -631,4 +686,16 @@ impl Render for ExploreView {
                 )
             })
     }
+}
+
+/// A comment row at its real size: avatar and two text lines.
+fn comment_skeleton(cx: &gpui_kit::App) -> gpui_kit::Div {
+    div()
+        .px_4()
+        .py_2()
+        .flex()
+        .flex_row()
+        .gap_3()
+        .child(ui::skeleton(cx).size(px(32.)).rounded(radius::FULL))
+        .child(div().flex().flex_col().gap(px(6.)).pt(px(4.)).child(ui::skeleton(cx).w(px(120.)).h(px(10.))).child(ui::skeleton(cx).w(px(190.)).h(px(10.))))
 }

@@ -426,6 +426,14 @@ impl DataSource for InstagramDataSource {
         true
     }
 
+    fn reconnect(&self) {
+        let _ = self.client.ping();
+    }
+
+    fn log_in(&self) {
+        self.client.net().show_login();
+    }
+
     fn activity(&self) -> Vec<ActivityItem> {
         let rows = self.client.activity().unwrap_or_else(|e| {
             eprintln!("[live] activity: {e}");
@@ -641,7 +649,8 @@ impl DataSource for InstagramDataSource {
             Vec::new()
         });
         let mut reg = self.reg.lock().unwrap();
-        rows.iter().map(|(u, text, audio)| (reg.user_ref(u), text.clone(), audio.clone())).filter(|(u, ..)| *u != 0).collect()
+        // Yours (user 0) included: Messages takes its song from here and shows the rest.
+        rows.iter().map(|(u, text, audio)| (reg.user_ref(u), text.clone(), audio.clone())).collect()
     }
 
     fn thread_for_user(&self, user: u64) -> Option<u64> {
@@ -795,11 +804,18 @@ impl DataSource for InstagramDataSource {
         let pk = self.user_pk_of(user).ok()?;
         let f = self.client.story_reel(&pk).map_err(|e| eprintln!("[live] story: {e}")).ok().filter(|f| !f.is_empty())?;
         let mut reg = self.reg.lock().unwrap();
-        for (i, p) in f.iter().enumerate() {
-            reg.frames.insert((user, i), (pk.clone(), p.clone()));
-        }
         let shown: Vec<&api::Post> = f.iter().filter(|p| p.image.is_some()).collect();
-        Some(Story { user, seen: false, segments: shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(), videos: shown.iter().map(|p| p.video_url.clone()).collect() })
+        // Keyed by the shown index: the viewer's segment numbers skip frames without an image.
+        for (i, p) in shown.iter().enumerate() {
+            reg.frames.insert((user, i), (pk.clone(), (*p).clone()));
+        }
+        Some(Story {
+            user,
+            seen: false,
+            segments: shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(),
+            videos: shown.iter().map(|p| p.video_url.clone()).collect(),
+            liked: shown.iter().map(|p| p.has_liked).collect(),
+        })
     }
 
     fn reels(&self, more: bool) -> Vec<Post> {
@@ -981,17 +997,22 @@ impl DataSource for InstagramDataSource {
                 // A user's reel id is their numeric id.
                 let user = reg.user_pk(&r.username, "", &r.avatar_url, &r.id);
                 // Without frames, show the avatar so the viewer still opens.
-                let (segments, videos) = match frames.get(&r.id).filter(|f| !f.is_empty()) {
+                let (segments, videos, liked) = match frames.get(&r.id).filter(|f| !f.is_empty()) {
                     Some(f) => {
-                        for (i, p) in f.iter().enumerate() {
-                            reg.frames.insert((user, i), (r.id.clone(), p.clone()));
-                        }
                         let shown: Vec<&api::Post> = f.iter().filter(|p| p.image.is_some()).collect();
-                        (shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(), shown.iter().map(|p| p.video_url.clone()).collect())
+                        // Keyed by the shown index: the viewer's segment numbers skip frames without an image.
+                        for (i, p) in shown.iter().enumerate() {
+                            reg.frames.insert((user, i), (r.id.clone(), (*p).clone()));
+                        }
+                        (
+                            shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(),
+                            shown.iter().map(|p| p.video_url.clone()).collect(),
+                            shown.iter().map(|p| p.has_liked).collect(),
+                        )
                     }
-                    None => (vec![reg.users[user as usize].avatar_seed], Vec::new()),
+                    None => (vec![reg.users[user as usize].avatar_seed], Vec::new(), Vec::new()),
                 };
-                Story { user, seen: r.seen, segments, videos }
+                Story { user, seen: r.seen, segments, videos, liked }
             })
             .collect()
     }

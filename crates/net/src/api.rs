@@ -397,11 +397,21 @@ impl Client {
 
     fn refresh_tokens(&self) -> Result<Tokens, String> {
         let r = recv(self.net.request(Method::Get, "/", None, &[("accept", "text/html")]))?;
-        let t = Tokens::parse(&r.body).ok_or_else(|| format!("home page had no session tokens (HTTP {}); signed out?", r.status))?;
+        let t = Tokens::parse(&r.body).ok_or_else(|| {
+            if (200..300).contains(&r.status) {
+                crate::health::signed_out();
+            }
+            format!("home page had no session tokens (HTTP {}); signed out?", r.status)
+        })?;
         *self.tokens.lock().unwrap() = Some(t.clone());
         // Instagram's deploys rotate doc ids; refresh them (cached per build) in the background.
         self.doc_ids.ensure(&t.revision(), t.page());
         Ok(t)
+    }
+
+    /// One cheap request (the home page) to see whether we're back online and signed in.
+    pub fn ping(&self) -> Result<(), String> {
+        self.refresh_tokens().map(|_| ())
     }
 
     /// One GraphQL operation. On an auth-looking failure the tokens are refreshed and it retries once.
@@ -553,7 +563,7 @@ impl Client {
         if !media_pk.bytes().all(|b| b.is_ascii_digit()) || !comment_pk.bytes().all(|b| b.is_ascii_digit()) || comment_pk.is_empty() {
             return Err("bad media or comment id".into());
         }
-        let r = self.net.api_get(&format!("/api/v1/media/{media_pk}/comments/{comment_pk}/child_comments/")).recv().map_err(|_| "network thread is gone".to_owned())??;
+        let r = recv(self.net.api_get(&format!("/api/v1/media/{media_pk}/comments/{comment_pk}/child_comments/")))?;
         if r.status != 200 {
             return Err(format!("replies: HTTP {}", r.status));
         }
@@ -1108,7 +1118,11 @@ impl Client {
 }
 
 fn recv(rx: std::sync::mpsc::Receiver<Result<crate::Response, String>>) -> Result<crate::Response, String> {
-    rx.recv().map_err(|_| "network thread is gone".to_owned())?
+    let r = rx.recv().map_err(|_| "network thread is gone".to_owned())?;
+    if let Ok(r) = &r {
+        crate::health::note(r.status, &r.body);
+    }
+    r
 }
 
 fn edges(conn: &Value) -> impl Iterator<Item = &Value> {
@@ -1443,6 +1457,13 @@ pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
     let items = edges(conn)
         .filter_map(|n| {
             let t = &n["as_ig_direct_thread"];
+            let me = s(&t["viewer"]["interop_messaging_user_fbid"]);
+            let receipts = t["slide_read_receipts"].as_array().cloned().unwrap_or_default();
+            let last_message = parse_messages(t).into_iter().filter(|m| !m.log).max_by_key(|m| m.timestamp_ms);
+            // `marked_as_unread` is only the manual "Mark as unread" flag; real unread is a message from
+            // someone else newer than your own read watermark. No receipt of yours = treat as read.
+            let my_wm = receipts.iter().find(|r| s(&r["participant_fbid"]) == me).and_then(|r| num(&r["watermark_timestamp_ms"]));
+            let unseen = matches!((&last_message, my_wm), (Some(m), Some(wm)) if m.sender_fbid != me && m.timestamp_ms > wm);
             Some(InboxThread {
                 id: n["id"].as_str()?.to_owned(),
                 thread_key: s(&t["thread_key"]),
@@ -1451,18 +1472,15 @@ pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
                 avatar_urls: t["users"].as_array().into_iter().flatten().map(|u| s(&u["profile_pic_url"])).collect(),
                 user_ids: t["users"].as_array().into_iter().flatten().map(|u| s(&u["id"])).collect(),
                 last_activity_ms: t["last_activity_timestamp_ms"].as_str().and_then(|x| x.parse().ok()).or(t["last_activity_timestamp_ms"].as_i64()).unwrap_or(0),
-                unread: t["marked_as_unread"].as_bool().unwrap_or(false),
+                unread: unseen || t["marked_as_unread"].as_bool().unwrap_or(false),
                 muted: t["is_muted"].as_bool().unwrap_or(false),
                 viewer_fbid: s(&t["viewer"]["interop_messaging_user_fbid"]),
-                last_message: parse_messages(t).into_iter().filter(|m| !m.log).max_by_key(|m| m.timestamp_ms),
+                last_message,
                 is_group: t["is_group"].as_bool().unwrap_or(false),
                 pinned: t["is_pin"].as_bool().unwrap_or(false),
                 seen_by_others_ms: {
-                    let me = s(&t["viewer"]["interop_messaging_user_fbid"]);
-                    t["slide_read_receipts"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
+                    receipts
+                        .iter()
                         .filter(|r| s(&r["participant_fbid"]) != me)
                         .filter_map(|r| num(&r["watermark_timestamp_ms"]))
                         .max()

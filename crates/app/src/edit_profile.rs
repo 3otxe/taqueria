@@ -45,7 +45,7 @@ impl EditProfile {
             })
             .ok();
         });
-        let mut appear = Animated::fade(0., Spring::SMOOTH);
+        let mut appear = Animated::fade(0., Spring::QUICK);
         appear.animate_to(1.);
         Self { form: None, name, username, bio, website, saving: false, closed: false, appear, closing: false, _load: load }
     }
@@ -151,13 +151,13 @@ impl Render for EditProfile {
                             .child(
                                 Pressable::new("edit-save")
                                     .radius(radius::LG)
-                                    .fill(t.accent)
+                                    .fill(t.accent_fill)
                                     .h(px(38.))
                                     .px_4()
                                     .flex()
                                     .items_center()
                                     .when(!loading, |d| d.on_click(cx.listener(|this, _, _, cx| this.save(cx))))
-                                    .child(div().type_style(Type::BodyStrong).text_color(t.on_accent).child(if self.saving { "Saving…" } else if loading { "Loading…" } else { "Save" })),
+                                    .child(div().type_style(Type::BodyStrong).text_color(t.on_accent_fill).child(if self.saving { "Saving…" } else if loading { "Loading…" } else { "Save" })),
                             ),
                     ),
             )

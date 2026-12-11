@@ -9,11 +9,13 @@
 /// The name people see: window title, tray, notifications. Internal names stay Lumen.
 pub const APP_NAME: &str = "taqueria";
 
+pub mod accent;
 pub mod api;
 pub mod capture;
 pub mod cdn;
 pub mod docids;
 pub mod emoji;
+pub mod health;
 pub mod media;
 mod host;
 pub mod session;

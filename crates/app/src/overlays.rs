@@ -140,7 +140,8 @@ pub struct StoryViewer {
     down_at: Option<Instant>,
     /// Fractional user index the row of cards is centred on.
     rail: Animated<f32>,
-    liked: Vec<bool>,
+    /// Per story, per segment; seeded from Instagram's `has_liked`.
+    liked: Vec<Vec<bool>>,
     closing: bool,
     closed: bool,
     paused: bool,
@@ -160,7 +161,7 @@ impl StoryViewer {
         window.focus(&focus, cx);
         let mut frame = Animated::new(ev.origin, Spring::SMOOTH);
         frame.animate_to(Self::target_in(None, window));
-        let mut scrim = Animated::fade(0.0, Spring::SMOOTH);
+        let mut scrim = Animated::fade(0.0, Spring::QUICK);
         scrim.animate_to(1.0);
         let reply = cx.new(|cx| InputState::new(window, cx));
         let sub = cx.subscribe_in(&reply, window, |this: &mut Self, input, ev: &InputEvent, window, cx| {
@@ -173,7 +174,7 @@ impl StoryViewer {
             cx.notify();
         });
         Self {
-            liked: vec![false; ev.stories.len()],
+            liked: ev.stories.iter().map(|s| (0..s.segments.len()).map(|i| s.liked.get(i).copied().unwrap_or(false)).collect()).collect(),
             rail: Animated::new(ev.index as f32, RAIL),
             stories: ev.stories,
             index: ev.index,
@@ -255,17 +256,20 @@ impl StoryViewer {
 
     /// Like or unlike the frame on screen; undone if Instagram refuses.
     fn toggle_story_like(&mut self, cx: &mut Context<Self>) {
-        let ix = self.index;
-        let on = !self.liked[ix];
-        self.liked[ix] = on;
+        let (ix, segment) = (self.index, self.segment);
+        let Some(slot) = self.liked.get_mut(ix).and_then(|l| l.get_mut(segment)) else { return };
+        let on = !*slot;
+        *slot = on;
         let Some(story) = self.stories.get(ix).cloned() else { return };
-        let (segment, data) = (self.segment, cx.global::<crate::data::Data>().0.clone());
+        let data = cx.global::<crate::data::Data>().0.clone();
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { data.set_story_like(&story, segment, on) }).await;
             if let Err(e) = result {
                 eprintln!("[action] story like: {e}");
                 this.update(cx, |v, cx| {
-                    v.liked[ix] = !on;
+                    if let Some(s) = v.liked.get_mut(ix).and_then(|l| l.get_mut(segment)) {
+                        *s = !on;
+                    }
                     crate::shell::toast(cx, "Couldn't like story", "Try again in a moment.", 3);
                     cx.notify();
                 })
@@ -543,7 +547,7 @@ impl Render for StoryViewer {
         let u = user(cx, story.user).clone();
         let seed = story.segments[self.segment];
         let segs = story.segments.len();
-        let liked = self.liked[self.index];
+        let liked = self.liked.get(self.index).and_then(|l| l.get(self.segment)).copied().unwrap_or(false);
         // Generate once at the final size; the zoom just scales that texture.
         let key = ImageKey::new(seed, target.size.width.as_f32(), target.size.height.as_f32(), window.scale_factor());
         let image = images::get(key, cx);
@@ -784,19 +788,6 @@ impl Render for StoryViewer {
                         }, |_, _, _, _| {})
                         .size_full()
                     }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(TITLE_H + 16.))
-                    .left(px(20.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .opacity(fade)
-                    .child(icon("aperture", 24., white))
-                    .child(div().type_style(Type::Title2).text_color(white).child(net::APP_NAME)),
             )
             .children(previews)
             .child(

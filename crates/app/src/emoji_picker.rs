@@ -7,7 +7,11 @@ use std::{
     sync::Arc,
 };
 
-use gpui_kit::{AnyElement, App, ElementId, Global, InteractiveElement, IntoElement, ParentElement, RenderImage, StatefulInteractiveElement, Styled, Window, div};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, ElementId, Entity, Global, InteractiveElement, IntoElement, ParentElement, RenderImage, ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window,
+    base::input::{Input, InputEvent, InputState},
+    div,
+};
 use ui::{Type, TypeExt, px, radius, theme};
 
 /// Emoji drawn by Windows (GPUI can't draw color font glyphs). One worker thread renders them in
@@ -114,48 +118,371 @@ fn categories() -> Vec<(&'static str, Vec<char>)> {
     ]
 }
 
-/// A 320 × 300 panel: category chips, then every emoji in a scrolling grid. `on_pick` gets the emoji.
-pub fn picker(id: &'static str, on_pick: impl Fn(char, &mut Window, &mut App) + 'static, cx: &mut App) -> gpui_kit::Stateful<gpui_kit::Div> {
+/// Search keywords per emoji: `chars|words` lines (every char on the line shares the words). The
+/// category name is always searchable too; emoji without a line are found by category only.
+const NAMES: &str = "\
+😀😃😄😁|grinning smile happy face
+😆😅|laugh grin sweat happy
+🤣😂|joy laugh lol tears funny
+😊😇|blush smile angel innocent
+🙂🙃|smile upside down slight
+😉😌|wink relieved calm
+😍🥰😘😗😙😚|love heart eyes kiss adore
+😋😛😜🤪😝|yum tongue silly crazy playful
+🤑|money rich face
+🤗|hug hugging
+🤔🤨🧐|think thinking hmm skeptical curious
+🤐🤫|zip quiet shush secret
+😐😑😶|neutral blank expressionless
+😏|smirk
+😒🙄|unamused eye roll bored
+😬|grimace awkward
+🤥|lying pinocchio
+😔😪😴|sad sleepy tired sleep
+🤤|drool
+😷🤒🤕🤢🤮🤧|sick ill mask fever hurt nausea vomit sneeze
+🥵🥶|hot cold sweat freezing
+🥴😵🤯|dizzy woozy mind blown
+🤠|cowboy hat
+🥳|party celebrate
+😎🤓|cool sunglasses nerd glasses
+😕😟🙁😮😯😲😳|confused worried frown surprised shocked wow flushed
+🥺|pleading puppy eyes please
+😦😧😨😰😥😢😭|fear scared anxious cry sad tears sob
+😱|scream scared
+😖😣😞😓😩😫🥱|upset tired frustrated yawn
+😤😠😡🤬|angry mad rage pout swear
+😈👿|devil evil imp
+💀|skull dead death
+👻|ghost
+👽|alien
+🤖|robot
+💩|poop
+🤡|clown
+👹👺|ogre goblin monster
+🫠|melting
+🫡|salute
+🥹|touched grateful
+👋🤚|wave hello hi bye hand
+✋🖐|stop hand high five
+👌🤌🤏|ok perfect pinch
+✌🤞🤟🤘🤙|peace victory crossed fingers rock call
+👈👉👆👇☝|point finger
+👍|thumbs up like yes good
+👎|thumbs down dislike no bad
+✊👊🤛🤜|fist punch bump
+👏🙌|clap applause hooray hands
+🙏|pray please thanks thank you
+🤝|handshake deal
+💪|muscle strong flex
+💅|nails polish
+👀|eyes look
+👁|eye
+👅👄|tongue mouth lips
+🧠|brain
+👶🧒👦👧|baby child kid boy girl
+👨👩🧑|man woman person
+🧓👴👵|old elder grandma grandpa
+🤷🤦|shrug facepalm
+🙋🙇|raise hand bow
+💃🕺|dance dancing
+🤰|pregnant
+👸🤴|prince princess royal
+🎅🤶|santa claus christmas
+🧙🧚🧛🧜🧝🧞🧟|wizard fairy vampire mermaid elf genie zombie fantasy
+❤|red heart love
+🧡|orange heart
+💛|yellow heart
+💚|green heart
+💙|blue heart
+💜|purple heart
+🖤|black heart
+🤍|white heart
+🤎|brown heart
+💔|broken heart sad
+💕💞💓💗💖💘💝|hearts love sparkling pink
+💋💌|kiss love letter
+💯|hundred perfect score
+💢|anger
+💥|boom collision bang
+💫✨|sparkles stars dizzy magic
+💦💧|sweat water drops
+💨|dash wind
+💬💭|speech bubble comment thought
+💤|zzz sleep
+🐶🐕🐩|dog puppy
+🐱🐈|cat kitten
+🐭🐁🐹|mouse hamster
+🐰🐇|rabbit bunny
+🦊|fox
+🐻🐼🐨|bear panda koala
+🐯🦁|tiger lion
+🐮🐄|cow
+🐷🐖|pig
+🐸|frog
+🐵🙈🙉🙊🐒|monkey
+🐔🐣🐤🐥🐓|chicken chick bird
+🐧🐦|penguin bird
+🦅🦆🦉🦢|eagle duck owl swan bird
+🦇|bat
+🐺|wolf
+🐴🦄|horse unicorn
+🐝🐛🦋🐌🐞|bee bug butterfly snail ladybug insect
+🐢🐍🦎|turtle snake lizard
+🐙🦑🦀🦞🦐|octopus squid crab lobster shrimp
+🐠🐟🐡🐬🐳🐋🦈|fish dolphin whale shark ocean
+🐘🦒🦓🦘|elephant giraffe zebra kangaroo
+🌹🌺🌻🌼🌷💐🌸|flower rose bouquet blossom
+🌲🌳🌴🌵🍀🍁🍂🍃🌿|tree plant leaf nature clover
+🍎🍏|apple fruit
+🍊🍋🍌🍉🍇🍓🍒🍑🍍🥭🥝|fruit orange lemon banana watermelon grapes strawberry cherry peach pineapple mango kiwi
+🍅🥑🥕🌽🥔🍆|vegetable tomato avocado carrot corn potato eggplant
+🍞🥐🥖🥞🧇|bread croissant baguette pancake waffle breakfast
+🧀|cheese
+🍔🍟🌭🍕|burger fries hot dog pizza fast food
+🌮🌯|taco burrito
+🍗🍖🥓🥩|chicken meat bacon steak
+🍳|egg cooking
+🍣🍱🍜🍝🍛🍚🍙|sushi ramen pasta noodles rice curry
+🍦🍧🍨🍩🍪🎂🍰🧁🍫🍬🍭🍮🍯|dessert sweet ice cream donut cookie cake cupcake chocolate candy lollipop pudding honey
+☕🍵|coffee tea hot drink
+🍺🍻🍷🍸🍹🥂🍾|beer wine cocktail champagne cheers drink alcohol
+🥤🧃🧋|soda juice boba
+⚽🏀🏈⚾🎾🏐🏉🎱🏓🏸|ball sport soccer football basketball baseball tennis volleyball
+🥊🥋|boxing karate
+⛳🏌|golf
+🏆🏅🥇🥈🥉|trophy medal winner first place
+🎮🕹|game controller video game
+🎲🎯🎰🧩|dice dart slot puzzle
+🎸🎹🎺🎻🥁🎷🎤🎧🎼🎵🎶|music guitar piano trumpet violin drum sax mic headphones note song
+🎬🎥📷📸|movie camera film photo
+🎨|art palette paint
+🎃|halloween pumpkin
+🎄|christmas tree
+🎆🎇🧨|fireworks
+🎈🎉🎊🎁🎀|party balloon confetti gift present birthday
+🌍🌎🌏🌐|world earth globe
+🏠🏡🏢🏰|house home building castle
+⛪🕌|church mosque
+🚗🚕🚙🚌🏎|car taxi bus race
+🚓🚔🚨|police siren
+🚑🚒|ambulance fire truck
+🚲🛵🏍|bike scooter motorcycle
+✈🛫🛬|airplane plane flight travel
+🚀🛸|rocket ufo space
+🚂🚆🚄|train
+⛵🚤🚢|boat ship sailboat
+⚓|anchor
+🌙🌛🌜🌚🌝🌞|moon sun face
+🌑🌒🌓🌔🌕🌖🌗🌘|moon phase
+☀🌤⛅|sun sunny weather
+☁🌧⛈🌩🌨|cloud rain storm thunder snow weather
+⚡|lightning bolt electric
+❄☃⛄|snow snowman cold winter
+🔥|fire hot lit flame
+🌈|rainbow
+☔🌂|umbrella rain
+🌊|wave ocean sea
+⭐🌟🌠|star shooting
+⏰⏱⏲⌚⌛⏳🕰|clock time alarm watch hourglass
+📱📲☎📞|phone mobile call
+💻🖥⌨🖱|computer laptop keyboard mouse
+🔋🔌|battery plug power
+💡🔦🕯|light bulb idea flashlight candle
+📷📹|camera video
+📺📻|tv radio
+🔍🔎|search magnifier zoom
+🔒🔓🔐🔑🗝|lock key unlock security
+🔔🔕|bell notification mute
+📚📖📕📗📘📙📓📒|book books read
+📝✏✒🖊🖋|pencil pen write note
+📌📍📎|pin pushpin paperclip
+✂|scissors cut
+📦📫📪📬|package mail box
+✉📧📨📩|email envelope mail message
+💰💵💴💶💷💸💳|money cash dollar credit card pay
+💎💍|diamond gem ring
+👑|crown king queen
+👓🕶|glasses sunglasses
+👔👕👖👗👘|clothes shirt pants dress
+👟👠👡👢|shoes sneakers heels boots
+👜👛🎒|bag purse backpack
+🎩🧢🎓|hat cap graduation
+🔨🛠🔧⚙|tool hammer wrench gear settings
+💊💉🩸🩹|medicine pill syringe blood bandage
+🧪🔬🔭|science lab microscope telescope
+🚪🛏🛋🚽🚿🛁|door bed couch toilet shower bath
+🧹🧺🧼|clean broom laundry soap
+🛒|cart shopping
+💣|bomb
+🔫|gun
+⚠🚫⛔|warning forbidden no stop
+✅☑✔|check done yes correct
+❌❎|cross no wrong
+❓❔|question
+❗❕‼⁉|exclamation important
+➕➖➗✖|plus minus divide multiply math
+♻|recycle
+🔴🟠🟡🟢🔵🟣⚫⚪🟤|circle color dot
+🟥🟧🟨🟩🟦🟪⬛⬜🟫|square color
+⬆↗➡↘⬇↙⬅↖|arrow direction
+🔃🔄🔁🔂🔀|repeat loop refresh shuffle
+▶⏩⏸⏹⏺|play pause stop record
+🔊🔉🔈🔇|volume sound speaker mute
+🏁🚩🎌🏴🏳|flag
+♀♂⚧|gender female male
+©®™|copyright trademark
+🆕🆒🆓🆗🆘🔝🔜|new cool free ok sos top soon
+🔞|adult 18
+🏧|atm
+🔱|trident
+🔰|beginner
+";
+
+fn names() -> &'static HashMap<char, &'static str> {
+    static N: std::sync::OnceLock<HashMap<char, &'static str>> = std::sync::OnceLock::new();
+    N.get_or_init(|| {
+        let mut m = HashMap::new();
+        for line in NAMES.lines() {
+            let Some((chars, words)) = line.split_once('|') else { continue };
+            for c in chars.chars().filter(|c| *c != '\u{FE0F}' && *c != '\u{200D}') {
+                m.entry(c).or_insert(words);
+            }
+        }
+        m
+    })
+}
+
+/// Every emoji whose keywords or category contain all the query words (everything when empty).
+fn visible(q: &str) -> Vec<(&'static str, Vec<char>)> {
+    let words: Vec<&str> = q.split_whitespace().collect();
+    if words.is_empty() {
+        return categories();
+    }
+    let names = names();
+    let hits: Vec<char> = categories()
+        .into_iter()
+        .flat_map(|(cat, list)| {
+            let words = &words;
+            list.into_iter().filter(move |c| {
+                let hay = format!("{} {}", names.get(c).copied().unwrap_or(""), cat.to_lowercase());
+                words.iter().all(|w| hay.contains(w))
+            })
+        })
+        .collect();
+    vec![("Results", hits)]
+}
+
+const COLS: usize = 9;
+
+struct PickerState {
+    input: Entity<InputState>,
+    /// Arrow-key cursor into the visible emoji; only drawn once the keyboard is used.
+    sel: usize,
+    nav: bool,
+    scroll: ScrollHandle,
+    _sub: Subscription,
+}
+
+/// A 340 × 320 panel: search box, category tabs, then a scrolling emoji grid. State lives as long as
+/// the panel keeps being drawn, so it opens fresh and focused. `on_pick` gets the emoji.
+pub fn picker(id: &'static str, on_pick: impl Fn(char, &mut Window, &mut App) + 'static, window: &mut Window, cx: &mut App) -> gpui_kit::Stateful<gpui_kit::Div> {
     let t = theme(cx).clone();
     let on_pick = Rc::new(on_pick);
-    let scroll = gpui_kit::ScrollHandle::new();
-    let cats = categories();
+    let st = window.use_keyed_state(ElementId::Name(format!("{id}-state").into()), cx, |window, cx| {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search emoji"));
+        input.update(cx, |i, cx| i.focus(window, cx));
+        let _sub = cx.subscribe(&input, |s: &mut PickerState, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                s.sel = 0;
+                s.nav = false;
+                s.scroll.set_offset(Default::default());
+                cx.notify();
+            }
+        });
+        PickerState { input, sel: 0, nav: false, scroll: ScrollHandle::new(), _sub }
+    });
+    let (input, sel, nav, scroll) = {
+        let s = st.read(cx);
+        (s.input.clone(), s.sel, s.nav, s.scroll.clone())
+    };
+    let query = input.read(cx).value().trim().to_lowercase();
+    let searching = !query.is_empty();
+    let cats = visible(&query);
+    let flat: Rc<Vec<char>> = Rc::new(cats.iter().flat_map(|(_, l)| l.iter().copied()).collect());
+    // Child index of each heading / emoji in the grid, for tabs and keyboard reveal.
+    let (mut heads, mut item_child) = (Vec::new(), Vec::new());
     let mut body = div().id(ElementId::Name(format!("{id}-grid").into())).flex_1().min_h_0().w_full().flex().flex_col().overflow_y_scroll().track_scroll(&scroll).px_2().pb_2();
+    let (mut child, mut n) = (0usize, 0usize);
     for (ci, (name, list)) in cats.iter().enumerate() {
-        body = body.child(div().id(ElementId::NamedInteger(format!("{id}-cat").into(), ci as u64)).pt_2().pb_1().px_1().type_style(Type::Caption).text_color(t.text_secondary).child(*name)).child(
-            div().w_full().flex().flex_row().flex_wrap().children(list.iter().enumerate().map(|(i, e)| {
-                let (e, f) = (*e, on_pick.clone());
-                let glyph = emoji_image(e, 26., cx);
-                div()
-                    .id(ElementId::NamedInteger(format!("{id}-{ci}").into(), i as u64))
-                    .size(px(36.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(radius::MD)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(gpui_kit::hsla(0., 0., 0.5, 0.15)))
-                    .on_click(move |_, window, cx| f(e, window, cx))
-                    .child(glyph)
-            })),
-        );
+        if !searching {
+            heads.push(child);
+            child += 1;
+            body = body.child(div().id(ElementId::NamedInteger(format!("{id}-cat").into(), ci as u64)).flex_shrink_0().pt_2().pb_1().px_1().type_style(Type::Caption).text_color(t.text_secondary).child(*name));
+        }
+        for row in list.chunks(COLS) {
+            let cells: Vec<AnyElement> = row
+                .iter()
+                .map(|e| {
+                    let (e, f, i) = (*e, on_pick.clone(), n);
+                    n += 1;
+                    item_child.push(child);
+                    let hl = (nav || searching) && i == sel;
+                    div()
+                        .id(ElementId::NamedInteger(format!("{id}-e").into(), i as u64))
+                        .size(px(36.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(radius::MD)
+                        .cursor_pointer()
+                        .bg(gpui_kit::hsla(0., 0., 0.5, if hl { 0.15 } else { 0. }))
+                        .hover(|s| s.bg(gpui_kit::hsla(0., 0., 0.5, 0.15)))
+                        .on_click(move |_, window, cx| f(e, window, cx))
+                        .child(emoji_image(e, 26., cx))
+                        .into_any_element()
+                })
+                .collect();
+            child += 1;
+            body = body.child(div().flex_shrink_0().flex().flex_row().children(cells));
+        }
     }
-    let tabs = div().flex().flex_row().px_2().pt_2().gap_1().children(cats.iter().enumerate().map(|(ci, (_, list))| {
-        let scroll = scroll.clone();
-        let glyph = emoji_image(list[0], 20., cx);
-        div()
-            .id(ElementId::NamedInteger(format!("{id}-tab").into(), ci as u64))
-            .size(px(32.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(radius::MD)
-            .cursor_pointer()
-            .hover(|s| s.bg(gpui_kit::hsla(0., 0., 0.5, 0.15)))
-            // Jump to the category: each heading is child 2*ci of the grid.
-            .on_click(move |_, _, _| scroll.scroll_to_item(ci * 2))
-            .child(glyph)
-    }));
+    if flat.is_empty() {
+        body = body.child(div().pt_6().flex().justify_center().type_style(Type::Callout).text_color(t.text_secondary).child("No emoji found"));
+    }
+    let search_box = div()
+        .mx_2()
+        .mt_2()
+        .h(px(34.))
+        .px_3()
+        .flex_shrink_0()
+        .rounded(radius::FULL)
+        .bg(t.surface2)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .type_style(Type::Body)
+        .text_color(t.text)
+        .child(ui::icon("search", 16., t.text_secondary))
+        .child(div().flex_1().min_w_0().child(Input::new(&input)));
+    let tabs = (!searching).then(|| {
+        div().flex_shrink_0().flex().flex_row().px_2().pt_1().gap_1().children(cats.iter().enumerate().map(|(ci, (_, list))| {
+            let (scroll, at) = (scroll.clone(), heads[ci]);
+            div()
+                .id(ElementId::NamedInteger(format!("{id}-tab").into(), ci as u64))
+                .size(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(radius::MD)
+                .cursor_pointer()
+                .hover(|s| s.bg(gpui_kit::hsla(0., 0., 0.5, 0.15)))
+                .on_click(move |_, _, _| scroll.scroll_to_top_of_item(at))
+                .child(emoji_image(list[0], 20., cx))
+        }))
+    });
+    let item_child = Rc::new(item_child);
     div()
         .id(id)
         .w(px(340.))
@@ -166,7 +493,45 @@ pub fn picker(id: &'static str, on_pick: impl Fn(char, &mut Window, &mut App) + 
         .flex()
         .flex_col()
         .occlude()
-        .child(tabs)
+        .capture_key_down(move |e, window, cx| {
+            let k = &e.keystroke;
+            if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+                return;
+            }
+            match k.key.as_str() {
+                // First Esc clears the search; with nothing to clear it falls through and closes.
+                "escape" if searching => {
+                    input.update(cx, |i, cx| i.set_value("", window, cx));
+                    cx.stop_propagation();
+                }
+                // Left/Right belong to the search caret once something is typed.
+                key @ ("left" | "right" | "up" | "down") if !flat.is_empty() && !(matches!(key, "left" | "right") && !input.read(cx).value().is_empty()) => {
+                    let last = flat.len() - 1;
+                    let to = match key {
+                        "left" => sel.saturating_sub(1),
+                        "right" => (sel + 1).min(last),
+                        "up" => sel.saturating_sub(COLS),
+                        _ => (sel + COLS).min(last),
+                    };
+                    st.update(cx, |s, cx| {
+                        s.sel = to;
+                        s.nav = true;
+                        s.scroll.scroll_to_item(item_child[to]);
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }
+                "enter" => {
+                    if let Some(&c) = flat.get(sel) {
+                        on_pick(c, window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+        })
+        .child(search_box)
+        .children(tabs)
         .child(body)
 }
 

@@ -330,8 +330,12 @@ pub fn hold(cx: &mut App, key: &str, on: bool) {
 pub fn run_autoplay(cx: &mut App) {
     let a = cx.default_global::<Autoplay>();
     let seen = std::mem::take(&mut a.seen);
-    a.held.retain(|k| seen.iter().any(|s| &s.key == k && s.shown > 0.0));
-    a.asked.retain(|k| seen.iter().any(|s| &s.key == k && s.shown > 0.0));
+    // A frame where no feed video was drawn (list items not repainted) says nothing about what scrolled
+    // away; clearing holds then would restart a video the person paused.
+    if !seen.is_empty() {
+        a.held.retain(|k| seen.iter().any(|s| &s.key == k && s.shown > 0.0));
+        a.asked.retain(|k| seen.iter().any(|s| &s.key == k && s.shown > 0.0));
+    }
     let held = a.held.clone();
     let feed_keys = a.feed_keys.clone();
     let now = cx.try_global::<Media>().and_then(|m| m.now.as_ref()).map(|n| (n.key.clone(), n.player.is_playing(), n.player.ended()));

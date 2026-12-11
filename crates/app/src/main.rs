@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
+mod ctxmenu;
 mod data;
 mod edit_profile;
 mod emoji_picker;
@@ -65,6 +66,9 @@ fn start_live() -> live::InstagramDataSource {
             return net::watch::poke_all();
         }
         eprintln!("[net] {event:?}");
+        if let net::Event::LoggedIn { .. } = event {
+            net::health::logged_in();
+        }
         // No session yet: Instagram's own login page, once.
         if event == (net::Event::Ready { user_id: None }) {
             match NET.get() {
@@ -118,6 +122,54 @@ fn start_tray(cx: &mut gpui_kit::App) {
     .detach();
 }
 
+/// Re-read Windows' app mode and accent and rebuild the theme from the saved choices.
+pub fn apply_appearance(cx: &mut App) {
+    let mut a = *cx.global::<ui::Appearance>();
+    a.system_dark = net::accent::system_dark();
+    a.windows_accent = net::accent::windows_accent().unwrap_or(a.windows_accent);
+    set_appearance(a, cx);
+}
+
+pub fn set_appearance(a: ui::Appearance, cx: &mut App) {
+    cx.set_global(a);
+    cx.set_global(a.theme());
+    net::tray::set_dark_frame(a.mode() == ui::Mode::Dark);
+    cx.refresh_windows();
+}
+
+/// Windows tells us on a worker thread when its mode or accent changes: flag it and wake a task
+/// on the main thread that rebuilds the theme.
+fn watch_system(cx: &mut App) {
+    #[derive(Default)]
+    struct Flag {
+        dirty: bool,
+        waker: Option<std::task::Waker>,
+    }
+    let flag: Arc<std::sync::Mutex<Flag>> = Arc::default();
+    let f = flag.clone();
+    net::accent::watch(move || {
+        let mut f = f.lock().unwrap();
+        f.dirty = true;
+        if let Some(w) = f.waker.take() {
+            w.wake();
+        }
+    });
+    cx.spawn(async move |cx| loop {
+        std::future::poll_fn(|c| {
+            let mut f = flag.lock().unwrap();
+            if std::mem::take(&mut f.dirty) {
+                std::task::Poll::Ready(())
+            } else {
+                f.waker = Some(c.waker().clone());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        cx.update(apply_appearance);
+    })
+    .detach();
+}
+
 fn main() {
     let started = std::time::Instant::now();
     gpui_kit::application().with_assets(Assets).run(move |cx: &mut App| {
@@ -126,7 +178,10 @@ fn main() {
         gpui_kit::base::Theme::global_mut(cx).cursor_blink = gpui_kit::base::input::CursorBlink::blinking(std::time::Duration::from_millis(530));
         ui::assets::register_fonts(cx);
         ui::assets::load_emoji(cx);
-        cx.set_global(ui::Theme::dark());
+        ui::theme::self_check();
+        cx.set_global(ui::Appearance { pref: settings::theme_pref(), accent: settings::accent(), system_dark: net::accent::system_dark(), windows_accent: net::accent::windows_accent().unwrap_or(0x0095f6) });
+        cx.set_global(cx.global::<ui::Appearance>().theme());
+        watch_system(cx);
         let source: Arc<dyn crate::data::DataSource> = if live_mode() { Arc::new(start_live()) } else { Arc::new(MockDataSource) };
         cx.set_global(Users(Arc::new(source.users())));
         cx.set_global(crate::data::Overrides::default());
@@ -153,6 +208,21 @@ fn main() {
             KeyBinding::new("n", shell::OpenNotifications, Some("Lumen && !Input")),
             KeyBinding::new("shift-?", shell::ShowShortcuts, Some("Lumen && !Input")),
             KeyBinding::new("f1", shell::ShowShortcuts, None),
+            KeyBinding::new("ctrl-r", shell::RefreshFeed, None),
+            KeyBinding::new("f5", shell::RefreshFeed, None),
+            // Feed / profile grid / post dialog navigation (the shell routes them; unhandled ones fall through).
+            KeyBinding::new("j", shell::NavNext, Some("Lumen && !Input")),
+            KeyBinding::new("k", shell::NavPrev, Some("Lumen && !Input")),
+            KeyBinding::new("up", shell::NavUp, Some("Lumen && !Input && !Button && !CtxMenu")),
+            KeyBinding::new("down", shell::NavDown, Some("Lumen && !Input && !Button && !CtxMenu")),
+            KeyBinding::new("left", shell::NavLeft, Some("Lumen && !Input && !Button && !CtxMenu")),
+            KeyBinding::new("right", shell::NavRight, Some("Lumen && !Input && !Button && !CtxMenu")),
+            KeyBinding::new("l", shell::NavLike, Some("Lumen && !Input")),
+            KeyBinding::new("s", shell::NavSave, Some("Lumen && !Input")),
+            KeyBinding::new("c", shell::NavOpen, Some("Lumen && !Input")),
+            KeyBinding::new("enter", shell::NavOpen, Some("Lumen && !Input && !Button && !CtxMenu")),
+            KeyBinding::new("m", shell::NavMute, Some("Lumen && !Input")),
+            KeyBinding::new("space", shell::NavPlay, Some("Lumen && !Input && !Button && !CtxMenu")),
         ]);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);

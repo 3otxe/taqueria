@@ -53,7 +53,7 @@ impl MediaViewer {
         window.focus(&focus, cx);
         let mut frame = Animated::new(open.origin, Spring::SMOOTH);
         frame.animate_to(Self::fit(None, open.ratio, window));
-        let mut scrim = Animated::fade(0.0, Spring::SMOOTH);
+        let mut scrim = Animated::fade(0.0, Spring::QUICK);
         scrim.animate_to(1.0);
         Self { open, frame, scrim, closing: false, closed: false, focus, page: Default::default(), bar: Default::default(), seeking: false, started: false, close_at: None }
     }
@@ -292,6 +292,10 @@ impl Render for MediaViewer {
                     .bg(gpui_kit::black())
                     .when(self.closing, |d| d.opacity(open * open))
                     .when(!self.closing, |d| d.occlude())
+                    .on_mouse_down(gpui_kit::MouseButton::Right, {
+                        let (seed, video) = (self.open.seed, self.open.video.clone());
+                        move |e, _, cx| crate::ctxmenu::media_menu(cx, e.position, seed, video.clone(), &format!("{seed:x}"))
+                    })
                     // Click the video itself: play / pause.
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle(cx);

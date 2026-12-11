@@ -1,4 +1,4 @@
-//! Window chrome: custom title bar, Instagram-style hover-expanding nav, side panels, screen switching, overlays.
+//! Window chrome: custom title bar, Instagram-style nav, side panels, screen switching, overlays.
 
 use ui::px;
 use gpui_kit::{
@@ -17,13 +17,39 @@ use crate::{
     widgets::user_avatar,
 };
 
-actions!(lumen, [TogglePalette, ToggleSlowMotion, ToggleFrameOverlay, ToggleTheme, Dismiss, OpenSearch, OpenNotifications, ShowShortcuts, ZoomIn, ZoomOut, ZoomReset]);
+actions!(lumen, [TogglePalette, ToggleSlowMotion, ToggleFrameOverlay, ToggleTheme, Dismiss, OpenSearch, OpenNotifications, ShowShortcuts, ZoomIn, ZoomOut, ZoomReset, RefreshFeed]);
+// Keyboard navigation (bound only while no text input has focus): J/K, arrows, L, S, C/Enter, M, Space.
+actions!(lumen, [NavNext, NavPrev, NavUp, NavDown, NavLeft, NavRight, NavLike, NavSave, NavOpen, NavMute, NavPlay]);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NavKey {
+    Next,
+    Prev,
+    Up,
+    Down,
+    Left,
+    Right,
+    Like,
+    Save,
+    Open,
+    Mute,
+    Play,
+}
 
 /// Window chrome sizes other views lay out around.
 pub const TITLE_H: f32 = 40.;
+/// Offline / logged-out bar height.
+const BANNER_H: f32 = 36.;
 pub const SIDEBAR_W: f32 = 72.;
-const SIDEBAR_WIDE: f32 = 238.;
+const SIDEBAR_WIDE: f32 = 244.;
+/// Below this the Messages pill collapses to a round button.
+const PILL_MIN_W: f32 = 1100.;
 const NAV_ITEM: f32 = 48.;
+
+/// Width of the nav slot beside the content: always the 72 px rail; hovering expands it over the content.
+pub fn sidebar_w(_window: &Window) -> f32 {
+    SIDEBAR_W
+}
 /// Mock unread counts for the nav and the Messages pill.
 const UNREAD_THREADS: u32 = 3;
 
@@ -37,8 +63,6 @@ pub enum Section {
     Explore,
     /// A hashtag's or place's posts (`App::collection`).
     Collection,
-    /// Screens Lumen doesn't have yet (Reels, Create, More-menu entries).
-    Soon(&'static str),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,14 +80,13 @@ enum Nav {
 
 /// (target, icon, active icon, label). An empty icon is the profile avatar.
 type NavItem = (Nav, &'static str, &'static str, &'static str);
-const NAV: [NavItem; 8] = [
+const NAV: [NavItem; 7] = [
     (Nav::Go(Section::Home), "house", "house-fill", "Home"),
     (Nav::Go(Section::Explore), "grid-3x3", "grid-3x3-fill", "Explore"),
     (Nav::Go(Section::Reels), "clapperboard", "clapperboard-fill", "Reels"),
     (Nav::Go(Section::Messages), "send", "send-fill", "Messages"),
     (Nav::Panel(Panel::Search), "search", "search-bold", "Search"),
     (Nav::Panel(Panel::Notifications), "heart", "heart-fill", "Notifications"),
-    (Nav::Go(Section::Soon("Create")), "square-plus", "square-plus-fill", "Create"),
     (Nav::Go(Section::Profile), "", "", "Profile"),
 ];
 const MORE: NavItem = (Nav::More, "menu", "menu-bold", "More");
@@ -78,7 +101,7 @@ fn count_badge(n: u32, t: &Theme) -> gpui_kit::Div {
         .min_w(px(18.))
         .px(px(5.))
         .rounded(radius::FULL)
-        .bg(t.heart)
+        .bg(t.badge)
         .flex()
         .items_center()
         .justify_center()
@@ -141,13 +164,33 @@ pub fn toast(cx: &mut gpui_kit::App, title: impl Into<SharedString>, body: impl 
     });
 }
 
+/// Pop a right-click menu open at `pos` from anywhere (see `ctxmenu`).
+pub fn context_menu(cx: &mut gpui_kit::App, pos: gpui_kit::Point<gpui_kit::Pixels>, items: Vec<crate::ctxmenu::Item>) {
+    cx.stop_propagation();
+    let Some((app, window)) = cx.try_global::<Navigator>().map(|n| (n.app.clone(), n.window)) else { return };
+    // Deferred: the opening click's own outside-click close must run first.
+    cx.defer(move |cx| { let _ = window.update(cx, |_, window, cx| {
+        let _ = app.update(cx, |a, cx| a.ctx_menu.update(cx, |m, cx| m.show(pos, items, window, cx)));
+    }); });
+}
+
 /// Open a post on its own (comments dialog) from anywhere.
 pub fn open_post(cx: &mut gpui_kit::App, post: mock::Post) {
+    open_post_in(cx, std::sync::Arc::new(vec![post]), 0);
+}
+
+/// Open `list[index]`; Left / Right in the dialog walk the rest of `list` (a grid, the feed).
+pub fn open_post_in(cx: &mut gpui_kit::App, list: std::sync::Arc<Vec<mock::Post>>, index: usize) {
+    let Some(post) = list.get(index).cloned() else { return };
     let Some((app, window)) = cx.try_global::<Navigator>().map(|n| (n.app.clone(), n.window)) else { return };
     // Deferred: called from a click inside this window, which can't be re-entered until the handler returns.
     cx.defer(move |cx| { let _ = window.update(cx, |_, window, cx| {
         let _ = app.update(cx, |a, cx| {
-            a.post_view = Some(cx.new(|cx| crate::post_view::PostView::new(post, window, cx)));
+            a.post_view = Some(cx.new(|cx| {
+                let mut v = crate::post_view::PostView::new(post, window, cx);
+                v.set_list(list, index);
+                v
+            }));
             cx.notify();
         });
     }); });
@@ -217,13 +260,13 @@ pub struct AppView {
     post_view: Option<Entity<crate::post_view::PostView>>,
     /// Appearance progress of the current screen (0 → 1) for the switch crossfade.
     appear: Animated<f32>,
-    /// Nav hover-expand progress (0 = 72 px icons, 1 = 238 px with labels).
-    expand: Animated<f32>,
-    nav_hover: bool,
     panel: Option<Panel>,
     /// Last opened panel, still drawn while it slides out.
     panel_shown: Panel,
     panel_p: Animated<f32>,
+    /// Nav hover-expand progress (0 = 72 px icons, 1 = wide with labels).
+    expand: Animated<f32>,
+    nav_hover: bool,
     more_open: bool,
     more_p: Animated<f32>,
     search: Entity<SearchPanel>,
@@ -242,12 +285,25 @@ pub struct AppView {
     accounts_open: bool,
     /// Likes / follows / comments: polled in the background, Windows notifications when away.
     _activity: Option<gpui_kit::Task<()>>,
+    /// Network / session state as the last requests saw it, polled once a second in live mode.
+    health: net::health::Health,
+    /// Last non-online state: the banner keeps its words while it slides away.
+    banner_kind: net::health::Health,
+    /// Offline / logged-out banner height 0 → 1.
+    banner: Animated<f32>,
+    _health: Option<gpui_kit::Task<()>>,
+    /// Why the open collection came back empty.
+    collection_err: Option<String>,
     toasts: Entity<Toasts>,
+    ctx_menu: Entity<crate::ctxmenu::CtxMenu>,
     focus: FocusHandle,
+    /// Topmost overlay last frame, and what had keyboard focus before any opened (restored on close).
+    layer: Option<&'static str>,
+    opener: Option<FocusHandle>,
     slow_motion: bool,
     /// The Notifications panel was opened this run (its dot clears).
     notif_seen: bool,
-    /// Collapsed-nav tooltip: hovered item, item whose tooltip shows, its fade, and the 850 ms delay.
+    /// Collapsed-nav tooltip: hovered item, item whose tooltip shows, its fade, and the 500 ms delay.
     tip_hover: Option<usize>,
     tip_shown: Option<usize>,
     tip_p: Animated<f32>,
@@ -265,6 +321,7 @@ impl AppView {
         let messages = cx.new(|cx| MessagesView::new(window, cx));
         let feed = cx.new(|cx| FeedView::new(window, cx));
         let toasts = cx.new(|_| Toasts::default());
+        let ctx_menu = cx.new(crate::ctxmenu::CtxMenu::new);
         let search = cx.new(|cx| SearchPanel::new(window, cx));
         cx.subscribe_in(&feed, window, |this, _, ev: &crate::feed::OpenStory, window, cx| {
             this.story = Some(cx.new(|cx| StoryViewer::new(ev.clone(), window, cx)));
@@ -300,15 +357,20 @@ impl AppView {
             edit_profile: None,
             accounts_open: false,
             _activity: None,
+            health: net::health::Health::Online,
+            banner_kind: net::health::Health::Offline,
+            banner: Animated::fade(0.0, Spring::SMOOTH),
+            _health: None,
+            collection_err: None,
             profile_user: 0,
             collection: None,
             post_view: None,
-            appear: Animated::fade(1.0, Spring::SMOOTH),
-            expand: Animated::new(0.0, Spring::SNAPPY),
-            nav_hover: false,
+            appear: Animated::fade(1.0, Spring::QUICK),
             panel: None,
             panel_shown: Panel::Search,
             panel_p: Animated::new(0.0, Spring::SNAPPY),
+            expand: Animated::new(0.0, Spring::SNAPPY),
+            nav_hover: false,
             more_open: false,
             more_p: Animated::fade(0.0, Spring::SNAPPY),
             search,
@@ -320,7 +382,10 @@ impl AppView {
             palette_open: false,
             story: None,
             toasts,
+            ctx_menu,
             focus,
+            layer: None,
+            opener: None,
             slow_motion: false,
             notif_seen: false,
             tip_hover: None,
@@ -340,7 +405,7 @@ impl AppView {
         // Leaving a page stops what it was playing.
         crate::media::stop(cx);
         self.messages.update(cx, |m, cx| m.set_visible(section == Section::Messages, cx));
-        self.appear.snap(0.0);
+        self.appear.snap(0.6);
         self.appear.animate_to(1.0);
         cx.notify();
     }
@@ -348,17 +413,23 @@ impl AppView {
     pub fn show_collection(&mut self, key: crate::data::CollectionKey, window: &mut Window, cx: &mut Context<Self>) {
         self.set_panel(None, window, cx);
         self.collection = Some((key.clone(), None));
-        self.appear.snap(0.0);
+        self.appear.snap(0.6);
         self.appear.animate_to(1.0);
         self.select(Section::Collection, cx);
+        self.load_collection(key, cx);
+    }
+
+    fn load_collection(&mut self, key: crate::data::CollectionKey, cx: &mut Context<Self>) {
+        self.collection_err = None;
         let data = cx.global::<crate::data::Data>().0.clone();
         cx.spawn(async move |this, cx| {
             let k = key.clone();
-            let posts = cx.background_spawn(async move { data.collection(&k) }).await;
+            let (posts, err) = cx.background_spawn(async move { net::health::track(|| data.collection(&k)) }).await;
             this.update(cx, |a, cx| {
                 crate::data::refresh_users(cx);
                 if let Some((shown, slot)) = a.collection.as_mut().filter(|(shown, _)| *shown == key) {
                     let _ = shown;
+                    a.collection_err = err.filter(|_| posts.is_empty());
                     *slot = Some(posts);
                 }
                 cx.notify();
@@ -372,13 +443,32 @@ impl AppView {
     fn collection_screen(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
         let Some((key, posts)) = self.collection.clone() else { return div().into_any_element() };
-        let grid_w = (window.viewport_size().width.as_f32() / ui::zoom::zoom() - SIDEBAR_W - 40.).clamp(300., 935.);
+        let grid_w = (ui::zoom::viewport(window).width - SIDEBAR_W - 40.).clamp(300., 935.);
         let tile_w = ((grid_w - 2.) / 3.).floor();
         let tile_h = (tile_w * 4. / 3.).floor();
         let body = match &posts {
-            None => div().py(px(48.)).type_style(Type::Callout).text_color(t.text_secondary).child("Loading…").into_any_element(),
-            Some(p) if p.is_empty() => div().py(px(48.)).type_style(Type::Callout).text_color(t.text_secondary).child("No posts to show.").into_any_element(),
-            Some(p) => crate::profile::post_grid("collection", p, tile_w, tile_h, window, cx),
+            None => crate::widgets::slow_skeleton("collection-skel", window, cx, |cx| crate::profile::grid_skeleton(tile_w, tile_h, cx)),
+            Some(p) if p.is_empty() => match self.collection_err.clone() {
+                Some(why) => {
+                    let key = key.clone();
+                    ui::error_state(
+                    why,
+                    crate::widgets::retry(cx, move |this, cx| {
+                        if let Some((_, slot)) = this.collection.as_mut() {
+                            *slot = None;
+                        }
+                        this.load_collection(key.clone(), cx);
+                        cx.notify();
+                    }),
+                    cx,
+                )
+                }
+                None => ui::empty_state("bookmark", "No posts here", "", None, cx),
+            },
+            Some(p) => {
+                let grid = crate::profile::post_grid("collection", p, tile_w, tile_h, window, cx);
+                crate::widgets::fade_in("collection-grid", div().flex().justify_center().child(grid), window, cx)
+            }
         };
         div()
             .id("collection")
@@ -436,6 +526,71 @@ impl AppView {
                 cx.background_executor().timer(std::time::Duration::from_secs(60)).await;
             }
         }));
+    }
+
+    /// Poll the shared network state once a second; the banner follows it.
+    fn start_health_watch(&mut self, cx: &mut Context<Self>) {
+        self._health = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let ok = this.update(cx, |v, cx| {
+                    let h = net::health::state();
+                    if h != v.health {
+                        v.health = h;
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Slim bar under the title bar: "You're offline" + Reconnect, or "You've been logged out" + Log in.
+    fn status_banner(&self, h: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if h <= 0.001 {
+            return None;
+        }
+        let t = theme(cx).clone();
+        let out = self.banner_kind == net::health::Health::LoggedOut;
+        let (text, action) = if out { ("You've been logged out", "Log in") } else { ("You're offline", "Reconnect") };
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(h * BANNER_H))
+                .overflow_hidden()
+                .bg(t.surface3)
+                .border_b_1()
+                .border_color(t.border_subtle)
+                .child(
+                    div()
+                        .h(px(BANNER_H))
+                        .px_4()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .child(div().type_style(Type::CalloutStrong).text_color(t.text).child(text))
+                        .child(
+                            Pressable::new("status-banner-action")
+                                .radius(radius::SM)
+                                .fill(t.accent_fill)
+                                .px_3()
+                                .py(px(3.))
+                                .on_click(move |_, _, cx| {
+                                    let data = cx.global::<crate::data::Data>().0.clone();
+                                    cx.background_spawn(async move { if out { data.log_in() } else { data.reconnect() } }).detach();
+                                })
+                                .child(div().type_style(Type::CalloutStrong).text_color(t.on_accent_fill).child(action)),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     /// Your accounts; picking one (or "Add account") restarts Lumen signed in as it.
@@ -527,7 +682,7 @@ impl AppView {
         }
         if self.section == Section::Profile && self.profile_user != user {
             // Same screen, different person: replay the entrance.
-            self.appear.snap(0.0);
+            self.appear.snap(0.6);
             self.appear.animate_to(1.0);
         }
         self.profile_user = user;
@@ -587,6 +742,82 @@ impl AppView {
         cx.notify();
     }
 
+    /// Focus scope for an overlay: one handle per layer, kept across frames.
+    fn layer_fh(window: &mut Window, cx: &mut gpui_kit::App, key: &'static str) -> FocusHandle {
+        window.use_keyed_state(gpui_kit::ElementId::from(key), cx, |_, cx| cx.focus_handle()).read(cx).clone()
+    }
+
+    /// Keyboard focus follows the topmost overlay: into it when it opens (dialogs, menu, notifications),
+    /// back to whatever had it before when the last one closes.
+    fn sync_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let layer = if self.shortcuts {
+            Some("shortcuts")
+        } else if self.palette.is_some() {
+            Some("palette")
+        } else if self.media_view.is_some() {
+            Some("media")
+        } else if self.post_view.is_some() {
+            Some("post")
+        } else if self.story.is_some() {
+            Some("story")
+        } else if self.edit_profile.is_some() {
+            Some("edit")
+        } else if self.accounts_open {
+            Some("accounts")
+        } else if self.more_open {
+            Some("more")
+        } else {
+            match self.panel {
+                Some(Panel::Notifications) => Some("notifs"),
+                Some(Panel::Search) => Some("search"),
+                None => None,
+            }
+        };
+        if layer.is_none() && layer == self.layer {
+            self.opener = window.focused(cx);
+        }
+        if layer == self.layer {
+            return;
+        }
+        self.layer = layer;
+        match layer {
+            None => {
+                let (root, opener) = (self.focus.clone(), self.opener.take());
+                window.on_next_frame(move |w, cx| match opener {
+                    Some(o) if root.contains(&o, w) => o.focus(w, cx),
+                    _ => root.focus(w, cx),
+                });
+            }
+            // The rest focus themselves (search input, palette, story/post/media viewers).
+            Some("shortcuts" | "accounts" | "edit" | "notifs" | "more") => {
+                let fh = Self::layer_fh(window, cx, layer.unwrap());
+                window.on_next_frame(move |w, cx| {
+                    fh.focus(w, cx);
+                    w.focus_next(cx);
+                });
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// A navigation key: the open post dialog takes it, else the feed / profile grid under it;
+    /// anything unhandled (or any overlay open) falls through to the normal key handling.
+    fn nav(&mut self, k: NavKey, cx: &mut Context<Self>) {
+        let free = !self.shortcuts && self.palette.is_none() && self.media_view.is_none() && self.story.is_none() && self.edit_profile.is_none() && !self.accounts_open && !self.more_open && self.panel.is_none() && !self.ctx_menu.read(cx).is_open();
+        let done = free
+            && match self.post_view.clone().filter(|p| !p.read(cx).is_closed()) {
+                Some(pv) => pv.update(cx, |p, cx| p.nav(k, cx)),
+                None => match self.section {
+                    Section::Home => self.feed.update(cx, |f, cx| f.nav(k, cx)),
+                    Section::Profile => crate::profile::nav(k, cx),
+                    _ => false,
+                },
+            };
+        if !done {
+            cx.propagate();
+        }
+    }
+
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shortcuts {
             self.shortcuts = false;
@@ -599,6 +830,10 @@ impl AppView {
             window.focus(&self.focus, cx);
         } else if let Some(story) = &self.story {
             story.update(cx, |s, cx| s.close(cx));
+        } else if let Some(e) = self.edit_profile.as_ref().filter(|e| !e.read(cx).is_closed()) {
+            e.update(cx, |e, cx| e.close(cx));
+        } else if self.accounts_open {
+            self.accounts_open = false;
         } else if self.more_open {
             self.more_open = false;
         } else if self.panel.is_some() {
@@ -628,6 +863,8 @@ impl AppView {
     fn nav_click(&mut self, nav: Nav, window: &mut Window, cx: &mut Context<Self>) {
         match nav {
             Nav::Go(Section::Profile) => self.show_profile(0, window, cx),
+            // Home again: back to the top and fetch fresh posts.
+            Nav::Go(Section::Home) if self.section == Section::Home && self.panel.is_none() => self.feed.update(cx, |f, cx| f.refresh(cx)),
             Nav::Go(s) => {
                 self.set_panel(None, window, cx);
                 self.select(s, cx);
@@ -640,7 +877,7 @@ impl AppView {
         }
     }
 
-    /// Collapsed-nav tooltip: appears 850 ms into a hover (moves at once between items once shown).
+    /// Collapsed-nav tooltip: appears 500 ms into a hover (moves at once between items once shown).
     fn nav_tip(&mut self, ix: usize, hovered: bool, cx: &mut Context<Self>) {
         if hovered {
             self.tip_hover = Some(ix);
@@ -649,9 +886,9 @@ impl AppView {
                 return cx.notify();
             }
             self._tip_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(850)).await;
+                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.tip_hover == Some(ix) && this.expand.value() < 0.01 {
+                    if this.tip_hover == Some(ix) {
                         this.tip_shown = Some(ix);
                         this.tip_p.animate_to(1.0);
                         cx.notify();
@@ -673,10 +910,10 @@ impl AppView {
             return None;
         }
         let t = theme(cx).clone();
-        let vh = window.viewport_size().height.as_f32();
-        // Mirrors `sidebar`'s layout: padding 24, the mark (48 + 8), then items with a 2×margin gap.
+        let vh = ui::zoom::viewport(window).height;
+        // Mirrors `sidebar`'s layout: padding 24, then items with a 2×margin gap.
         let gap = 2. * if vh >= 900. { 8. } else if vh >= 600. { 4. } else { 2. };
-        let top = if ix >= NAV.len() { vh - TITLE_H - 24. - NAV_ITEM } else { 24. + NAV_ITEM + 8. + gap + ix as f32 * (NAV_ITEM + gap) };
+        let top = if ix >= NAV.len() { vh - TITLE_H - 24. - NAV_ITEM } else { 24. + ix as f32 * (NAV_ITEM + gap) };
         let label = NAV.get(ix).unwrap_or(&MORE).3;
         Some(
             div()
@@ -705,7 +942,8 @@ impl AppView {
             return None;
         }
         let t = theme(cx).clone();
-        const KEYS: [(&str, &str); 10] = [
+        type Rows = &'static [(&'static str, &'static str)];
+        const GENERAL: Rows = &[
             ("Ctrl+K", "Search people and conversations"),
             ("/", "Search"),
             ("N", "Notifications"),
@@ -717,6 +955,37 @@ impl AppView {
             ("F11", "Slow motion"),
             ("F12", "Frame-time overlay"),
         ];
+        const FEED: Rows = &[
+            ("J / K", "Next / previous post"),
+            ("L", "Like or unlike"),
+            ("S", "Save or unsave"),
+            ("C or Enter", "Open post"),
+            ("M", "Mute or unmute video"),
+            ("Space", "Play or pause video"),
+        ];
+        const PROFILE: Rows = &[("Arrow keys", "Move across posts"), ("Enter", "Open post")];
+        const POST: Rows = &[
+            ("Left / Right", "Previous / next post or photo"),
+            ("L", "Like or unlike"),
+            ("S", "Save or unsave"),
+            ("Esc", "Close"),
+        ];
+        let group = |title: &'static str, rows: Rows| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(div().type_style(Type::CalloutStrong).text_color(t.text_secondary).child(title))
+                .children(rows.iter().map(|(k, what)| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(div().flex_1().type_style(Type::Body).text_color(t.text).child(*what))
+                        .child(div().px(px(8.)).py(px(2.)).rounded(radius::SM).bg(t.surface2).type_style(Type::CalloutStrong).text_color(t.text_secondary).child(*k))
+                }))
+        };
         Some(
             div()
                 .id("shortcuts-layer")
@@ -734,8 +1003,8 @@ impl AppView {
                         .absolute()
                         .top(px(96. - 8. * (1. - p)))
                         .left(gpui_kit::relative(0.5))
-                        .ml(px(-220.))
-                        .w(px(440.))
+                        .ml(px(-440.))
+                        .w(px(880.))
                         .opacity(p)
                         .p(px(24.))
                         .rounded(radius::XL)
@@ -746,14 +1015,16 @@ impl AppView {
                         .gap(px(10.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(div().mb(px(6.)).type_style(Type::Title2).text_color(t.text).child("Keyboard shortcuts"))
-                        .children(KEYS.iter().map(|(k, what)| {
+                        .child(
                             div()
                                 .flex()
                                 .flex_row()
-                                .items_center()
-                                .child(div().flex_1().type_style(Type::Body).text_color(t.text).child(*what))
-                                .child(div().px(px(8.)).py(px(2.)).rounded(radius::SM).bg(t.surface2).type_style(Type::CalloutStrong).text_color(t.text_secondary).child(*k))
-                        })),
+                                .items_start()
+                                .gap(px(32.))
+                                .child(div().flex_1().child(group("General", GENERAL)))
+                                .child(div().flex_1().child(group("Feed", FEED)))
+                                .child(div().flex_1().flex().flex_col().gap(px(20.)).child(group("Profile", PROFILE)).child(group("Post", POST))),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -762,6 +1033,7 @@ impl AppView {
     /// One 48 px nav row: hover tint, icon scale 1.05 on hover / 0.97 on press, label fading in from −16 px.
     fn nav_item(&self, ix: usize, (nav, glyph, active_glyph, label): NavItem, active: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
+        // Labels show in the wide sidebar and fade out as a panel collapses it to the rail.
         let e = self.expand.value();
         let id = SharedString::from(format!("nav-{label}"));
         let state = window.use_keyed_state(id.clone(), cx, |_, _| Animated::new(1.0f32, Spring::PRESS));
@@ -842,9 +1114,10 @@ impl AppView {
 
     /// The "More" popover: settings, theme switch, and placeholders.
     fn more_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let more_fh = Self::layer_fh(window, cx, "more");
         let t = theme(cx).clone();
         let p = self.more_p.value();
-        let h = window.viewport_size().height.as_f32();
+        let h = ui::zoom::viewport(window).height;
         let row = |label: &'static str, glyph: &'static str| {
             Pressable::new(SharedString::from(format!("more-{label}")))
                 .radius(radius::MD)
@@ -862,14 +1135,27 @@ impl AppView {
                         "Settings" => this.select(Section::Settings, cx),
                         "Switch appearance" => window.dispatch_action(Box::new(ToggleTheme), cx),
                         "Switch accounts" => this.accounts_open = true,
-                        // shortcut: placeholder screen instead of a "Coming soon" toast; Toasts has no custom-text push yet.
-                        _ => this.select(Section::Soon(label), cx),
+                        "Saved" => {
+                            crate::profile::show_saved_tab(cx);
+                            this.show_profile(0, window, cx);
+                        }
+                        "Your activity" => this.set_panel(Some(Panel::Notifications), window, cx),
+                        // A fresh account id opens Instagram's sign-in, same as "Add account".
+                        "Log out" => match crate::settings::switch_to(&format!("a{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))) {
+                            Ok(()) => {
+                                crate::settings::forget_account(&crate::settings::account());
+                                cx.quit()
+                            }
+                            Err(e) => toast(cx, "Couldn't log out", e.to_string(), 3),
+                        },
+                        _ => {}
                     }
                     cx.notify();
                 }))
         };
         div()
             .id("more-menu")
+            .track_focus(&more_fh)
             .absolute()
             .left(px(12.))
             .bottom(px(24. + NAV_ITEM + 8. - 8. * (1. - p)))
@@ -887,7 +1173,6 @@ impl AppView {
             .child(row("Your activity", "activity"))
             .child(row("Saved", "bookmark"))
             .child(row("Switch appearance", "moon"))
-            .child(row("Report a problem", "triangle-alert"))
             .child(div().my(px(8.)).mx(px(-8.)).h(px(6.)).bg(t.border_subtle))
             .child(row("Switch accounts", ""))
             .child(div().my(px(4.)).h(px(1.)).bg(t.border_subtle))
@@ -901,15 +1186,18 @@ impl AppView {
             let hover = if close { gpui_kit::rgb(0xc42b1c).into() } else { t.overlay_hover };
             div()
                 .id(id)
+                .group(id)
+                .relative()
                 .w(px(46.))
                 .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(t.text_secondary)
-                .hover(move |s| s.bg(hover).text_color(if close { gpui_kit::white() } else { t.text }))
+                .hover(move |s| s.bg(hover))
                 .window_control_area(area)
-                .child(icon(icon_name, 14., t.text_secondary))
+                .child(div().group_hover(id, move |s| if close { s.opacity(0.) } else { s }).child(icon(icon_name, 14., t.text_secondary)))
+                // The glyph's colour is fixed, so the close X gets a white twin that fades in on the red.
+                .when(close, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().opacity(0.).group_hover(id, |s| s.opacity(1.)).child(icon(icon_name, 14., gpui_kit::white()))))
         };
         div()
             .id("title-bar")
@@ -926,9 +1214,10 @@ impl AppView {
                     .h_full()
                     .flex()
                     .items_center()
-                    .pl(px(SIDEBAR_W + 4.))
+                    // Left edge of the nav icons: 12 px nav padding + 12 px item padding.
+                    .pl(px(24.))
                     .window_control_area(WindowControlArea::Drag)
-                    .child(div().type_style(Type::CalloutStrong).text_color(t.text_secondary).child(net::APP_NAME))
+                    .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(net::APP_NAME))
                     .when(self.slow_motion, |d| {
                         d.child(div().ml_3().type_style(Type::Caption).text_color(t.warning).child("0.2× motion"))
                     }),
@@ -938,12 +1227,12 @@ impl AppView {
             .child(caption("close", "x", WindowControlArea::Close, true))
     }
 
-    /// Instagram's nav: items stacked from the top, More pinned to the bottom; hovering expands it
-    /// over the content (it never pushes it). Collapsed while a side panel is open.
+    /// Instagram's nav: items stacked from the top, More pinned to the bottom. Wide with labels from
+    /// 1264 px, else the icon rail; a side panel collapses it to the rail over the reserved slot.
     fn sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let e = self.expand.value();
-        let vh = window.viewport_size().height.as_f32();
+        let vh = ui::zoom::viewport(window).height;
         let margin = if vh >= 900. { 8. } else if vh >= 600. { 4. } else { 2. };
         let items: Vec<AnyElement> = NAV
             .into_iter()
@@ -982,22 +1271,8 @@ impl AppView {
                 this.nav_hover = *h;
                 cx.notify();
             }))
-            .child(
-                div()
-                    .id("nav-mark")
-                    .h(px(NAV_ITEM))
-                    .mb(px(8.))
-                    .flex_shrink_0()
-                    .px(px(12.))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(16.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| this.nav_click(Nav::Go(Section::Home), window, cx)))
-                    .child(icon("aperture", 24., t.text).flex_shrink_0())
-                    .child(div().ml(px(-16. * (1. - e))).opacity(e).type_style(Type::Title2).text_color(t.text).child(net::APP_NAME)),
-            )
+            // Items centered in the column, More pinned to the bottom.
+            .child(div().flex_1())
             .children(items)
             .child(div().flex_1())
             .child(more)
@@ -1006,6 +1281,7 @@ impl AppView {
     /// Instagram's floating "Messages" pill with recent faces; opens the inbox.
     fn messages_pill(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
+        let compact = ui::zoom::viewport(window).width < PILL_MIN_W;
         let live = crate::data::is_live(cx);
         // One face per recent conversation, like Instagram (live), or fixed mock faces.
         let people = if live { self.messages.read(cx).recent_people(3) } else { vec![3, 9, 17] };
@@ -1024,28 +1300,28 @@ impl AppView {
                     .into_any_element()
             })
             .collect();
-        div().absolute().right(px(32.)).bottom(px(32.)).child(
+        // Narrow windows: a round icon button, so it never covers the column.
+        div().absolute().right(px(if compact { 24. } else { 32. })).bottom(px(if compact { 24. } else { 32. })).child(
             Pressable::new("messages-pill")
                 .radius(px(44.))
                 .fill(t.surface3)
                 .rounded(px(44.))
                 .shadow(t.e2())
-                .w(px(251.))
+                .w(px(if compact { 56. } else { 251. }))
                 .h(px(56.))
-                .px(px(16.))
+                .when(!compact, |d| d.px(px(16.)))
                 .flex()
                 .flex_row()
                 .items_center()
+                .when(compact, |d| d.justify_center())
                 .gap(px(12.))
                 .on_click(cx.listener(|this, _, _, cx| this.select(Section::Messages, cx)))
                 .child(div().relative().child(icon("send", 24., t.text)).when(unread > 0, |d| d.child(count_badge(unread, &t))))
-                .child(div().flex_1().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.text).child("Messages"))
-                .child(div().flex().flex_row().children(faces)),
+                .when(!compact, |d| d.child(div().flex_1().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.text).child("Messages")).child(div().flex().flex_row().children(faces))),
         )
     }
 
     fn screen(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let t = theme(cx).clone();
         match self.section {
             Section::Home => self.feed.clone().into_any_element(),
             Section::Messages => self.messages.clone().into_any_element(),
@@ -1054,21 +1330,13 @@ impl AppView {
             Section::Reels => self.reels.clone().into_any_element(),
             Section::Explore => self.explore.clone().into_any_element(),
             Section::Collection => self.collection_screen(window, cx),
-            Section::Soon(label) => div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(div().type_style(Type::Title1).text_color(t.text).child(label))
-                .child(div().type_style(Type::Body).text_color(t.text_secondary).child("Coming soon"))
-                .into_any_element(),
         }
     }
 
     fn settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
+        let look = *cx.global::<ui::Appearance>();
+        let mode = t.mode;
         let row = |id: &'static str, label: &'static str, hint: &'static str| {
             ui::Pressable::new(id)
                 .radius(radius::LG)
@@ -1088,7 +1356,54 @@ impl AppView {
             .flex_col()
             .gap_3()
             .child(div().type_style(Type::Title1).text_color(t.text).mb_2().child("Settings"))
-            .child(div().type_style(Type::Micro).text_color(t.text_tertiary).child("APP"))
+            .child(div().type_style(Type::Micro).text_color(t.text_tertiary).child("APPEARANCE"))
+            .child(
+                div().w(px(420.)).p(px(3.)).rounded(radius::LG).bg(t.surface2).flex().gap(px(2.)).children(ui::Pref::ALL.map(|p| {
+                    ui::Pressable::new(p.key())
+                        .radius(radius::MD)
+                        .when(look.pref == p, |d| d.fill(t.surface4))
+                        .flex_1()
+                        .h(px(32.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().type_style(Type::Callout).text_color(if look.pref == p { t.text } else { t.text_secondary }).child(p.label()))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            crate::settings::set_str("theme", p.key());
+                            crate::set_appearance(ui::Appearance { pref: p, ..look }, cx);
+                            cx.notify();
+                        }))
+                })),
+            )
+            .child(
+                div().w(px(420.)).px_4().py_3().rounded(radius::LG).bg(t.surface2).flex().flex_col().gap_2().child(div().type_style(Type::BodyStrong).text_color(t.text).child("Accent color")).child(
+                    div().flex().gap_2().children(ui::Accent::ALL.map(|a| {
+                        let base = a.base(mode, look.windows_accent);
+                        let on_swatch = if ui::theme::contrast(base, 0xffffff) >= ui::theme::contrast(base, 0x000000) { gpui_kit::rgb(0xffffff) } else { gpui_kit::rgb(0x000000) };
+                        let sel = look.accent == a;
+                        div().size(px(40.)).rounded(radius::FULL).border_2().border_color(if sel { t.text } else { gpui_kit::transparent_black() }).flex().items_center().justify_center().child(
+                            ui::Pressable::new(a.key())
+                                .radius(radius::FULL)
+                                .fill(gpui_kit::rgb(base).into())
+                                .size(px(30.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(if a == ui::Accent::Windows { "Windows accent color".to_owned() } else { a.label().to_owned() })
+                                .when(a == ui::Accent::Windows, |d| {
+                                    // The Windows logo: four panes.
+                                    d.child(div().flex().flex_col().gap(px(1.)).children((0..2).map(|_| div().flex().gap(px(1.)).children((0..2).map(|_| div().size(px(6.)).bg(on_swatch))))))
+                                })
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    crate::settings::set_str("accent", a.key());
+                                    crate::set_appearance(ui::Appearance { accent: a, ..look }, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })),
+                ).child(div().type_style(Type::Callout).text_color(t.text_secondary).child(if look.accent == ui::Accent::Windows { "Windows: follows your system accent".to_owned() } else { look.accent.label().to_owned() })),
+            )
+            .child(div().type_style(Type::Micro).text_color(t.text_tertiary).mt_4().child("APP"))
             .child({
                 let on = crate::settings::tray();
                 row("set-tray", "Keep running in the tray when closed", if on { "On: closing hides taqueria; notifications keep coming" } else { "Off: closing quits taqueria" }).on_click(cx.listener(move |_, _, _, cx| {
@@ -1106,8 +1421,6 @@ impl AppView {
                     cx.notify();
                 }))
             })
-            .child(div().type_style(Type::Micro).text_color(t.text_tertiary).child("APPEARANCE"))
-            .child(row("set-theme", "Switch light / dark", "Ctrl+Shift+L").on_click(cx.listener(|_, _, w, cx| w.dispatch_action(Box::new(ToggleTheme), cx))))
             .child(div().type_style(Type::Micro).text_color(t.text_tertiary).mt_4().child("DEBUG"))
             .child(row("set-toast", "Show a toast", "Stacks; × or swipe right to dismiss").on_click(cx.listener(|this, _, _, cx| {
                 this.toasts.update(cx, |t, cx| t.push_random(cx));
@@ -1147,11 +1460,18 @@ impl Render for AppView {
         if self._activity.is_none() && crate::data::is_live(cx) {
             self.start_activity_watch(window, cx);
         }
-        self.expand.animate_to(if self.nav_hover && self.panel.is_none() { 1.0 } else { 0.0 });
+        if self._health.is_none() && crate::data::is_live(cx) {
+            self.start_health_watch(cx);
+        }
+        if self.health != net::health::Health::Online {
+            self.banner_kind = self.health;
+        }
+        self.banner.animate_to(if self.health != net::health::Health::Online { 1.0 } else { 0.0 });
         self.panel_p.animate_to(if self.panel.is_some() { 1.0 } else { 0.0 });
+        self.expand.animate_to(if self.nav_hover && self.panel.is_none() { 1.0 } else { 0.0 });
         self.more_p.animate_to(if self.more_open { 1.0 } else { 0.0 });
         self.shortcuts_p.animate_to(if self.shortcuts { 1.0 } else { 0.0 });
-        let moving = self.appear.tick() | self.expand.tick() | self.panel_p.tick() | self.more_p.tick() | self.tip_p.tick() | self.shortcuts_p.tick();
+        let moving = self.appear.tick() | self.banner.tick() | self.expand.tick() | self.panel_p.tick() | self.more_p.tick() | self.tip_p.tick() | self.shortcuts_p.tick();
         if self.tip_p.is_settled() && self.tip_p.value() == 0.0 {
             self.tip_shown = None;
         }
@@ -1159,6 +1479,8 @@ impl Render for AppView {
         let panel_p = self.panel_p.value();
         let t = theme(cx).clone();
         let appear = self.appear.value();
+        let banner_h = self.banner.value().clamp(0., 1.);
+        let banner = self.status_banner(banner_h, cx);
         let screen = self.screen(window, cx);
         if self.palette.as_ref().is_some_and(|p| p.read(cx).is_closed()) {
             self.palette = None;
@@ -1178,6 +1500,7 @@ impl Render for AppView {
             self.story = None;
             window.focus(&self.focus, cx);
         }
+        self.sync_layer(window, cx);
         div()
             .id("root")
             .key_context("Lumen")
@@ -1194,7 +1517,23 @@ impl Render for AppView {
             .on_action(cx.listener(|this, _: &ZoomIn, w, cx| this.set_zoom(ui::zoom::step(1), w, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, w, cx| this.set_zoom(ui::zoom::step(-1), w, cx)))
             .on_action(cx.listener(|this, _: &ZoomReset, w, cx| this.set_zoom(1.0, w, cx)))
+            .on_action(cx.listener(|this, _: &RefreshFeed, _, cx| {
+                if this.section == Section::Home {
+                    this.feed.update(cx, |f, cx| f.refresh(cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
+            .on_action(cx.listener(|this, _: &NavNext, _, cx| this.nav(NavKey::Next, cx)))
+            .on_action(cx.listener(|this, _: &NavPrev, _, cx| this.nav(NavKey::Prev, cx)))
+            .on_action(cx.listener(|this, _: &NavUp, _, cx| this.nav(NavKey::Up, cx)))
+            .on_action(cx.listener(|this, _: &NavDown, _, cx| this.nav(NavKey::Down, cx)))
+            .on_action(cx.listener(|this, _: &NavLeft, _, cx| this.nav(NavKey::Left, cx)))
+            .on_action(cx.listener(|this, _: &NavRight, _, cx| this.nav(NavKey::Right, cx)))
+            .on_action(cx.listener(|this, _: &NavLike, _, cx| this.nav(NavKey::Like, cx)))
+            .on_action(cx.listener(|this, _: &NavSave, _, cx| this.nav(NavKey::Save, cx)))
+            .on_action(cx.listener(|this, _: &NavOpen, _, cx| this.nav(NavKey::Open, cx)))
+            .on_action(cx.listener(|this, _: &NavMute, _, cx| this.nav(NavKey::Mute, cx)))
+            .on_action(cx.listener(|this, _: &NavPlay, _, cx| this.nav(NavKey::Play, cx)))
             .on_action(cx.listener(|this, _: &OpenSearch, w, cx| this.set_panel(Some(Panel::Search), w, cx)))
             .on_action(cx.listener(|this, _: &OpenNotifications, w, cx| this.set_panel(Some(Panel::Notifications), w, cx)))
             .on_action(cx.listener(|this, _: &ShowShortcuts, _, cx| {
@@ -1216,9 +1555,11 @@ impl Render for AppView {
                 w.refresh();
             })
             .on_action(cx.listener(|_, _: &ToggleTheme, w, cx| {
-                let next = theme(cx).toggled();
-                cx.set_global::<Theme>(next);
-                sync_frame(cx);
+                // Flipping saves an explicit choice (it stops following Windows).
+                let mut a = *cx.global::<ui::Appearance>();
+                a.pref = if theme(cx).mode == ui::Mode::Dark { ui::Pref::Light } else { ui::Pref::Dark };
+                crate::settings::set_str("theme", a.pref.key());
+                crate::set_appearance(a, cx);
                 w.refresh();
             }))
             .child(
@@ -1233,8 +1574,8 @@ impl Render for AppView {
                             .min_h_0()
                             .flex()
                             .flex_row()
-                            // The nav itself is an overlay (below) so hover-expanding never pushes the content.
-                            .child(div().w(px(SIDEBAR_W)).flex_shrink_0())
+                            // The nav itself is an overlay (below); this reserves its slot, so a panel collapsing it never moves the content.
+                            .child(div().w(px(sidebar_w(window))).flex_shrink_0())
                             .child(
                                 // Content panel: Win11-style inset sheet with a rounded top-left corner.
                                 div()
@@ -1249,13 +1590,17 @@ impl Render for AppView {
                                     .overflow_hidden()
                                     .relative()
                                     .child(
+                                        // Pushed down by the banner, so nothing sits under it.
                                         div()
                                             .absolute()
-                                            .size_full()
-                                            .top(px((1.0 - appear) * 8.0))
+                                            .left_0()
+                                            .right_0()
+                                            .bottom_0()
+                                            .top(px((1.0 - appear) * 8.0 + banner_h * BANNER_H))
                                             .opacity(appear)
                                             .child(screen),
                                     )
+                                    .children(banner)
                                     .when(self.section == Section::Home, |d| d.child(self.messages_pill(window, cx))),
                             ),
                     ),
@@ -1282,6 +1627,7 @@ impl Render for AppView {
                     div().absolute().top(px(TITLE_H)).bottom_0().left(px(SIDEBAR_W)).right_0().overflow_hidden().child(
                         div()
                             .id("side-panel")
+                            .track_focus(&AppView::layer_fh(window, cx, if self.panel_shown == Panel::Search { "search" } else { "notifs" }))
                             .absolute()
                             .top_0()
                             .bottom_0()
@@ -1305,14 +1651,22 @@ impl Render for AppView {
             .when(self.more_p.value() > 0.001, |d| d.child(self.more_menu(window, cx)))
             // Entity views size from their parent; give each overlay a full-window box.
             .child(div().absolute().inset_0().child(self.toasts.clone()))
-            .when_some(self.story.clone(), |d, s| d.child(div().absolute().inset_0().child(s)))
-            .when_some(self.post_view.clone(), |d, p| d.child(div().absolute().inset_0().child(p)))
-            .when_some(self.media_view.clone(), |d, m| d.child(div().absolute().inset_0().child(m)))
-            .when_some(self.edit_profile.clone(), |d, m| d.child(div().absolute().inset_0().child(m)))
-            .children(self.accounts_dialog(window, cx))
-            .when_some(self.palette.clone(), |d, p| d.child(div().absolute().inset_0().child(p)))
-            .children(self.shortcuts_dialog(cx))
+            // Each modal is a focus trap: Tab cycles inside it instead of reaching the page behind.
+            .when_some(self.story.clone(), |d, s| d.child(trapped("story", s, window, cx)))
+            .when_some(self.post_view.clone(), |d, p| d.child(trapped("post", p, window, cx)))
+            .when_some(self.media_view.clone(), |d, m| d.child(trapped("media", m, window, cx)))
+            .when_some(self.edit_profile.clone(), |d, m| d.child(trapped("edit", m, window, cx)))
+            .children(self.accounts_dialog(window, cx).map(|el| trapped("accounts", el, window, cx)))
+            .when_some(self.palette.clone(), |d, p| d.child(trapped("palette", p, window, cx)))
+            .children(self.shortcuts_dialog(cx).map(|el| trapped("shortcuts", el, window, cx)))
+            .child(self.ctx_menu.clone())
     }
+}
+
+/// Full-window box that traps Tab inside itself (see `Shell::sync_layer`).
+fn trapped(key: &'static str, child: impl IntoElement, window: &mut Window, cx: &mut gpui_kit::App) -> AnyElement {
+    use gpui_kit::base::FocusTrapElement as _;
+    div().absolute().inset_0().focus_trap(key, &AppView::layer_fh(window, cx, key)).child(child).into_any_element()
 }
 
 /// Keep the window frame dark in dark mode and light in light mode, whatever the system uses.

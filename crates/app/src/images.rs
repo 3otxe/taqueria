@@ -119,6 +119,11 @@ fn source(seed: u64, w: u32, h: u32) -> Option<String> {
     urls().read().unwrap().get(&seed).cloned()
 }
 
+/// The original (largest) file of a remote seed; None for a procedural one.
+pub fn original(seed: u64) -> Option<String> {
+    source(seed, u32::MAX, u32::MAX)
+}
+
 /// In-memory LRU of encoded image bytes, keyed by [`blob_key`].
 #[derive(Default)]
 struct Blobs {
@@ -173,7 +178,7 @@ fn disk_dir() -> Option<&'static PathBuf> {
 }
 
 /// Encoded bytes of a CDN image: memory, then disk, then the network (which fills both).
-fn fetch(url: &str) -> Option<Arc<[u8]>> {
+pub fn fetch(url: &str) -> Option<Arc<[u8]>> {
     let key = blob_key(url);
     if let Some(b) = blobs().lock().unwrap().get(key) {
         return Some(b);
@@ -261,13 +266,13 @@ fn remote(url: &str, w: u32, h: u32) -> Vec<u8> {
     }
 }
 
-/// Fill `w × h`. Close aspect ratios are cover-cropped; a clearly different shape (a square frame in a
-/// 9:16 story) is shown whole, centred over a dimmed, blurred copy of itself, as Instagram does.
+/// Fill `w × h`. Cover-cropped, like Instagram's grids and tiles; only in a story-shaped frame (taller
+/// than 1.6:1) is a clearly different shape (a square photo) shown whole over a dimmed, blurred copy.
 fn fit(img: image::DynamicImage, w: u32, h: u32) -> image::RgbaImage {
     use image::imageops::{FilterType, overlay};
     let (iw, ih) = (img.width().max(1) as f32, img.height().max(1) as f32);
     let off = (iw / ih) / (w as f32 / h as f32);
-    if (0.85..=1.0 / 0.85).contains(&off) {
+    if (0.85..=1.0 / 0.85).contains(&off) || (h as f32) < 1.6 * w as f32 {
         return img.resize_to_fill(w, h, FilterType::Triangle).into_rgba8();
     }
     // Cheap blur: shrink to a few dozen pixels, then scale back up.

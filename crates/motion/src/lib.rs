@@ -22,11 +22,13 @@ impl Spring {
     /// button press (linear() spring fit).
     pub const PRESS: Spring = Spring::new(0.15, 0.70);
     /// route indicator, accordion.
-    pub const SNAPPY: Spring = Spring::new(0.22, 1.0);
+    pub const SNAPPY: Spring = Spring::new(0.18, 1.0);
+    /// Hover tints, screen/scrim/dialog fades: ~80 ms to 80%, ~130 ms to 95%.
+    pub const QUICK: Spring = Spring::new(0.16, 1.0);
     /// sheet curve fitted to a spring.
-    pub const SMOOTH: Spring = Spring::new(0.30, 1.0);
+    pub const SMOOTH: Spring = Spring::new(0.24, 1.0);
     /// default layout spring.
-    pub const MORPH: Spring = Spring::new(0.45, 0.72);
+    pub const MORPH: Spring = Spring::new(0.38, 0.75);
     /// island small-change bounce.
     pub const BOUNCY: Spring = Spring::new(0.35, 0.55);
     /// dock magnification.

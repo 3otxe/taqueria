@@ -1,4 +1,4 @@
-//! Lumen's own small settings (zoom), in `%LOCALAPPDATA%\Lumen\settings.json`.
+//! Lumen's own small settings (zoom, theme, sound...), in `%LOCALAPPDATA%\Lumen\settings.json`.
 
 use std::path::PathBuf;
 
@@ -7,8 +7,16 @@ fn path() -> PathBuf {
     base.join("Lumen").join("settings.json")
 }
 
+/// Parsed once, then served from memory (render paths read these); every write refreshes it.
+static CACHE: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
+
 fn read() -> serde_json::Value {
-    std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}))
+    CACHE.lock().unwrap().get_or_insert_with(|| std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}))).clone()
+}
+
+fn write(v: &serde_json::Value) {
+    *CACHE.lock().unwrap() = Some(v.clone());
+    let _ = std::fs::write(path(), v.to_string());
 }
 
 /// The zoom you left Lumen at.
@@ -19,11 +27,21 @@ pub fn zoom() -> Option<f32> {
 pub fn save_zoom(z: f32) {
     let mut v = read();
     v["zoom"] = (z as f64).into();
-    let p = path();
-    if let Some(d) = p.parent() {
+    if let Some(d) = path().parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let _ = std::fs::write(p, v.to_string());
+    write(&v);
+}
+
+/// The DM list width you dragged it to.
+pub fn inbox_w() -> Option<f32> {
+    read()["inbox_w"].as_f64().map(|w| w as f32)
+}
+
+pub fn save_inbox_w(w: f32) {
+    let mut v = read();
+    v["inbox_w"] = (w as f64).into();
+    write(&v);
 }
 
 /// Video volume and mute you left on, shared by the feed, reels and chats.
@@ -36,11 +54,28 @@ pub fn save_sound(volume: f32, muted: bool) {
     let mut v = read();
     v["volume"] = (volume as f64).into();
     v["muted"] = muted.into();
-    let p = path();
-    if let Some(d) = p.parent() {
+    if let Some(d) = path().parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let _ = std::fs::write(p, v.to_string());
+    write(&v);
+}
+
+/// Light / dark / follow Windows (default).
+pub fn theme_pref() -> ui::Pref {
+    ui::Pref::from_key(read()["theme"].as_str().unwrap_or(""))
+}
+
+pub fn accent() -> ui::Accent {
+    ui::Accent::from_key(read()["accent"].as_str().unwrap_or(""))
+}
+
+pub fn set_str(key: &str, val: &str) {
+    let mut v = read();
+    v[key] = val.into();
+    if let Some(d) = path().parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    write(&v);
 }
 
 /// Closing the window keeps Lumen running in the tray (default on).
@@ -56,11 +91,10 @@ pub fn start_with_windows() -> bool {
 pub fn set(key: &str, on: bool) {
     let mut v = read();
     v[key] = on.into();
-    let p = path();
-    if let Some(d) = p.parent() {
+    if let Some(d) = path().parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let _ = std::fs::write(p, v.to_string());
+    write(&v);
 }
 
 /// The account this Lumen runs as (`--account <id>`; "main" by default).
@@ -93,11 +127,18 @@ pub fn remember_account(id: &str, username: &str) {
     }
     let mut v = read();
     v["accounts"] = list.iter().map(|(id, u)| serde_json::json!({ "id": id, "username": u })).collect::<Vec<_>>().into();
-    let p = path();
-    if let Some(d) = p.parent() {
+    if let Some(d) = path().parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let _ = std::fs::write(p, v.to_string());
+    write(&v);
+}
+
+/// Drop an account from the saved list (its WebView2 profile stays on disk).
+pub fn forget_account(id: &str) {
+    let list: Vec<_> = accounts().into_iter().filter(|(i, _)| i != id).collect();
+    let mut v = read();
+    v["accounts"] = list.iter().map(|(id, u)| serde_json::json!({ "id": id, "username": u })).collect::<Vec<_>>().into();
+    write(&v);
 }
 
 /// Restart Lumen signed in as account `id` (a new id: Instagram's sign-in opens for it).

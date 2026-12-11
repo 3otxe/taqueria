@@ -130,6 +130,8 @@ pub struct Story {
     pub segments: Vec<u64>,
     /// Per segment: its video file, for video frames (live data). Shorter than `segments` = none.
     pub videos: Vec<Option<String>>,
+    /// Per segment: you already liked it (live data). Shorter than `segments` = not liked.
+    pub liked: Vec<bool>,
 }
 
 pub fn users() -> Vec<User> {
@@ -305,6 +307,7 @@ pub fn stories() -> Vec<Story> {
     (0..24u64)
         .map(|i| Story {
             videos: Vec::new(),
+            liked: Vec::new(),
             user: 2 + i * 3,
             seen: i > 15,
             segments: (0..2 + rng.below(4)).map(|_| rng.next_u64()).collect(),

@@ -23,8 +23,10 @@ const COLUMN: f32 = 470.;
 const MEDIA_W: f32 = COLUMN - 2.;
 const MAX_IMAGE_H: f32 = COLUMN * 4. / 3.;
 const RAIL_W: f32 = 319.;
-/// Content width at which the "Suggested for you" rail appears (column + rail + gutters).
-const RAIL_MIN_W: f32 = COLUMN + RAIL_W + 160.;
+/// Column and rail are one centered group this far apart.
+const RAIL_GAP: f32 = 64.;
+/// Content width at which the "Suggested for you" rail appears (group + 48 px gutters).
+const RAIL_MIN_W: f32 = COLUMN + RAIL_GAP + RAIL_W + 96.;
 const STORY_AVATAR: f32 = 74.;
 /// Ring outer size for a 74 px avatar: 3.5 gap + 3.2 stroke per side (see `ui::story_ring`).
 const STORY_RING: f32 = STORY_AVATAR + 2. * (3.5 + 3.2);
@@ -41,6 +43,24 @@ pub struct OpenStory {
     pub origin: Bounds<Pixels>,
     /// Avatar rects index-aligned with `stories` (empty: the viewer guesses).
     pub origins: Vec<Bounds<Pixels>>,
+}
+
+/// Gap kept above a post that J/K scrolled into place.
+const POST_TOP: f32 = 8.;
+
+/// A spring gliding the list so post item `ix` sits `POST_TOP` below the top edge. The distance is
+/// re-measured every frame (rows measure as they appear); `applied` is what's been scrolled so far.
+struct NavScroll {
+    spring: Animated<f32>,
+    applied: f32,
+    ix: usize,
+    dir: f32,
+    t0: std::time::Instant,
+}
+
+/// Height of a post's media box (Instagram clamps it between 3:4 and 1.91:1).
+fn media_h(p: &Post) -> f32 {
+    (MEDIA_W / p.aspect.ratio().clamp(0.75, 1.91)).min(MAX_IMAGE_H)
 }
 
 #[derive(Default)]
@@ -74,6 +94,22 @@ pub struct FeedView {
     /// The story tray has come back (posts can show before it does).
     stories_loaded: bool,
     loaded: bool,
+    /// The rail is showing (set by `render`; items leave room for it).
+    wide: bool,
+    /// A refresh is in flight; the old posts stay until the new ones land.
+    refreshing: Option<Task<()>>,
+    refresh_p: Animated<f32>,
+    refresh_t0: std::time::Instant,
+    /// Smooth scroll back to the top: (spring, distance already applied).
+    to_top: Option<(Animated<f32>, f32)>,
+    /// Keyboard "current" post (index into `posts`): set by J/K and the action keys, dropped
+    /// when the wheel moves the list (then it's whichever post is nearest the top).
+    cur: Option<usize>,
+    /// List position once `cur`'s scroll settled; a different one later means the wheel took over.
+    cur_at: Option<gpui_kit::ListOffset>,
+    /// J/K glide in flight.
+    nav: Option<NavScroll>,
+    top_btn: Animated<f32>,
     list: ListState,
     fx: HashMap<u64, PostFx>,
     /// Posts whose caption "more" was clicked.
@@ -157,6 +193,15 @@ impl FeedView {
             stories: Default::default(),
             stories_loaded: false,
             loaded: false,
+            wide: false,
+            refreshing: None,
+            refresh_p: Animated::fade(0.0, Spring::SMOOTH),
+            refresh_t0: std::time::Instant::now(),
+            to_top: None,
+            cur: None,
+            cur_at: None,
+            nav: None,
+            top_btn: Animated::new(0.0, Spring::SNAPPY),
             list: ListState::new(0, ListAlignment::Top, px(800.)),
             fx: HashMap::new(),
             expanded: HashSet::new(),
@@ -165,13 +210,133 @@ impl FeedView {
             tray_avatars: Default::default(),
             tray_x: None,
             suggested: Vec::new(),
-            appear: Animated::fade(0.0, Spring::SMOOTH),
+            appear: Animated::fade(0.0, Spring::QUICK),
             paging: None,
             exhausted: false,
             sheet: None,
             focus: cx.focus_handle(),
             _load: load,
         }
+    }
+
+    /// Glide to the first row in one continuous spring, however far down.
+    pub fn scroll_top(&mut self, cx: &mut Context<Self>) {
+        self.to_top = Some((Animated::new(0.0, Spring::SMOOTH), 0.0));
+        self.nav = None;
+        self.cur = None;
+        cx.notify();
+    }
+
+    /// Post nearest the top edge (what J/K/L/S act on): the keyboard's pick, else the first post
+    /// with more than its header still on screen.
+    fn current(&self) -> Option<usize> {
+        let n = self.posts.len();
+        if n == 0 {
+            return None;
+        }
+        if let Some(c) = self.cur {
+            return Some(c.min(n - 1));
+        }
+        let vp = self.list.viewport_bounds();
+        let ix = (1..=n).find(|&i| self.list.bounds_for_item(i).is_some_and(|b| (b.bottom() - vp.top()).as_f32() > 120. * ui::zoom::zoom()));
+        Some(ix.unwrap_or_else(|| self.list.logical_scroll_top().item_ix.clamp(1, n)) - 1)
+    }
+
+    /// J / K: glide so the next / previous post's top sits just under the top edge. When the
+    /// current post isn't lined up yet (never navigated, or scrolled into), the first press lines it up.
+    fn step_post(&mut self, dir: i32, cx: &mut Context<Self>) {
+        let Some(cur) = self.current() else { return };
+        let vp = self.list.viewport_bounds();
+        let off = self.list.bounds_for_item(cur + 1).map_or(0., |b| (b.top() - vp.top()).as_f32() - ui::px(POST_TOP).as_f32());
+        let slack = 20. * ui::zoom::zoom();
+        let to = if self.cur.is_none() && (dir > 0 && off > slack || dir < 0 && off < -slack) { cur } else { (cur as i32 + dir).clamp(0, self.posts.len() as i32 - 1) as usize };
+        self.cur = Some(to);
+        self.cur_at = None;
+        self.to_top = None;
+        self.nav = Some(NavScroll { spring: Animated::new(0.0, Spring::SMOOTH), applied: 0., ix: to + 1, dir: if to < cur || (to == cur && off < 0.) { -1. } else { 1. }, t0: std::time::Instant::now() });
+        cx.notify();
+    }
+
+    /// A navigation key from the shell. False: not for the feed (it falls through).
+    pub fn nav(&mut self, k: crate::shell::NavKey, cx: &mut Context<Self>) -> bool {
+        use crate::shell::NavKey::*;
+        if self.sheet.is_some() || !self.loaded {
+            return false;
+        }
+        match k {
+            Next => self.step_post(1, cx),
+            Prev => self.step_post(-1, cx),
+            Like | Save | Open | Mute | Play => {
+                let Some(ix) = self.current() else { return false };
+                let p = self.posts[ix].clone();
+                let video = p.video.clone().filter(|_| p.slides.is_empty());
+                let key = format!("post-{}", p.id);
+                match (k, video) {
+                    (Like, _) => self.toggle_like(ix, false, cx),
+                    (Save, _) => crate::widgets::toggle_saved(cx, &p),
+                    (Open, _) => crate::shell::open_post_in(cx, std::sync::Arc::new(self.posts.clone()), ix),
+                    (Mute, Some(_)) => {
+                        crate::media::toggle_mute(cx, &key);
+                    }
+                    // Same as clicking the video: a pause sticks until it scrolls away.
+                    (Play, Some(url)) => {
+                        // Read before toggling: the player pauses asynchronously.
+                        let was_playing = crate::media::is_playing(cx, &key);
+                        crate::media::toggle_video(cx, &key, &url, MEDIA_W, media_h(&p), true);
+                        crate::media::hold(cx, &key, was_playing);
+                    }
+                    _ => return false,
+                }
+                // Show which post that was, without moving the list.
+                self.cur = Some(ix);
+                self.cur_at = None;
+                cx.refresh_windows();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Re-fetch the feed (Home click, Ctrl+R, F5): the current posts stay up with a slim progress
+    /// bar until the new ones are ready, then swap in at the top.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.scroll_top(cx);
+        if self.refreshing.is_some() || !self.loaded {
+            return;
+        }
+        self.refresh_t0 = std::time::Instant::now();
+        let data = cx.global::<Data>().0.clone();
+        self.refreshing = Some(cx.spawn(async move |this, cx| {
+            let posts = cx.background_spawn({
+                let data = data.clone();
+                async move { data.feed() }
+            });
+            let stories = cx.background_spawn({
+                let data = data.clone();
+                async move { data.stories() }
+            });
+            let suggested = cx.background_spawn(async move { data.suggested() });
+            let (posts, stories, suggested) = (posts.await, stories.await, suggested.await);
+            this.update(cx, |v, cx| {
+                crate::data::refresh_users(cx);
+                // An empty answer is a failed fetch: keep what's on screen.
+                if !posts.is_empty() {
+                    v.paging = None;
+                    v.exhausted = false;
+                    v.cur = None;
+                    v.nav = None;
+                    v.list.reset(posts.len() + 2);
+                    v.posts = posts;
+                    v.stories = std::sync::Arc::new(stories);
+                    v.suggested = suggested;
+                    v.list.remeasure();
+                }
+                v.refreshing = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
     }
 
     /// Fetch the next page on a worker and append it; an empty page ends paging.
@@ -286,7 +451,15 @@ impl FeedView {
                 self.post(ix - 1, window, cx)
             }
         };
-        div().w_full().flex().justify_center().child(item).into_any_element()
+        // 502 = the tray's width; posts center inside it, so the column and tray stay aligned.
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .justify_center()
+            .child(div().w(px(COLUMN + 32.)).flex_shrink_0().flex().justify_center().child(item))
+            .when(self.wide, |d| d.child(div().w(px(RAIL_GAP + RAIL_W)).flex_shrink_0()))
+            .into_any_element()
     }
 
     fn story_tray(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -356,7 +529,8 @@ impl FeedView {
         let burst = fx.and_then(|f| Some((f.burst_scale.as_ref()?.value(), f.burst_fade.as_ref()?.value(), f.burst_rot)));
         let roll = fx.and_then(|f| f.roll.as_ref()).map(|(old, a)| (old.clone(), a.value()));
         // Instagram clamps media between 3:4 and 1.91:1.
-        let img_h = (MEDIA_W / p.aspect.ratio().clamp(0.75, 1.91)).min(MAX_IMAGE_H);
+        let img_h = media_h(&p);
+        let cur_p = crate::widgets::spring_to(ElementId::NamedInteger("post-cur".into(), p.id), 0., if self.cur == Some(ix) { 1. } else { 0. }, Spring::SNAPPY, true, window, cx);
         let unseen_story = self.stories.iter().any(|s| s.user == u.id && !crate::data::story_seen(cx, s.user, s.seen));
         // Mock posts have no "suggested" flag; mark every 4th. Live feed posts come without one.
         let suggested = !crate::data::is_live(cx) && ix % 4 == 3;
@@ -370,6 +544,10 @@ impl FeedView {
             .border_color(t.border)
             // Dots sit in the action row, 23 px below the media (centre of the 46 px row).
             .child(carousel(ElementId::NamedInteger("post".into(), p.id), &p, MEDIA_W, img_h).radius(px(5.)).autoplay())
+            .on_mouse_down(gpui_kit::MouseButton::Right, {
+                let post = p.clone();
+                move |e, _, cx| crate::ctxmenu::post_menu(cx, e.position, &post)
+            })
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if e.click_count() == 2 {
                     this.burst(ix, cx);
@@ -415,9 +593,12 @@ impl FeedView {
         div()
             .w(px(COLUMN))
             .mx_auto()
+            .relative()
             .pb(px(20.))
             .flex()
             .flex_col()
+            // The keyboard's current post: a slim accent tick beside its header, fading in and out.
+            .when(cur_p > 0.01, |d| d.child(div().absolute().left(px(-14.)).top(px(2.)).w(px(3.)).h(px(40.)).rounded(radius::FULL).bg(t.accent).opacity(cur_p)))
             .child(
                 div()
                     .h(px(44.))
@@ -443,7 +624,7 @@ impl FeedView {
                     )
                     .child(div().flex_1())
                     .when(suggested, |d| d.child(follow_toggle(ElementId::NamedInteger("follow".into(), p.id), u.id, false, false, false, cx).mr_2()))
-                    .child(div().mr(px(-8.)).child(action("ellipsis").on_click({
+                    .child(div().mr(px(-8.)).child(action("ellipsis").tooltip("More options").on_click({
                         let post = p.clone();
                         cx.listener(move |this, _, window, cx| this.open_sheet(SheetKind::Options(post.clone()), window, cx))
                     }))),
@@ -461,6 +642,7 @@ impl FeedView {
                         IconButton::new(ElementId::NamedInteger("like".into(), p.id), if liked { "heart-fill" } else { "heart" })
                             .side(24. * like_scale)
                             .color(if liked { t.heart } else { t.text })
+                            .tooltip(if liked { "Unlike" } else { "Like" })
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_like(ix, false, cx))),
                     )
                     // Counts sit beside their icons, as on Instagram web; the like count opens "Likes".
@@ -474,24 +656,21 @@ impl FeedView {
                                 .on_click(cx.listener(move |this, _, window, cx| this.open_sheet(SheetKind::Likers(post.clone()), window, cx))),
                         )
                     })
-                    .child(action("message-circle").on_click({
-                        let post = p.clone();
-                        move |_, _, cx| crate::shell::open_post(cx, post.clone())
-                    }))
+                    .child(action("message-circle").tooltip("Comment").on_click(cx.listener(move |this, _, _, cx| crate::shell::open_post_in(cx, std::sync::Arc::new(this.posts.clone()), ix))))
                     .children(count(p.comments))
                     .child({
                         let (post, on) = (p.clone(), crate::data::is_reposted(cx, p.id));
-                        action("repeat-2").color(if on { t.accent } else { t.text }).on_click(move |_, _, cx| crate::data::set_reposted(cx, &post, !on))
+                        action("repeat-2").tooltip("Repost").color(if on { t.accent } else { t.text }).on_click(move |_, _, cx| crate::data::set_reposted(cx, &post, !on))
                     })
                     .children(count(reposts))
                     .child({
                         let post = p.clone();
-                        action("send").on_click(cx.listener(move |this, _, window, cx| this.open_sheet(SheetKind::Share(post.clone()), window, cx)))
+                        action("send").tooltip("Share").on_click(cx.listener(move |this, _, window, cx| this.open_sheet(SheetKind::Share(post.clone()), window, cx)))
                     })
                     .children(count(shares))
                     .child(div().flex_1())
                     .child(
-                        IconButton::new(ElementId::NamedInteger("bookmark".into(), p.id), if saved { "bookmark-fill" } else { "bookmark" }).side(24.).color(t.text).on_click({
+                        IconButton::new(ElementId::NamedInteger("bookmark".into(), p.id), if saved { "bookmark-fill" } else { "bookmark" }).side(24.).color(t.text).tooltip(if saved { "Remove from saved" } else { "Save" }).on_click({
                             let post = p.clone();
                             move |_, _, cx| crate::widgets::toggle_saved(cx, &post)
                         }),
@@ -647,6 +826,74 @@ impl Render for FeedView {
             }
         }
         moving |= self.appear.tick();
+        if let Some((s, applied)) = &mut self.to_top {
+            let vp = self.list.viewport_bounds();
+            // Item 0 not laid out yet (far down): keep the target two screens ahead so the glide
+            // runs at speed, then it decelerates onto the exact distance once item 0 is in reach.
+            let dist = match self.list.bounds_for_item(0) {
+                Some(b) => (vp.top() - b.top()).as_f32().max(0.),
+                None if self.list.logical_scroll_top().item_ix > 0 => vp.size.height.as_f32() * 2.,
+                None => 0.,
+            };
+            if (*applied - dist - s.target()).abs() > 0.5 {
+                s.animate_to(*applied - dist);
+            }
+            let still = s.tick();
+            self.list.scroll_by(px(s.value() - *applied));
+            *applied = s.value();
+            if still {
+                moving = true;
+            } else {
+                self.to_top = None;
+            }
+        }
+        if let Some(n) = &mut self.nav {
+            let vp = self.list.viewport_bounds();
+            // Rows above the list's top and rows never laid out have no rect: aim a bit past the
+            // viewport in the travel direction until they do.
+            let want = match self.list.bounds_for_item(n.ix) {
+                Some(b) => (b.top() - vp.top()).as_f32() - ui::px(POST_TOP).as_f32(),
+                None => n.dir * vp.size.height.as_f32() * 0.6,
+            };
+            if (n.applied + want - n.spring.target()).abs() > 0.5 {
+                n.spring.animate_to(n.applied + want);
+            }
+            let still = n.spring.tick();
+            self.list.scroll_by(gpui_kit::px(n.spring.value() - n.applied));
+            n.applied = n.spring.value();
+            // The cap ends a glide that can't finish (last posts can't reach the top edge).
+            if still && n.t0.elapsed() < Duration::from_millis(900) {
+                moving = true;
+            } else {
+                self.nav = None;
+                self.cur_at = None;
+                // One more frame, then the settled position is recorded below.
+                moving = true;
+            }
+        } else if self.cur.is_some() {
+            let now = self.list.logical_scroll_top();
+            match self.cur_at {
+                None => self.cur_at = Some(now),
+                // The wheel (or a scrollbar drag) moved the list: the nearest-to-top post is current again.
+                Some(at) if at.item_ix != now.item_ix || (at.offset_in_item - now.offset_in_item).as_f32().abs() > 1. => {
+                    self.cur = None;
+                    self.cur_at = None;
+                }
+                _ => {}
+            }
+        }
+        // Decode the next few posts' first images ahead of the scroll so they are there on arrival.
+        if self.loaded {
+            let scale = window.scale_factor() * ui::zoom::zoom();
+            for p in self.posts.iter().skip(self.list.logical_scroll_top().item_ix.saturating_sub(1)).take(4) {
+                let h = (MEDIA_W / p.aspect.ratio().clamp(0.75, 1.91)).min(MAX_IMAGE_H);
+                crate::images::get(crate::images::ImageKey::new(p.image_seed, MEDIA_W, h, scale), cx);
+            }
+        }
+        let far = self.list.logical_scroll_top().item_ix >= 2;
+        self.top_btn.animate_to(if far { 1.0 } else { 0.0 });
+        self.refresh_p.animate_to(if self.refreshing.is_some() { 1.0 } else { 0.0 });
+        moving |= self.top_btn.tick() | self.refresh_p.tick() | self.refreshing.is_some();
         motion::drive(window, moving);
         if self.sheet.as_ref().is_some_and(|s| s.read(cx).is_closed()) {
             self.sheet = None;
@@ -664,7 +911,19 @@ impl Render for FeedView {
             .opacity(1. - a)
             .child(div().flex().flex_row().gap_3().children((0..5).map(|_| skeleton(cx).size(px(STORY_RING)).rounded(radius::FULL))))
             .child(skeleton(cx).w(px(COLUMN)).h(px(COLUMN)).rounded(radius::LG));
-        let wide = window.viewport_size().width.as_f32() - crate::shell::SIDEBAR_W >= RAIL_MIN_W;
+        let content_w = ui::zoom::viewport(window).width - crate::shell::sidebar_w(window);
+        // Only maximized/fullscreen windows show the rail (a plain resize re-renders, so this tracks maximize/restore).
+        self.wide = (window.is_maximized() || window.is_fullscreen()) && content_w >= RAIL_MIN_W;
+        let wide = self.wide;
+        // Rows are 502 wide (the tray), plus the rail's share when it shows; the group sits centered.
+        let row_w = COLUMN + 32. + if wide { RAIL_GAP + RAIL_W } else { 0. };
+        let row_x = (content_w - row_w) / 2.;
+        let rail_x = row_x + 16. + COLUMN + RAIL_GAP;
+        let col_mid = row_x + (COLUMN + 32.) / 2.;
+        let (top_p, load_p) = (self.top_btn.value(), self.refresh_p.value());
+        let phase = (self.refresh_t0.elapsed().as_secs_f32() * 0.9).fract();
+        let seg = COLUMN * 0.4;
+        let t = theme(cx).clone();
         div()
             .size_full()
             .relative()
@@ -681,7 +940,34 @@ impl Render for FeedView {
                         .flex_row()
                         .opacity(a)
                         .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_item(ix, window, cx))).flex_1().h_full())
-                        .when(wide, |d| d.child(self.rail(window, cx))),
+                        .when(wide, |d| d.child(self.rail(rail_x, window, cx))),
+                )
+            })
+            .when(load_p > 0.01, |d| {
+                d.child(
+                    div().absolute().top_0().left(px(col_mid - COLUMN / 2.)).w(px(COLUMN)).h(px(2.)).overflow_hidden().opacity(load_p).child(
+                        div().absolute().top_0().h(px(2.)).w(px(seg)).left(px(-seg + phase * (COLUMN + seg))).rounded(radius::FULL).bg(t.accent),
+                    ),
+                )
+            })
+            .when(top_p > 0.01, |d| {
+                d.child(
+                    div()
+                        .id("feed-top")
+                        .absolute()
+                        .top(px(16. - 8. * (1. - top_p)))
+                        .left(px(col_mid - 20.))
+                        .size(px(40.))
+                        .rounded(radius::FULL)
+                        .bg(t.surface3)
+                        .shadow(t.e2())
+                        .opacity(top_p.min(1.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.scroll_top(cx)))
+                        .child(ui::icon("chevron-down", 20., t.text).with_transformation(Transformation::rotate(radians(std::f32::consts::PI)))),
                 )
             })
             .when(a < 0.999, |d| d.child(placeholder))
@@ -726,7 +1012,7 @@ fn feed_skeleton_row(cx: &App) -> impl IntoElement {
 
 impl FeedView {
     /// Right column: your account and follow suggestions.
-    fn rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn rail(&self, x: f32, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let me = user(cx, 0).clone();
         let semi = |ty: Type, c: Hsla| div().type_style(ty).font_weight(FontWeight::SEMIBOLD).text_color(c);
@@ -754,11 +1040,11 @@ impl FeedView {
         let switch = semi(Type::Caption, t.accent).id("rail-switch").cursor_pointer().on_click(|_, _, cx| crate::shell::open_accounts(cx)).child("Switch").into_any_element();
         let live = crate::data::is_live(cx);
         let mut col = div()
-            .w(px(64. + RAIL_W + 32.))
-            .flex_shrink_0()
+            .absolute()
+            .top_0()
+            .left(px(x))
+            .w(px(RAIL_W))
             .pt(px(36.))
-            .pl(px(64.))
-            .pr(px(32.))
             .flex()
             .flex_col()
             .child(row(&me, name, switch, window, cx))

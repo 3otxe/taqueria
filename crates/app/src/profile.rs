@@ -63,14 +63,93 @@ struct ProfileUi {
     /// (user, tab) → Saved / Reposts / Tagged posts (a saved collection: tab 1000 + index);
     /// `None` while loading.
     tabs: HashMap<(u64, usize), Option<Vec<Post>>>,
+    /// Why a tab came back empty (offline, logged out…); "Try again" clears it and the tab.
+    tab_fails: HashMap<(u64, usize), String>,
     /// Your saved collections (`None` until loaded).
     collections: Option<Vec<crate::data::SavedCollection>>,
     /// Saved tab: the collection picked (index into `collections`).
     saved_pick: Option<usize>,
     /// Bumped to reload every profile (after editing yours).
     epoch: u64,
+    /// The profile's grid as drawn last frame, keyed (user, tab): what the arrow keys walk.
+    grid: Option<((u64, usize), Arc<Vec<Post>>)>,
+    /// Arrow-key highlight: the grid key and the tile in it.
+    sel: Option<((u64, usize), usize)>,
+    /// Bumped per arrow press (keys the highlighted tile's rect tracker).
+    sel_seq: u64,
+    /// Scroll glide bringing the highlighted tile into view.
+    reveal: Option<Reveal>,
+    /// The profile page's scroll position.
+    scroll: ScrollHandle,
 }
 impl Global for ProfileUi {}
+
+struct Reveal {
+    spring: motion::Animated<f32>,
+    applied: f32,
+    t0: std::time::Instant,
+}
+
+/// Glide the profile's scroll so the highlighted tile (`rect`, last painted) is fully on screen.
+/// Re-measured every frame; ends when it fits, or after 900 ms.
+fn reveal(rect: Option<Bounds<gpui_kit::Pixels>>, window: &mut Window, cx: &mut App) {
+    let ui = cx.default_global::<ProfileUi>();
+    let handle = ui.scroll.clone();
+    let Some(r) = ui.reveal.as_mut() else { return };
+    let mut done = r.t0.elapsed() > std::time::Duration::from_millis(900);
+    if let Some(b) = rect {
+        let top = px(crate::shell::TITLE_H + 12.);
+        let bottom = window.viewport_size().height - px(12.);
+        let want = if b.top() < top {
+            (b.top() - top).as_f32()
+        } else if b.bottom() > bottom {
+            (b.bottom() - bottom).as_f32()
+        } else {
+            0.
+        };
+        if (r.applied + want - r.spring.target()).abs() > 0.5 {
+            r.spring.animate_to(r.applied + want);
+        }
+        let still = r.spring.tick();
+        let o = handle.offset();
+        let y = (o.y.as_f32() - (r.spring.value() - r.applied)).clamp(-handle.max_offset().y.as_f32(), 0.);
+        handle.set_offset(point(o.x, gpui_kit::px(y)));
+        r.applied = r.spring.value();
+        done |= !still;
+    }
+    if done {
+        ui.reveal = None;
+    }
+    motion::drive(window, !done);
+}
+
+/// Arrow keys / Enter on the profile's post grid (3 columns). False: no grid on screen, or not
+/// a key for it.
+pub fn nav(k: crate::shell::NavKey, cx: &mut App) -> bool {
+    use crate::shell::NavKey::*;
+    let ui = cx.default_global::<ProfileUi>();
+    let Some((key, posts)) = ui.grid.clone().filter(|(_, p)| !p.is_empty()) else { return false };
+    let n = posts.len();
+    let cur = ui.sel.filter(|(k, _)| *k == key).map(|(_, i)| i);
+    let to = match (k, cur) {
+        (Open, Some(i)) => {
+            crate::shell::open_post_in(cx, posts, i);
+            return true;
+        }
+        (Left, Some(i)) => i.saturating_sub(1),
+        (Right, Some(i)) => (i + 1).min(n - 1),
+        (Up, Some(i)) if i >= 3 => i - 3,
+        (Down, Some(i)) if i / 3 < (n - 1) / 3 => (i + 3).min(n - 1),
+        (Up | Down, Some(i)) => i,
+        (Left | Right | Up | Down, None) => 0,
+        _ => return false,
+    };
+    ui.sel = Some((key, to));
+    ui.sel_seq += 1;
+    ui.reveal = Some(Reveal { spring: motion::Animated::new(0.0, motion::Spring::SMOOTH), applied: 0., t0: std::time::Instant::now() });
+    cx.refresh_windows();
+    true
+}
 
 fn state_of(user: u64, cx: &mut App) -> ProfileState {
     cx.default_global::<ProfileUi>().users.get(&user).copied().unwrap_or_default()
@@ -79,6 +158,14 @@ fn state_of(user: u64, cx: &mut App) -> ProfileState {
 fn update_state(user: u64, cx: &mut App, f: impl FnOnce(&mut ProfileState)) {
     f(cx.default_global::<ProfileUi>().users.entry(user).or_default());
     cx.refresh_windows();
+}
+
+/// Your own profile opens on the Saved tab (More menu).
+pub fn show_saved_tab(cx: &mut App) {
+    update_state(0, cx, |s| {
+        s.from = s.tab;
+        s.tab = 1;
+    });
 }
 
 fn not_yet(cx: &mut App, what: &str) {
@@ -182,7 +269,7 @@ fn close_list(cx: &mut App) {
 }
 
 /// Their conversation, or a toast when there's none.
-fn message(user: u64, cx: &mut App) {
+pub(crate) fn message(user: u64, cx: &mut App) {
     let source = cx.global::<Data>().0.clone();
     cx.spawn(async move |cx| {
         let thread = cx.background_executor().spawn(async move { source.thread_for_user(user) }).await;
@@ -196,28 +283,63 @@ fn message(user: u64, cx: &mut App) {
 
 /// Three-column photo grid (profile tabs, hashtag and place pages); a tile opens the post.
 pub(crate) fn post_grid(prefix: &'static str, posts: &[Post], tile_w: f32, tile_h: f32, window: &mut Window, cx: &mut App) -> AnyElement {
+    post_grid_sel(prefix, posts, 3, tile_w, tile_h, None, window, cx)
+}
+
+/// `post_grid` with `cols` columns (Explore goes to 4 on wide windows).
+pub(crate) fn post_grid_cols(prefix: &'static str, posts: &[Post], cols: usize, tile_w: f32, tile_h: f32, window: &mut Window, cx: &mut App) -> AnyElement {
+    post_grid_sel(prefix, posts, cols, tile_w, tile_h, None, window, cx)
+}
+
+/// `post_grid`, opening posts with the whole grid as Left / Right neighbours. With `focus` (this is
+/// the profile's own grid, keyed by (user, tab)) the arrow-key highlight shows and is kept in view.
+fn post_grid_sel(prefix: &'static str, posts: &[Post], cols: usize, tile_w: f32, tile_h: f32, focus: Option<(u64, usize)>, window: &mut Window, cx: &mut App) -> AnyElement {
+    let list = Arc::new(posts.to_vec());
+    let ui_state = cx.default_global::<ProfileUi>();
+    let sel = focus.and_then(|key| {
+        ui_state.grid = Some((key, list.clone()));
+        ui_state.sel.filter(|(k, _)| *k == key).map(|(_, i)| i).filter(|&i| i < posts.len())
+    });
+    let seq = ui_state.sel_seq;
+    // Fresh rect cell per selection, so a stale one from an earlier visit to this tile can't end the scroll early.
+    let mut tracker = sel.map(|_| {
+        let (cell, el) = crate::media_view::track(ElementId::NamedInteger("profile-sel".into(), seq), window, cx);
+        reveal(cell.get(), window, cx);
+        el
+    });
             div()
-                .w(px(3. * tile_w + 2.))
+                .w(px(cols as f32 * tile_w + (cols - 1) as f32))
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .gap(px(1.))
-                .children(posts.iter().map(|post| {
+                .children(posts.iter().enumerate().map(|(i, post)| {
                     let id = ElementId::NamedInteger(prefix.into(), post.id);
                     // Shared press/hover springs: the overlay fades instead of popping.
                     let (press, _, hover) = ui::use_press(&id, window, cx);
-                    let tile = div().id(id).relative().cursor_pointer().on_click({
+                    let focused = if focus.is_some() { crate::widgets::spring_to(ElementId::NamedInteger(format!("{prefix}-sel").into(), post.id), 0., if sel == Some(i) { 1. } else { 0. }, motion::Spring::SNAPPY, true, window, cx) } else { 0. };
+                    let tile = div().id(id).relative().cursor_pointer().on_mouse_down(gpui_kit::MouseButton::Right, {
                         let post = post.clone();
-                        move |_, _, cx| crate::shell::open_post(cx, post.clone())
+                        move |e, _, cx| crate::ctxmenu::post_menu(cx, e.position, &post)
+                    }).on_click({
+                        let list = list.clone();
+                        move |_, _, cx| crate::shell::open_post_in(cx, list.clone(), i)
                     });
-                    ui::press_handlers(tile, &press, true)
+                ui::press_handlers(tile, &press, true)
+                        .active(|s| s.opacity(0.88))
                         .child(photo(ElementId::NamedInteger(format!("{prefix}-photo").into(), post.id), post.image_seed, tile_w, tile_h))
+                        .children(if sel == Some(i) { tracker.take() } else { None })
+                        // Instagram's corner badge: reel, or several photos.
+                        .when_some(if post.video.is_some() { Some("clapperboard-fill") } else if post.slides.len() > 1 { Some("copy") } else { None }, |d, glyph| {
+                            d.child(div().absolute().top(px(10.)).right(px(10.)).child(icon(glyph, 20., gpui_kit::white())))
+                        })
+                        .when(focused > 0.01, |d| d.child(div().absolute().inset_0().border_2().border_color(gpui_kit::white()).opacity(focused * 0.9)))
                         .child(
                             div()
                                 .absolute()
                                 .inset_0()
                                 .bg(gpui_kit::hsla(0., 0., 0., 0.7))
-                                .opacity(hover)
+                                .opacity(hover.max(focused))
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -290,10 +412,10 @@ fn tab_posts(user: u64, tab: usize, cx: &mut App) -> Option<Vec<Post>> {
     cx.default_global::<ProfileUi>().tabs.insert((user, tab), None);
     let source = cx.global::<Data>().0.clone();
     cx.spawn(async move |cx| {
-        let posts = cx
+        let (posts, err) = cx
             .background_executor()
             .spawn(async move {
-                match tab {
+                net::health::track(|| match tab {
                     1 => source.saved(None),
                     2 => source.reposts(user),
                     3 => source.tagged(user),
@@ -302,11 +424,14 @@ fn tab_posts(user: u64, tab: usize, cx: &mut App) -> Option<Vec<Post>> {
                         let cols = source.collections();
                         cols.get(tab - 1000).map(|c| source.saved(Some(&c.id))).unwrap_or_default()
                     }
-                }
+                })
             })
             .await;
         let _ = cx.update(|cx| {
             crate::data::refresh_users(cx);
+            if let Some(why) = err.filter(|_| posts.is_empty()) {
+                cx.default_global::<ProfileUi>().tab_fails.insert((user, tab), why);
+            }
             cx.default_global::<ProfileUi>().tabs.insert((user, tab), Some(posts));
             cx.refresh_windows();
         });
@@ -354,23 +479,28 @@ pub fn reload(cx: &mut App) {
     let ui = cx.default_global::<ProfileUi>();
     ui.epoch += 1;
     ui.tabs.clear();
+    ui.tab_fails.clear();
     ui.collections = None;
     cx.refresh_windows();
 }
 
-fn load(user: u64, window: &mut Window, cx: &mut App) -> Option<ProfileData> {
+/// The profile, or why it didn't load. Retrying restarts the load.
+fn load(user: u64, window: &mut Window, cx: &mut App) -> (Option<ProfileData>, Option<(String, Entity<bool>)>) {
     let epoch = cx.default_global::<ProfileUi>().epoch;
     let key = user ^ (epoch << 48);
     let data = window.use_keyed_state(ElementId::NamedInteger("profile-data".into(), key), cx, |_, _| None::<ProfileData>);
     let started = window.use_keyed_state(ElementId::NamedInteger("profile-started".into(), key), cx, |_, _| false);
+    let failed = window.use_keyed_state(ElementId::NamedInteger("profile-failed".into(), key), cx, |_, _| None::<String>);
     if !*started.read(cx) {
         started.update(cx, |s, _| *s = true);
+        failed.update(cx, |f, _| *f = None);
         let source = cx.global::<Data>().0.clone();
-        let data = data.clone();
+        let (data, failed) = (data.clone(), failed.clone());
         cx.spawn(async move |cx| {
-            let loaded = cx.background_executor().spawn(async move { source.profile(user) }).await;
+            let (loaded, err) = cx.background_executor().spawn(async move { net::health::track(|| source.profile(user)) }).await;
             let _ = cx.update(|cx| {
                 crate::data::refresh_users(cx);
+                failed.update(cx, |f, _| *f = err.filter(|_| loaded.is_none()));
                 data.update(cx, |d, cx| {
                     *d = loaded;
                     cx.notify();
@@ -380,7 +510,8 @@ fn load(user: u64, window: &mut Window, cx: &mut App) -> Option<ProfileData> {
         })
         .detach();
     }
-    data.read(cx).clone()
+    let why = failed.read(cx).clone().map(|w| (w, started));
+    (data.read(cx).clone(), why)
 }
 
 /// Open a highlight in the story viewer once its frames are loaded.
@@ -392,7 +523,7 @@ fn open_highlight(owner: u64, key: String, origin: Bounds<gpui_kit::Pixels>, cx:
             return;
         }
         let _ = cx.update(|cx| {
-            let story = mock::Story { user: owner, seen: true, segments: frames, videos: Vec::new() };
+            let story = mock::Story { user: owner, seen: true, segments: frames, videos: Vec::new(), liked: Vec::new() };
             crate::shell::open_story(cx, crate::feed::OpenStory { stories: Arc::new(vec![story]), index: 0, origin, origins: vec![] });
         });
     })
@@ -401,22 +532,34 @@ fn open_highlight(owner: u64, key: String, origin: Bounds<gpui_kit::Pixels>, cx:
 
 impl RenderOnce for Profile {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Set again below only if a post grid is on screen this frame.
+        cx.default_global::<ProfileUi>().grid = None;
         let t = theme(cx).clone();
         let own = self.user == 0;
-        let grid_w = (window.viewport_size().width.as_f32() / ui::zoom::zoom() - CHROME_W).clamp(300., GRID_MAX_W);
+        let grid_w = (ui::zoom::viewport(window).width - CHROME_W).clamp(300., GRID_MAX_W);
         let tile_w = ((grid_w - 2.) / 3.).floor();
         let tile_h = (tile_w * 4. / 3.).floor();
-        let Some(p) = load(self.user, window, cx) else {
-            // Skeleton header while the profile loads.
-            return div()
-                .id("profile")
-                .size_full()
-                .child(
-                    div().pt(px(56.)).flex().flex_row().justify_center().gap(px(48.)).child(skeleton(cx).size(px(150.)).rounded(radius::FULL)).child(
-                        div().flex().flex_col().gap_4().pt(px(20.)).child(skeleton(cx).w(px(180.)).h(px(22.))).child(skeleton(cx).w(px(260.)).h(px(16.))).child(skeleton(cx).w(px(220.)).h(px(16.))),
-                    ),
-                )
-                .into_any_element();
+        let (loaded, failed) = load(self.user, window, cx);
+        let Some(p) = loaded else {
+            let body = match failed {
+                Some((why, started)) => ui::error_state(why, move |_, cx| started.update(cx, |s, cx| {
+                    *s = false;
+                    cx.notify();
+                }), cx),
+                // Skeleton header (after 150 ms) at the real header's size.
+                None => crate::widgets::slow_skeleton("profile-skel", window, cx, |cx| {
+                    div()
+                        .pt(px(56.))
+                        .flex()
+                        .flex_row()
+                        .justify_center()
+                        .gap(px(48.))
+                        .child(skeleton(cx).size(px(150.)).rounded(radius::FULL))
+                        .child(div().flex().flex_col().gap_4().pt(px(20.)).child(skeleton(cx).w(px(180.)).h(px(22.))).child(skeleton(cx).w(px(260.)).h(px(16.))).child(skeleton(cx).w(px(220.)).h(px(16.))))
+                        .into_any_element()
+                }),
+            };
+            return div().id("profile").size_full().child(body).into_any_element();
         };
         let u = user(cx, self.user).clone();
         let ProfileState { tab, from, bio_open } = state_of(self.user, cx);
@@ -441,13 +584,13 @@ impl RenderOnce for Profile {
         let big_button = |id: &'static str, label: &'static str, primary: bool| {
             Pressable::new(id)
                 .radius(radius::LG)
-                .fill(if primary { t.accent } else { t.surface3 })
+                .fill(if primary { t.accent_fill } else { t.surface3 })
                 .flex_1()
                 .h(px(44.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().relative().type_style(Type::BodyStrong).text_color(if primary { t.on_accent } else { t.text }).child(label))
+                .child(div().relative().type_style(Type::BodyStrong).text_color(if primary { t.on_accent_fill } else { t.text }).child(label))
         };
         // Their current story: gradient ring, click plays it out of the avatar.
         let story = profile_story(self.user, window, cx);
@@ -468,6 +611,8 @@ impl RenderOnce for Profile {
                 .into_any_element(),
             None => user_avatar(&u, 150., window, cx).into_any_element(),
         };
+        let who = self.user;
+        let avatar = div().on_mouse_down(gpui_kit::MouseButton::Right, move |e, _, cx| crate::ctxmenu::profile_menu(cx, e.position, who)).child(avatar).into_any_element();
         let bio = &p.bio;
         let long_bio = bio.chars().count() > BIO_CUT;
         let bio_text: String = if bio_open || !long_bio { bio.clone() } else { format!("{}…", bio.chars().take(BIO_CUT).collect::<String>().trim_end()) };
@@ -537,7 +682,7 @@ impl RenderOnce for Profile {
                                     .gap_2()
                                     .child(div().type_style(Type::Title2).font_weight(FontWeight::BOLD).text_color(t.text).child(u.username.clone()))
                                     .when(p.verified, |d| d.child(icon("circle-check", 18., t.accent)))
-                                    .child(IconButton::new("profile-settings", if own { "settings" } else { "ellipsis" }).side(24.).color(t.text).on_click(move |_, _, cx| {
+                                    .child(IconButton::new("profile-settings", if own { "settings" } else { "ellipsis" }).side(24.).color(t.text).tooltip(if own { "Settings" } else { "More options" }).on_click(move |_, _, cx| {
                                         not_yet(cx, if own { "Settings" } else { "Profile options" })
                                     })),
                             )
@@ -665,21 +810,34 @@ impl RenderOnce for Profile {
         let pick = cx.default_global::<ProfileUi>().saved_pick;
         let extra: Option<Vec<Post>> = if !locked && (tab == 2 || tab == 3 || saved_tab) { tab_posts(self.user, if saved_tab { pick.map_or(1, |i| 1000 + i) } else { tab }, cx) } else { None };
         let saved_chips = saved_tab.then(|| saved_collections(cx)).flatten();
+        let tab_key = (self.user, if saved_tab { pick.map_or(1, |i| 1000 + i) } else { tab });
+        let tab_fail = cx.default_global::<ProfileUi>().tab_fails.get(&tab_key).cloned();
         let body = if locked {
-            empty_state("lock", "This account is private", "Follow this account to see their photos and videos.", None, &t)
+            ui::empty_state("lock", "This account is private", "Follow this account to see their photos and videos.", None, cx)
         } else if tab == 0 && !p.grid.is_empty() {
-            post_grid("grid", &p.grid, tile_w, tile_h, window, cx)
+            post_grid_sel("grid", &p.grid, 3, tile_w, tile_h, Some(tab_key), window, cx)
         } else if let Some(posts) = extra.as_ref().filter(|x| !x.is_empty()) {
-            post_grid("tabgrid", posts, tile_w, tile_h, window, cx)
+            post_grid_sel("tabgrid", posts, 3, tile_w, tile_h, Some(tab_key), window, cx)
         } else if (tab == 2 || tab == 3 || saved_tab) && extra.is_none() {
-            div().w_full().py(px(48.)).flex().justify_center().type_style(Type::Callout).text_color(t.text_secondary).child("Loading…").into_any_element()
+            crate::widgets::slow_skeleton("profile-grid-skel", window, cx, |cx| grid_skeleton(tile_w, tile_h, cx))
+        } else if let Some(why) = tab_fail {
+            ui::error_state(
+                why,
+                move |_, cx| {
+                    let ui = cx.default_global::<ProfileUi>();
+                    ui.tab_fails.remove(&tab_key);
+                    ui.tabs.remove(&tab_key);
+                    cx.refresh_windows();
+                },
+                cx,
+            )
         } else {
             match (tab, own) {
-                (0, true) => empty_state("camera", "Share Photos", "When you share photos, they will appear on your profile.", Some("Share your first photo"), &t),
-                (0, false) => empty_state("camera", "No Posts Yet", "", None, &t),
-                (1, _) => empty_state("bookmark", "Save", "Save photos you want to see again. Only you can see what you've saved.", Some("+ New collection"), &t),
-                (2, _) => empty_state("repeat-2", "Reposts", "Reposts will show up here.", None, &t),
-                _ => empty_state("square-user", "Photos of you", "When people tag you in photos, they'll appear here.", None, &t),
+                (0, true) => ui::empty_state("camera", "Share Photos", "When you share photos, they will appear on your profile.", None, cx),
+                (0, false) => ui::empty_state("camera", "No Posts Yet", "", None, cx),
+                (1, _) => ui::empty_state("bookmark", "Save", "Save photos you want to see again. Only you can see what you've saved.", None, cx),
+                (2, _) => ui::empty_state("repeat-2", "Reposts", "Reposts will show up here.", None, cx),
+                _ => ui::empty_state("square-user", "Photos of you", "When people tag you in photos, they'll appear here.", None, cx),
             }
         };
 
@@ -702,10 +860,12 @@ impl RenderOnce for Profile {
                     .child("© 2026 TAQUERIA"),
             );
 
+        let scroll = cx.default_global::<ProfileUi>().scroll.clone();
         div()
             .id("profile")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&scroll)
             .child(
                 div()
                     .py(px(32.))
@@ -793,7 +953,7 @@ fn people_list(window: &mut Window, cx: &mut App) -> gpui_kit::AnyElement {
                     .flex_row()
                     .items_center()
                     .gap_3()
-                    .child(div().id(ElementId::NamedInteger("people-avatar".into(), id)).cursor_pointer().on_click(goto).child(user_avatar(&u, 44., window, cx)))
+                    .child(div().id(ElementId::NamedInteger("people-avatar".into(), id)).cursor_pointer().on_mouse_down(gpui_kit::MouseButton::Right, move |e, _, cx| crate::ctxmenu::profile_menu(cx, e.position, id)).on_click(goto).child(user_avatar(&u, 44., window, cx)))
                     .child(
                         div()
                             .id(ElementId::NamedInteger("people-name".into(), id))
@@ -810,13 +970,13 @@ fn people_list(window: &mut Window, cx: &mut App) -> gpui_kit::AnyElement {
                         d.child(
                             Pressable::new(ElementId::NamedInteger("people-follow".into(), id))
                                 .radius(radius::MD)
-                                .fill(if follows { t.surface3 } else { t.accent })
+                                .fill(if follows { t.surface3 } else { t.accent_fill })
                                 .h(px(32.))
                                 .px_4()
                                 .flex()
                                 .items_center()
                                 .on_click(move |_, _, cx| crate::data::set_following(cx, id, !follows))
-                                .child(div().relative().type_style(Type::BodyStrong).text_color(if follows { t.text } else { t.on_accent }).child(if follows { "Following" } else { "Follow" })),
+                                .child(div().relative().type_style(Type::BodyStrong).text_color(if follows { t.text } else { t.on_accent_fill }).child(if follows { "Following" } else { "Follow" })),
                         )
                     })
                     .into_any_element()
@@ -858,7 +1018,7 @@ fn people_list(window: &mut Window, cx: &mut App) -> gpui_kit::AnyElement {
                         .border_b_1()
                         .border_color(t.border_subtle)
                         .child(div().type_style(Type::BodyStrong).text_color(t.text).child(if followers { "Followers" } else { "Following" }))
-                        .child(div().absolute().right(px(8.)).child(IconButton::new("people-close", "x").side(20.).color(t.text).on_click(|_, _, cx| close_list(cx)))),
+                        .child(div().absolute().right(px(8.)).child(IconButton::new("people-close", "x").side(20.).color(t.text).tooltip("Close").on_click(|_, _, cx| close_list(cx)))),
                 )
                 .child(
                     div()
@@ -894,16 +1054,8 @@ fn people_list(window: &mut Window, cx: &mut App) -> gpui_kit::AnyElement {
     deferred(anchored().position(point(px(0.), top)).child(modal)).with_priority(1).into_any_element()
 }
 
-fn empty_state(glyph: &'static str, title: &'static str, text: &'static str, link: Option<&'static str>, t: &ui::Theme) -> gpui_kit::AnyElement {
-    div()
-        .py(px(60.))
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap_4()
-        .child(div().size(px(96.)).rounded(radius::FULL).border_2().border_color(t.text).flex().items_center().justify_center().child(icon(glyph, 44., t.text)))
-        .child(div().type_style(Type::Display).font_weight(FontWeight::BOLD).text_color(t.text).child(title))
-        .when(!text.is_empty(), |d| d.child(div().max_w(px(350.)).text_center().type_style(Type::Body).text_color(t.text_secondary).child(text)))
-        .when_some(link, |d, l| d.child(div().id("profile-empty-link").cursor_pointer().type_style(Type::BodyStrong).text_color(t.accent).child(l)))
-        .into_any_element()
+/// Three rows of placeholder tiles, the size of the real grid.
+pub(crate) fn grid_skeleton(tile_w: f32, tile_h: f32, cx: &App) -> AnyElement {
+    let tiles = div().w(px(3. * tile_w + 2.)).flex().flex_row().flex_wrap().gap(px(1.)).children((0..9).map(|_| skeleton(cx).w(px(tile_w)).h(px(tile_h)).rounded(px(0.))));
+    div().w_full().flex().justify_center().child(tiles).into_any_element()
 }

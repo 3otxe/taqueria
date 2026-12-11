@@ -27,6 +27,9 @@ use crate::{
 };
 
 const INBOX_W: f32 = 397.;
+/// Drag limits for the DM list (Telegram-style splitter); the chat keeps at least `CHAT_MIN_W`.
+const INBOX_MIN_W: f32 = 280.;
+const CHAT_MIN_W: f32 = 380.;
 const ROW_H: f32 = 72.;
 /// Messages closer than this (same sender) form one group.
 const GROUP_GAP: i64 = 300;
@@ -81,6 +84,10 @@ struct Pane {
     failed: HashSet<u64>,
     /// Row whose More menu is open.
     menu: Option<usize>,
+    /// Messages that arrived while scrolled up, and the "New messages" pill / jump-down circle springs.
+    unread: usize,
+    pill: Animated<f32>,
+    down: Animated<f32>,
     _typing_task: Option<Task<()>>,
 }
 
@@ -92,7 +99,7 @@ impl Pane {
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Bottom, px(600.)),
             loading: true,
-            appear: Animated::fade(0.0, Spring::SMOOTH),
+            appear: Animated::fade(0.0, Spring::QUICK),
             typing: false,
             typing_h: Animated::new(0.0, Spring::MORPH),
             scroll: None,
@@ -109,6 +116,9 @@ impl Pane {
             full_picker: None,
             reactors_open: None,
             menu: None,
+            unread: 0,
+            pill: Animated::fade(0.0, Spring::SNAPPY),
+            down: Animated::fade(0.0, Spring::SNAPPY),
             _typing_task: None,
         }
     }
@@ -238,6 +248,11 @@ impl MessagesView {
 
 pub struct MessagesView {
     threads: Option<Vec<Thread>>,
+    /// Your music note's 30 s preview (your note itself is `my_note`).
+    my_note_audio: Option<String>,
+    inbox_w: f32,
+    /// Splitter drag in progress: (pointer x, width) at mouse-down, logical px.
+    split_drag: Option<(f32, f32)>,
     inbox: ListState,
     pane: Option<Pane>,
     /// Previous pane fading out during a switch.
@@ -261,6 +276,7 @@ pub struct MessagesView {
     reply_msg: Option<Message>,
     /// The "Requests" folder; `None` until loaded.
     request_threads: Option<Vec<Thread>>,
+    request_err: Option<String>,
     /// Composer emoji picker.
     emoji_open: bool,
     emoji_p: Animated<f32>,
@@ -277,8 +293,6 @@ pub struct MessagesView {
     editing: Option<u64>,
     /// Message being forwarded (picker open).
     forwarding: Option<Message>,
-    /// Right-click menu on a chat: (thread, where).
-    thread_menu: Option<(u64, gpui_kit::Point<gpui_kit::Pixels>)>,
     /// Ctrl+F in the open chat.
     search: Option<ThreadSearch>,
     /// Voice note being recorded (the recorder lives on a worker; `None` until it started).
@@ -322,6 +336,8 @@ struct GifPanel {
     input: Entity<InputState>,
     /// `None` while searching.
     results: Option<Vec<crate::data::GifItem>>,
+    /// Why the search came back empty (offline, logged out…).
+    error: Option<String>,
     thumbs: HashMap<String, Arc<gpui_kit::RenderImage>>,
     _search: Option<Task<()>>,
     _sub: gpui_kit::Subscription,
@@ -508,7 +524,8 @@ impl MessagesView {
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
                 v.my_note = my_note;
-                v.tray = tray;
+                v.my_note_audio = tray.iter().find(|(u, ..)| *u == 0).and_then(|(.., a)| a.clone());
+                v.tray = tray.into_iter().filter(|(u, ..)| *u != 0).collect();
                 v.inbox_next = next;
                 let mut threads = threads;
                 pin_sort(&mut threads);
@@ -520,6 +537,9 @@ impl MessagesView {
         });
         Self {
             threads: None,
+            my_note_audio: None,
+            inbox_w: crate::settings::inbox_w().unwrap_or(INBOX_W),
+            split_drag: None,
             inbox: ListState::new(0, ListAlignment::Top, px(400.)).with_uniform_item_height(px(ROW_H)),
             pane: None,
             leaving: None,
@@ -534,6 +554,7 @@ impl MessagesView {
             reply_to: None,
             reply_msg: None,
             request_threads: None,
+            request_err: None,
             emoji_open: false,
             emoji_p: Animated::fade(0.0, Spring::SNAPPY),
             new_msg: None,
@@ -543,7 +564,6 @@ impl MessagesView {
             attachments: Vec::new(),
             editing: None,
             forwarding: None,
-            thread_menu: None,
             search: None,
             recording: None,
             note_open: None,
@@ -814,6 +834,9 @@ impl MessagesView {
             Row::Msg { ix, .. } => Some(p.messages[*ix].id),
             _ => None,
         });
+        if !following && p.scroll.is_none() {
+            p.unread += merged.iter().filter(|m| !m.from_me && !had(m.id)).count();
+        }
         p.messages = merged;
         p.rebuild_rows();
         for id in changed {
@@ -998,9 +1021,10 @@ impl MessagesView {
             self._subs.push(sub);
             input.update(cx, |i, cx| i.focus(window, cx));
             self.note_reply = Some(input);
-            if let Some(url) = self.note_of(id).and_then(|n| n.2) {
-                crate::media::toggle_audio(cx, &format!("note-{id}"), &url);
-            }
+        }
+        // Yours too (id 0): a music note plays its song.
+        if let Some(url) = self.note_of(id).and_then(|n| n.2) {
+            crate::media::toggle_audio(cx, &format!("note-{id}"), &url);
         }
         cx.notify();
     }
@@ -1020,6 +1044,9 @@ impl MessagesView {
 
     /// A note by popup id: a tray author's (user id) or a 1:1 thread's partner's: (user, note, music url).
     fn note_of(&self, id: u64) -> Option<(u64, Option<String>, Option<String>)> {
+        if id == 0 {
+            return Some((0, self.my_note.clone(), self.my_note_audio.clone()));
+        }
         if let Some((u, n, a)) = self.tray.iter().find(|(u, ..)| *u == id) {
             return Some((*u, Some(n.clone()), a.clone()));
         }
@@ -1115,14 +1142,14 @@ impl MessagesView {
                 .child(
                     Pressable::new("note-new")
                         .radius(radius::LG)
-                        .fill(t.accent)
+                        .fill(t.accent_fill)
                         .w_full()
                         .h(px(44.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .on_click(|_, _, cx| crate::shell::toast(cx, "Leaving notes isn't available in taqueria yet", "Use the Instagram app for now.", 2))
-                        .child(div().type_style(Type::BodyStrong).text_color(t.on_accent).child(if note.is_some() { "Leave a new note" } else { "Share a note" })),
+                        .child(div().type_style(Type::BodyStrong).text_color(t.on_accent_fill).child(if note.is_some() { "Leave a new note" } else { "Share a note" })),
                 )
                 .when(note.is_some(), |d| {
                     d.child(
@@ -1286,7 +1313,6 @@ impl MessagesView {
 
     /// Pin / unpin a chat (pinned ones sit on top).
     fn toggle_pin(&mut self, tid: u64, cx: &mut Context<Self>) {
-        self.thread_menu = None;
         let Some(list) = self.threads.as_mut() else { return };
         let Some(t) = list.iter_mut().find(|t| t.id == tid) else { return };
         t.pinned = !t.pinned;
@@ -1315,7 +1341,6 @@ impl MessagesView {
 
     /// Mute / unmute a chat's notifications (Instagram too).
     fn toggle_mute(&mut self, tid: u64, cx: &mut Context<Self>) {
-        self.thread_menu = None;
         let Some(thread) = self.threads.iter().flatten().find(|t| t.id == tid).cloned() else { return };
         let on = !self.mute.get(&tid).copied().unwrap_or(thread.muted);
         self.mute.insert(tid, on);
@@ -1340,7 +1365,6 @@ impl MessagesView {
 
     /// Delete a chat (for you): it leaves the list at once.
     fn delete_chat(&mut self, tid: u64, cx: &mut Context<Self>) {
-        self.thread_menu = None;
         let Some(list) = self.threads.as_mut() else { return };
         let Some(i) = list.iter().position(|t| t.id == tid) else { return };
         let thread = list.remove(i);
@@ -1474,10 +1498,18 @@ impl MessagesView {
             }
             "up" if k.modifiers.alt => self.step_chat(-1, window, cx),
             "down" if k.modifiers.alt => self.step_chat(1, window, cx),
-            "escape" if self.search.is_some() || self.thread_menu.is_some() || self.forwarding.is_some() || self.editing.is_some() => {
+            "escape" if self.emoji_open || self.pane.as_ref().is_some_and(|p| p.full_picker.is_some()) => {
+                if self.emoji_open {
+                    self.toggle_emoji(false, cx);
+                    self.composer.update(cx, |c, cx| c.focus(window, cx));
+                } else if let Some(p) = self.pane.as_mut() {
+                    p.full_picker = None;
+                    cx.notify();
+                }
+            }
+            "escape" if self.search.is_some() || self.forwarding.is_some() || self.editing.is_some() => {
                 self.search = None;
-                self.thread_menu = None;
-                self.forwarding = None;
+                        self.forwarding = None;
                 if self.editing.take().is_some() {
                     self.composer.update(cx, |c, cx| c.set_value("", window, cx));
                     self.set_has_text(false, cx);
@@ -1510,52 +1542,13 @@ impl MessagesView {
                 .child(ui::icon("search", 16., t.text_secondary))
                 .child(div().flex_1().type_style(Type::Body).child(Input::new(&sr.input)))
                 .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(label))
-                .child(IconButton::new("search-up", "chevron-left").side(16.).on_click(cx.listener(|this, _, _, cx| this.next_hit(-1, cx))))
-                .child(IconButton::new("search-down", "chevron-right").side(16.).on_click(cx.listener(|this, _, _, cx| this.next_hit(1, cx))))
-                .child(IconButton::new("search-close", "x").side(16.).on_click(cx.listener(|this, _, _, cx| {
+                .child(IconButton::new("search-up", "chevron-left").side(16.).tooltip("Previous").on_click(cx.listener(|this, _, _, cx| this.next_hit(-1, cx))))
+                .child(IconButton::new("search-down", "chevron-right").side(16.).tooltip("Next").on_click(cx.listener(|this, _, _, cx| this.next_hit(1, cx))))
+                .child(IconButton::new("search-close", "x").side(16.).tooltip("Close search").on_click(cx.listener(|this, _, _, cx| {
                     this.search = None;
                     cx.notify();
                 })))
                 .into_any_element(),
-        )
-    }
-
-    /// Right-click menu on a chat row.
-    fn thread_menu_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (tid, pos) = self.thread_menu?;
-        // Popover entrance: fade + 6 px drop from the pointer (snappy).
-        let a = crate::widgets::enter(ElementId::NamedInteger("tm-in".into(), tid), Spring::SNAPPY, window, cx);
-        let th = self.threads.iter().flatten().find(|t| t.id == tid)?.clone();
-        let t = theme(cx).clone();
-        let muted = self.mute.get(&tid).copied().unwrap_or(th.muted);
-        let item = |id: &'static str, label: &'static str, danger: bool| {
-            div().id(id).h(px(34.)).px_3().flex().items_center().rounded(radius::MD).cursor_pointer().hover(|s| s.bg(theme_hover())).type_style(Type::Callout).text_color(if danger { t.heart } else { t.text }).child(label)
-        };
-        Some(
-            gpui_kit::deferred(
-                gpui_kit::anchored().position(pos).child(
-                    div()
-                        .id("thread-menu")
-                        .relative()
-                        .top(px((1. - a) * -6.))
-                        .opacity(a)
-                        .occlude()
-                        .w(px(180.))
-                        .p_1()
-                        .rounded(radius::LG)
-                        .bg(t.surface3)
-                        .shadow(t.e2())
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.thread_menu = None;
-                            cx.notify();
-                        }))
-                        .child(item("tm-pin", if th.pinned { "Unpin" } else { "Pin" }, false).on_click(cx.listener(move |this, _, _, cx| this.toggle_pin(tid, cx))))
-                        .child(item("tm-mute", if muted { "Unmute" } else { "Mute" }, false).on_click(cx.listener(move |this, _, _, cx| this.toggle_mute(tid, cx))))
-                        .child(item("tm-delete", "Delete chat", true).on_click(cx.listener(move |this, _, _, cx| this.delete_chat(tid, cx)))),
-                ),
-            )
-            .with_priority(2)
-            .into_any_element(),
         )
     }
 
@@ -1857,7 +1850,7 @@ impl MessagesView {
             }
         });
         input.update(cx, |i, cx| i.focus(window, cx));
-        self.gifs = Some(GifPanel { stickers: false, input, results: None, thumbs: HashMap::new(), _search: None, _sub: sub });
+        self.gifs = Some(GifPanel { stickers: false, input, results: None, error: None, thumbs: HashMap::new(), _search: None, _sub: sub });
         self.search_gifs(String::new(), cx);
     }
 
@@ -1866,16 +1859,18 @@ impl MessagesView {
         let Some(g) = self.gifs.as_mut() else { return };
         let stickers = g.stickers;
         g.results = None;
+        g.error = None;
         let q = if query.trim().is_empty() { if stickers { "love".to_owned() } else { "hello".to_owned() } } else { query.trim().to_owned() };
         let data = cx.global::<Data>().0.clone();
         g._search = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
-            let results = cx.background_spawn(async move { data.gifs(&q, stickers) }).await;
+            let (results, err) = cx.background_spawn(async move { net::health::track(|| data.gifs(&q, stickers)) }).await;
             // Stickers draw from their WebP directly; GIFs need a first frame from the MP4.
             let urls: Vec<(String, String)> = results.iter().take(30).filter(|g| g.still.is_none() && !g.url.is_empty()).map(|g| (g.id.clone(), g.url.clone())).collect();
             let ok = this
                 .update(cx, |v, cx| {
                     if let Some(g) = v.gifs.as_mut() {
+                        g.error = err.filter(|_| results.is_empty());
                         g.results = Some(results);
                     }
                     cx.notify();
@@ -1921,6 +1916,11 @@ impl MessagesView {
         let a = crate::widgets::enter("gif-in", Spring::SNAPPY, window, cx);
         let g = self.gifs.as_ref()?;
         let t = theme(cx).clone();
+        let skel = g.results.is_none().then(|| {
+            crate::widgets::slow_skeleton("gif-skel", window, cx, |cx| {
+                div().h(px(260.)).flex().flex_row().flex_wrap().gap_1().children((0..9).map(|_| ui::skeleton(cx).size(px(104.)).rounded(radius::MD))).into_any_element()
+            })
+        });
         let tab = |id: &'static str, label: &'static str, on: bool, stickers: bool| {
             div()
                 .id(id)
@@ -1942,8 +1942,18 @@ impl MessagesView {
                 .child(label)
         };
         let grid: AnyElement = match &g.results {
-            None => div().h(px(200.)).flex().items_center().justify_center().type_style(Type::Callout).text_color(t.text_secondary).child("Loading…").into_any_element(),
-            Some(r) if r.is_empty() => div().h(px(200.)).flex().items_center().justify_center().type_style(Type::Callout).text_color(t.text_secondary).child("No results").into_any_element(),
+            None => skel.unwrap_or_else(|| div().into_any_element()),
+            Some(r) if r.is_empty() => match g.error.clone() {
+                Some(why) => ui::error_state(
+                    why,
+                    crate::widgets::retry(cx, |this, cx| {
+                        let q = this.gifs.as_ref().map(|g| g.input.read(cx).value().to_string()).unwrap_or_default();
+                        this.search_gifs(q, cx);
+                    }),
+                    cx,
+                ),
+                None => ui::empty_state("search", "No results", "", None, cx),
+            },
             Some(r) => div()
                 .id("gif-grid")
                 .h(px(260.))
@@ -2071,25 +2081,26 @@ impl MessagesView {
                 .h(px(46.))
                 .px_2()
                 .rounded(px(23.))
-                .bg(t.accent)
+                .bg(t.accent_fill)
                 .occlude()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(IconButton::new("rec-cancel", "x").side(22.).color(t.on_accent).on_click(cx.listener(|this, _, _, cx| this.stop_recording(false, cx))))
+                .child(IconButton::new("rec-cancel", "x").side(22.).tooltip("Cancel").color(t.on_accent_fill).on_click(cx.listener(|this, _, _, cx| this.stop_recording(false, cx))))
                 .child(div().size(px(10.)).rounded(radius::FULL).bg(gpui_kit::hsla(0., 0.85, 0.55, if (ms / 500) % 2 == 0 { 1. } else { 0.4 })))
-                .child(div().flex_1().type_style(Type::BodyStrong).text_color(t.on_accent).child(if live { format!("{}:{:02}", ms / 60_000, ms / 1000 % 60) } else { "Starting microphone…".to_owned() }))
+                .child(div().flex_1().type_style(Type::BodyStrong).text_color(t.on_accent_fill).child(if live { format!("{}:{:02}", ms / 60_000, ms / 1000 % 60) } else { "Starting microphone…".to_owned() }))
                 .child(
                     Pressable::new("rec-send")
+                        .tooltip("Send voice message")
                         .radius(radius::FULL)
-                        .fill(t.on_accent)
+                        .fill(t.on_accent_fill)
                         .size(px(34.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .on_click(cx.listener(|this, _, _, cx| this.stop_recording(true, cx)))
-                        .child(ui::icon("send", 18., t.accent)),
+                        .child(ui::icon("send", 18., t.accent_fill)),
                 )
                 .into_any_element(),
         )
@@ -2099,11 +2110,13 @@ impl MessagesView {
     fn show_requests(&mut self, cx: &mut Context<Self>) {
         self.requests = true;
         self.request_threads = None;
+        self.request_err = None;
         let data = cx.global::<Data>().0.clone();
         cx.spawn(async move |this, cx| {
-            let list = cx.background_spawn(async move { data.requests() }).await;
+            let (list, err) = cx.background_spawn(async move { net::health::track(|| data.requests()) }).await;
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
+                v.request_err = err.filter(|_| list.is_empty());
                 v.request_threads = Some(list);
                 cx.notify();
             })
@@ -2308,8 +2321,18 @@ impl MessagesView {
             .px_2()
             // Right-click: Pin · Mute · Delete.
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &gpui_kit::MouseDownEvent, _, cx| {
-                this.thread_menu = Some((id, e.position));
-                cx.notify();
+                let (pinned, muted) = (thread.pinned, this.mute.get(&id).copied().unwrap_or(thread.muted));
+                let me = cx.weak_entity();
+                let act = |f: fn(&mut Self, u64, &mut Context<Self>)| {
+                    let me = me.clone();
+                    move |cx: &mut gpui_kit::App| drop(me.update(cx, |this, cx| f(this, id, cx)))
+                };
+                let items = vec![
+                    crate::ctxmenu::item(if pinned { "Unpin" } else { "Pin" }, act(Self::toggle_pin)),
+                    crate::ctxmenu::item(if muted { "Unmute" } else { "Mute" }, act(Self::toggle_mute)),
+                    crate::ctxmenu::item("Delete chat", act(Self::delete_chat)).danger(),
+                ];
+                crate::shell::context_menu(cx, e.position, items);
             }))
             .child(
                 Pressable::new(ElementId::Integer(id))
@@ -2481,9 +2504,9 @@ impl MessagesView {
                     .rounded_bl(bl)
                     .rounded_br(br)
                     .bg(if mine { t.bubble_out } else { t.surface2 })
-                    .text_color(if mine { t.on_accent } else { t.text })
+                    .text_color(if mine { t.on_accent_fill } else { t.text })
                     .type_style(Type::Message)
-                    .child(crate::widgets::selectable(ElementId::NamedInteger("msg-text".into(), m.id), text.clone(), 0, if mine { t.on_accent } else { t.text }, Type::Message, cx))
+                    .child(crate::widgets::selectable(ElementId::NamedInteger("msg-text".into(), m.id), text.clone(), 0, if mine { t.on_accent_fill } else { t.text }, Type::Message, cx))
                     .into_any_element(),
             },
             MessageBody::Image { seed, aspect } => {
@@ -2495,6 +2518,7 @@ impl MessagesView {
                     .id(ElementId::Name(format!("mimg-open-{}", m.id).into()))
                     .relative()
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Right, move |e, _, cx| crate::ctxmenu::media_menu(cx, e.position, seed, None, &format!("{seed:x}")))
                     .on_click(move |e, _, cx| {
                         let origin = rect.get().unwrap_or_else(|| crate::media_view::origin_around(e.position(), w, h));
                         let open = crate::media_view::MediaOpen { key: format!("photo-{seed}"), seed, ratio: w / h, video: None, origin };
@@ -2507,10 +2531,12 @@ impl MessagesView {
             MessageBody::Video { seed, aspect, url } => {
                 let w = 236f32.min(340. * aspect.ratio());
                 let h = w / aspect.ratio();
-                match url {
-                    Some(url) => crate::widgets::video_view(ElementId::Name(format!("mvid-{}", m.id).into()), format!("dm-{}", m.id), url.clone(), *seed, w, h).radius(radius::BUBBLE).into_any_element(),
-                    None => photo(ElementId::Name(format!("mvid-{}", m.id).into()), *seed, w, h).radius(radius::BUBBLE).into_any_element(),
-                }
+                let (seed, video) = (*seed, url.clone());
+                let inner = match url {
+                    Some(url) => crate::widgets::video_view(ElementId::Name(format!("mvid-{}", m.id).into()), format!("dm-{}", m.id), url.clone(), seed, w, h).radius(radius::BUBBLE).into_any_element(),
+                    None => photo(ElementId::Name(format!("mvid-{}", m.id).into()), seed, w, h).radius(radius::BUBBLE).into_any_element(),
+                };
+                div().on_mouse_down(MouseButton::Right, move |e, _, cx| crate::ctxmenu::media_menu(cx, e.position, seed, video.clone(), &format!("{seed:x}"))).child(inner).into_any_element()
             }
             MessageBody::Voice { ms, url } => {
                 let key = format!("voice-{}", m.id);
@@ -2521,8 +2547,8 @@ impl MessagesView {
                 crate::media::watch(window, cx, &key);
                 let shown = if crate::media::is_current(cx, &key) { pos } else { total };
                 let fill = if total > 0 && crate::media::is_current(cx, &key) { (pos as f32 / total as f32).clamp(0., 1.) } else { 0. };
-                let fg = if mine { t.on_accent } else { t.text };
-                let track = if mine { t.on_accent.opacity(0.4) } else { t.text_tertiary };
+                let fg = if mine { t.on_accent_fill } else { t.text };
+                let track = if mine { t.on_accent_fill.opacity(0.4) } else { t.text_tertiary };
                 div()
                     .id(ElementId::Name(key.clone().into()))
                     .px(px(12.))
@@ -2539,7 +2565,7 @@ impl MessagesView {
                     .when_some(url.clone(), |d, url| d.cursor_pointer().on_click(move |_, _, cx| crate::media::toggle_audio(cx, &key, &url)))
                     .child(ui::icon(if url.is_none() { "mic" } else if playing { "pause" } else { "play" }, 16., fg))
                     .child(div().relative().w(px(90.)).h(px(2.)).rounded(radius::FULL).bg(track).child(div().absolute().left_0().top_0().h(px(2.)).w(px(90. * fill)).rounded(radius::FULL).bg(fg)))
-                    .child(div().type_style(Type::Caption).text_color(if mine { t.on_accent } else { t.text_secondary }).child(if total == 0 { "Voice message".to_owned() } else { format!("{}:{:02}", shown / 60_000, shown / 1000 % 60) }))
+                    .child(div().type_style(Type::Caption).text_color(if mine { t.on_accent_fill } else { t.text_secondary }).child(if total == 0 { "Voice message".to_owned() } else { format!("{}:{:02}", shown / 60_000, shown / 1000 % 60) }))
                     .into_any_element()
             }
             MessageBody::Sticker { seed, aspect, anim } => {
@@ -2747,7 +2773,7 @@ impl MessagesView {
                 }))
                 .child(crate::emoji_picker::picker("react-picker", move |e, _, cx| {
                     let _ = this.update(cx, |v, cx| v.react(msg_ix, e, cx));
-                }, cx))
+                }, window, cx))
         });
 
         let reaction_bar = (bar > 0.01).then(|| {
@@ -2897,15 +2923,15 @@ impl MessagesView {
                 .flex_row()
                 .when(mine, |d| d.justify_end())
                 .opacity(actions)
-                .child(IconButton::new("react", "smile-plus").side(16.).on_click(cx.listener(move |this, _, _, cx| this.open_picker(row_ix, cx))))
-                .child(IconButton::new("reply", "reply").side(16.).on_click(cx.listener(move |this, _, window, cx| {
+                .child(IconButton::new("react", "smile-plus").side(16.).tooltip("React").on_click(cx.listener(move |this, _, _, cx| this.open_picker(row_ix, cx))))
+                .child(IconButton::new("reply", "reply").side(16.).tooltip("Reply").on_click(cx.listener(move |this, _, window, cx| {
                     this.reply_to = Some(reply_name.clone());
                     this.reply_msg = this.pane.as_ref().and_then(|p| p.messages.get(ix)).cloned();
                     // Type the reply straight away, like Instagram.
                     this.composer.update(cx, |c, cx| c.focus(window, cx));
                     cx.notify();
                 })))
-                .child(IconButton::new("more", "ellipsis").side(16.).on_click(cx.listener(move |this, _, _, cx| {
+                .child(IconButton::new("more", "ellipsis").side(16.).tooltip("More").on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(p) = this.pane.as_mut() {
                         // Open only: a click on More while open is also the menu's click-outside.
                         p.menu = Some(row_ix);
@@ -3026,6 +3052,18 @@ impl MessagesView {
             .into_any_element()
     }
 
+    /// Pill / circle click: spring-scroll to the newest message (the render loop finishes it).
+    fn jump_down(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.pane.as_mut() {
+            p.unread = 0;
+            p.list.set_follow_mode(gpui_kit::FollowMode::Normal);
+            let mut s = Animated::new(0.0, Spring::SMOOTH);
+            s.animate_to(48.0);
+            p.scroll = Some((s, 0.0));
+        }
+        cx.notify();
+    }
+
     fn render_pane(&mut self, pane_is_leaving: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
         let p = if pane_is_leaving { &self.leaving.as_ref().expect("leaving").0 } else { self.pane.as_ref().expect("pane") };
@@ -3035,7 +3073,6 @@ impl MessagesView {
         let group = is_group(&p.thread);
         let active = p.thread.active_ago.filter(|_| !group);
         let subtitle = if group { format!("{} members", p.people().len() + 1) } else { active.map_or_else(|| u.username.to_string(), active_label) };
-        let no_calls = |_: &ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| crate::shell::toast(cx, "Calls aren't available in taqueria yet", "Use the Instagram app to call.", 2);
         let header = div()
             .min_h(px(44.))
             .flex_shrink_0()
@@ -3056,9 +3093,7 @@ impl MessagesView {
                     .child(div().type_style(Type::Headline).text_color(t.text).truncate().child(thread_name(cx, &p.thread)))
                     .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(subtitle)),
             )
-            .child(IconButton::new("call", "phone").side(24.).color(t.text).on_click(no_calls))
-            .child(IconButton::new("video", "video").side(24.).color(t.text).on_click(no_calls))
-            .child(IconButton::new("info", "info").side(24.).color(t.text).on_click(cx.listener(|this, _, _, cx| {
+            .child(IconButton::new("info", "info").side(24.).color(t.text).tooltip("Conversation information").on_click(cx.listener(|this, _, _, cx| {
                 this.details = !this.details;
                 cx.notify();
             })));
@@ -3076,8 +3111,60 @@ impl MessagesView {
                 }))
                 .into_any_element()
         } else {
-            list(list_state, cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)))
+            let (unread, pill, down) = (p.unread, p.pill.value(), p.down.value());
+            let pill_el = (pill > 0.01).then(|| {
+                let label = if unread > 1 { format!("{unread} new messages") } else { "New messages".to_owned() };
+                div()
+                    .absolute()
+                    .bottom(px(12.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("new-pill")
+                            .opacity(pill)
+                            .mb(px(-8. * (1. - pill)))
+                            .h(px(32.))
+                            .px_4()
+                            .rounded(radius::FULL)
+                            .bg(t.accent_fill)
+                            .shadow(t.e2())
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.jump_down(cx)))
+                            .child(ui::icon("chevron-down", 14., t.on_accent_fill))
+                            .child(div().type_style(Type::CalloutStrong).text_color(t.on_accent_fill).child(label)),
+                    )
+            });
+            let down_el = (down > 0.01).then(|| {
+                div().absolute().bottom(px(12.)).right(px(16.)).child(
+                    div()
+                        .id("jump-down")
+                        .opacity(down)
+                        .mb(px(-8. * (1. - down)))
+                        .size(px(38.))
+                        .rounded(radius::FULL)
+                        .bg(t.surface3)
+                        .shadow(t.e2())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.jump_down(cx)))
+                        .child(ui::icon("chevron-down", 18., t.text)),
+                )
+            });
+            div()
                 .flex_1()
+                .min_h_0()
+                .relative()
+                .child(list(list_state, cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx))).size_full())
+                .children(pill_el)
+                .children(down_el)
                 .into_any_element()
         };
         let search = self.search_bar(window, cx);
@@ -3139,7 +3226,7 @@ impl MessagesView {
                             .child(ui::icon("chevron-down", 16., t.text)),
                     )
                     .child(div().flex_1())
-                    .child(IconButton::new("compose", "square-pen").side(22.).color(t.text).on_click(cx.listener(|this, _, w, cx| this.open_new_message(w, cx)))),
+                    .child(IconButton::new("compose", "square-pen").side(22.).color(t.text).tooltip("New message").on_click(cx.listener(|this, _, w, cx| this.open_new_message(w, cx)))),
             )
             .child(
                 div()
@@ -3217,7 +3304,7 @@ impl MessagesView {
                         .child(
                             Pressable::new(ElementId::NamedInteger("accept".into(), th.id))
                                 .radius(radius::MD)
-                                .fill(t.accent)
+                                .fill(t.accent_fill)
                                 .h(px(30.))
                                 .px_3()
                                 .flex()
@@ -3226,7 +3313,7 @@ impl MessagesView {
                                     cx.stop_propagation();
                                     this.accept_request(accept.clone(), window, cx);
                                 }))
-                                .child(div().type_style(Type::CalloutStrong).text_color(t.on_accent).child("Accept")),
+                                .child(div().type_style(Type::CalloutStrong).text_color(t.on_accent_fill).child("Accept")),
                         )
                         .into_any_element()
                 })
@@ -3246,32 +3333,36 @@ impl MessagesView {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(IconButton::new("requests-back", "arrow-left").side(22.).color(t.text).on_click(cx.listener(|this, _, _, cx| {
+                    .child(IconButton::new("requests-back", "arrow-left").side(22.).color(t.text).tooltip("Back").on_click(cx.listener(|this, _, _, cx| {
                         this.requests = false;
                         cx.notify();
                     })))
                     .child(div().type_style(Type::Title2).text_color(t.text).child("Message requests")),
             )
             .when_some(rows, |d, rows| d.child(div().id("request-list").flex_1().overflow_y_scroll().children(rows)))
-            .when(loading, |d| d.child(div().flex_1().flex().items_center().justify_center().type_style(Type::Callout).text_color(t.text_secondary).child("Loading…")))
-            .when(self.request_threads.as_ref().is_some_and(|l| l.is_empty()), |d| d.child(
-                div()
-                    .flex_1()
-                    .px(px(32.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(div().type_style(Type::Headline).text_color(t.text).child("No message requests"))
-                    .child(
-                        div()
-                            .text_center()
-                            .type_style(Type::Callout)
-                            .text_color(t.text_secondary)
-                            .child("You don't have any message requests."),
-                    ),
-            ))
+            .when(loading, |d| {
+                d.child(crate::widgets::slow_skeleton("requests-skel", window, cx, |cx| {
+                    div()
+                        .children((0..6).map(|_| {
+                            div()
+                                .px_4()
+                                .py_2()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .child(ui::skeleton(cx).size(px(56.)).rounded(radius::FULL))
+                                .child(div().flex().flex_col().gap(px(6.)).child(ui::skeleton(cx).w(px(140.)).h(px(12.))).child(ui::skeleton(cx).w(px(200.)).h(px(10.))))
+                        }))
+                        .into_any_element()
+                }))
+            })
+            .when(self.request_threads.as_ref().is_some_and(|l| l.is_empty()), |d| {
+                d.child(div().flex_1().flex().items_center().justify_center().child(match self.request_err.clone() {
+                    Some(why) => ui::error_state(why, crate::widgets::retry(cx, |this, cx| this.show_requests(cx)), cx),
+                    None => ui::empty_state("message-circle", "No message requests", "You don't have any message requests.", None, cx),
+                }))
+            })
     }
 
     /// Conversation details beside the thread: who it is, a local Mute toggle, their profile.
@@ -3407,6 +3498,10 @@ impl MessagesView {
                             .relative()
                             .size(px(tile))
                             .cursor_pointer()
+                            .on_mouse_down(MouseButton::Right, {
+                                let video = video.clone();
+                                move |e, _, cx| crate::ctxmenu::media_menu(cx, e.position, seed, video.clone(), &format!("{seed:x}"))
+                            })
                             .on_click(move |e, _, cx| {
                                 let key = if video.is_some() { format!("dm-{mid}") } else { format!("photo-{seed}") };
                                 let origin = rect.get().unwrap_or_else(|| crate::media_view::origin_around(e.position(), tile, tile));
@@ -3496,7 +3591,7 @@ impl MessagesView {
                             .border_b_1()
                             .border_color(t.border_subtle)
                             .child(div().type_style(Type::Headline).text_color(t.text).child("New message"))
-                            .child(div().absolute().right(px(4.)).child(IconButton::new("new-msg-close", "x").side(18.).color(t.text).on_click(cx.listener(|this, _, w, cx| this.close_new_message(w, cx))))),
+                            .child(div().absolute().right(px(4.)).child(IconButton::new("new-msg-close", "x").side(18.).color(t.text).tooltip("Close").on_click(cx.listener(|this, _, w, cx| this.close_new_message(w, cx))))),
                     )
                     .child(
                         div()
@@ -3548,7 +3643,7 @@ impl MessagesView {
                         });
                         v.set_has_text(true, cx);
                     });
-                }, cx))
+                }, window, cx))
         });
         let editing_bar = self.editing.map(|_| {
             div()
@@ -3559,7 +3654,7 @@ impl MessagesView {
                 .items_center()
                 .gap_2()
                 .child(div().flex_1().type_style(Type::Caption).text_color(t.accent).child("Editing message"))
-                .child(IconButton::new("cancel-edit", "x").side(14.).on_click(cx.listener(|this, _, window, cx| {
+                .child(IconButton::new("cancel-edit", "x").side(14.).tooltip("Cancel edit").on_click(cx.listener(|this, _, window, cx| {
                     this.editing = None;
                     this.composer.update(cx, |c, cx| c.set_value("", window, cx));
                     this.set_has_text(false, cx);
@@ -3575,7 +3670,7 @@ impl MessagesView {
                 .items_center()
                 .gap_2()
                 .child(div().flex_1().min_w_0().truncate().type_style(Type::Caption).text_color(t.text_secondary).child(format!("Replying to {name}")))
-                .child(IconButton::new("cancel-reply", "x").side(14.).on_click(cx.listener(|this, _, _, cx| {
+                .child(IconButton::new("cancel-reply", "x").side(14.).tooltip("Cancel reply").on_click(cx.listener(|this, _, _, cx| {
                     this.reply_to = None;
                     this.reply_msg = None;
                     cx.notify();
@@ -3611,7 +3706,7 @@ impl MessagesView {
                     .flex()
                     .flex_row()
                     .items_end()
-                    .child(IconButton::new("emoji", "smile").side(24.).color(t.text).on_click(cx.listener(|this, _, _, cx| this.toggle_emoji(true, cx))))
+                    .child(IconButton::new("emoji", "smile").side(24.).color(t.text).tooltip("Emoji").on_click(cx.listener(|this, _, _, cx| this.toggle_emoji(true, cx))))
                     .child(div().flex_1().min_w_0().px_1().py(px(10.)).type_style(Type::Message).text_color(t.text).child(Textarea::new(&self.composer)))
                     // Mic · photo · sticker morph into "Send": each slot springs its width and fades.
                     .when(tools > 0.01, |d| {
@@ -3623,9 +3718,9 @@ impl MessagesView {
                                 .opacity(tools.min(1.0))
                                 .flex()
                                 .flex_row()
-                                .child(IconButton::new("mic", "mic").side(24.).color(t.text).on_click(cx.listener(|this, _, _, cx| this.start_recording(cx))))
-                                .child(IconButton::new("photo", "image").side(24.).color(t.text).on_click(cx.listener(|this, _, _, cx| this.pick_photo(cx))))
-                                .child(IconButton::new("sticker", "sticker").side(24.).color(t.text).on_click(cx.listener(|this, _, window, cx| this.toggle_gifs(window, cx)))),
+                                .child(IconButton::new("mic", "mic").side(24.).color(t.text).tooltip("Voice message").on_click(cx.listener(|this, _, _, cx| this.start_recording(cx))))
+                                .child(IconButton::new("photo", "image").side(24.).color(t.text).tooltip("Attach photo").on_click(cx.listener(|this, _, _, cx| this.pick_photo(cx))))
+                                .child(IconButton::new("sticker", "sticker").side(24.).color(t.text).tooltip("GIF").on_click(cx.listener(|this, _, window, cx| this.toggle_gifs(window, cx)))),
                         )
                     })
                     .when(send > 0.01, |d| {
@@ -3722,7 +3817,7 @@ fn switch(on: bool, t: &ui::Theme) -> impl IntoElement {
         .h(px(24.))
         .p(px(2.))
         .rounded(radius::FULL)
-        .bg(if on { t.accent } else { t.surface2 })
+        .bg(if on { t.accent_fill } else { t.surface2 })
         .flex()
         .when(on, |d| d.justify_end())
         .child(div().size(px(20.)).rounded(radius::FULL).bg(gpui_kit::white()))
@@ -3813,7 +3908,26 @@ impl Render for MessagesView {
                     p.list.set_follow_mode(gpui_kit::FollowMode::Tail);
                 }
             }
-            moving |= p.pick.tick();
+            moving |= p.pick.tick() | p.pill.tick() | p.down.tick();
+            // Jump-down affordances: the pill while unread, else a circle once scrolled up over a screen.
+            let last = p.rows.len().saturating_sub(1);
+            let vp = p.list.viewport_bounds();
+            let gap = p.list.bounds_for_item(last).map(|b| (b.bottom() - vp.bottom()).as_f32());
+            let at_bottom = p.list.is_following_tail() || gap.is_some_and(|g| g <= 2.);
+            if at_bottom || p.loading {
+                p.unread = 0;
+            }
+            // Not while a send scrolls down: the new row isn't measured yet, which reads as "far".
+            let far = !at_bottom && !p.loading && p.scroll.is_none() && gap.is_none_or(|g| g > vp.size.height.as_f32());
+            let (pill, down) = (if p.unread > 0 { 1.0 } else { 0.0 }, if far && p.unread == 0 { 1.0 } else { 0.0 });
+            if p.pill.target() != pill {
+                p.pill.animate_to(pill);
+                moving = true;
+            }
+            if p.down.target() != down {
+                p.down.animate_to(down);
+                moving = true;
+            }
             if p.hovered.is_some() && p.bar.is_settled() && p.bar.value() == 0.0 {
                 p.hovered = None;
             }
@@ -3923,14 +4037,14 @@ impl Render for MessagesView {
                 .child(
                     ui::Pressable::new("send-message")
                         .radius(radius::MD)
-                        .fill(t.accent)
+                        .fill(t.accent_fill)
                         .mt_3()
                         .px_4()
                         .h(px(32.))
                         .flex()
                         .items_center()
                         .on_click(cx.listener(|this, _, w, cx| this.open_new_message(w, cx)))
-                        .child(div().type_style(Type::CalloutStrong).text_color(t.on_accent).child("Send message")),
+                        .child(div().type_style(Type::CalloutStrong).text_color(t.on_accent_fill).child("Send message")),
                 )
                 .into_any_element()
         };
@@ -3941,17 +4055,40 @@ impl Render for MessagesView {
         };
         let new_msg = self.new_msg.is_some().then(|| self.new_message_view(window, cx));
         let note_popup = self.note_popup(window, cx);
-        let thread_menu = self.thread_menu_view(window, cx);
         let forward = self.forward_view(window, cx);
 
+        let max_w = (ui::zoom::viewport(window).width - crate::shell::SIDEBAR_W - CHAT_MIN_W).max(INBOX_MIN_W);
+        let inbox_w = self.inbox_w.clamp(INBOX_MIN_W, max_w);
+        let zoom = ui::zoom::zoom();
         div()
             .size_full()
             .relative()
             .flex()
             .flex_row()
+            .when(self.split_drag.is_some(), |d| d.cursor_col_resize())
+            .on_mouse_move(cx.listener(move |this, e: &gpui_kit::MouseMoveEvent, _, cx| {
+                if let Some((x0, w0)) = this.split_drag {
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        this.split_drag = None;
+                        crate::settings::save_inbox_w(this.inbox_w);
+                    } else {
+                        this.inbox_w = (w0 + e.position.x.as_f32() / zoom - x0).clamp(INBOX_MIN_W, max_w);
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.split_drag.take().is_some() {
+                        crate::settings::save_inbox_w(this.inbox_w);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
-                    .w(px(INBOX_W))
+                    .w(px(inbox_w))
                     .h_full()
                     .flex_shrink_0()
                     .flex()
@@ -3962,10 +4099,37 @@ impl Render for MessagesView {
                     .children(inbox_col),
             )
             .child(pane)
+            // Splitter: a 6 px grab strip over the list's right border; double-click resets.
+            .child(
+                div()
+                    .id("inbox-split")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(inbox_w - 3.))
+                    .w(px(6.))
+                    .cursor_col_resize()
+                    .hover(|s| s.bg(t.border))
+                    .when(self.split_drag.is_some(), |d| d.bg(t.border_strong))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &gpui_kit::MouseDownEvent, _, cx| {
+                            this.split_drag = Some((e.position.x.as_f32() / zoom, inbox_w));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                        if e.click_count() == 2 {
+                            this.inbox_w = INBOX_W;
+                            crate::settings::save_inbox_w(INBOX_W);
+                            cx.notify();
+                        }
+                    })),
+            )
             .children(new_msg)
             .children(note_popup)
             .children(forward)
-            .children(thread_menu)
             .capture_key_down(cx.listener(Self::on_key))
             // Drop photos / videos anywhere on Messages to attach them to the open chat.
             .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _, cx| {

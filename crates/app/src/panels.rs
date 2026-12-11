@@ -141,7 +141,7 @@ impl SearchPanel {
                     .child(div().type_style(Type::Body).text_color(t.text_secondary).child(u.name.clone())),
             )
             .when(removable, |d| {
-                d.child(IconButton::new(ElementId::NamedInteger("recent-x".into(), id), "x").side(16.).on_click(cx.listener(move |this, _, _, cx| {
+                d.child(IconButton::new(ElementId::NamedInteger("recent-x".into(), id), "x").side(16.).tooltip("Remove").on_click(cx.listener(move |this, _, _, cx| {
                     this.recent.retain(|r| *r != id);
                     cx.stop_propagation();
                     cx.notify();
@@ -241,7 +241,7 @@ impl Render for SearchPanel {
 
 /// Live notifications, loaded once per run. A global, not element state: element state is dropped
 /// while the panel is closed, which would reload on every opening.
-struct Activity(Option<Vec<crate::data::ActivityItem>>);
+struct Activity(Option<Vec<crate::data::ActivityItem>>, Option<String>);
 impl gpui_kit::Global for Activity {}
 
 /// Follow / Following pill; through `Overrides` so it agrees with every other screen.
@@ -250,7 +250,7 @@ fn follow_button(id: ElementId, user: u64, loaded: bool, back: bool, cx: &mut gp
     let following = crate::data::is_following(cx, user, loaded);
     Pressable::new(id)
         .radius(radius::MD)
-        .fill(if following { t.surface3 } else { t.accent })
+        .fill(if following { t.surface3 } else { t.accent_fill })
         .h(px(32.))
         .px(px(16.))
         .flex()
@@ -263,7 +263,7 @@ fn follow_button(id: ElementId, user: u64, loaded: bool, back: bool, cx: &mut gp
             div()
                 .type_style(Type::Body)
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if following { t.text } else { t.on_accent })
+                .text_color(if following { t.text } else { t.on_accent_fill })
                 .child(if following { "Following" } else if back { "Follow Back" } else { "Follow" }),
         )
         .into_any_element()
@@ -287,13 +287,14 @@ fn notif_row(id: ElementId, user: u64) -> Pressable {
 fn live_notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::AnyElement {
     let t = theme(cx).clone();
     if cx.try_global::<Activity>().is_none() {
-        cx.set_global(Activity(None));
+        cx.set_global(Activity(None, None));
         let data = cx.global::<crate::data::Data>().0.clone();
         cx.spawn(async move |cx| {
-            let items = cx.background_spawn(async move { data.activity() }).await;
+            let (items, err) = cx.background_spawn(async move { net::health::track(|| data.activity()) }).await;
             let _ = cx.update(|cx| {
                 crate::data::refresh_users(cx);
-                cx.set_global(Activity(Some(items)));
+                let err = err.filter(|_| items.is_empty());
+                cx.set_global(Activity(Some(items), err));
                 cx.refresh_windows();
             });
         })
@@ -302,10 +303,35 @@ fn live_notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::
     let title = div().pt(px(24.)).pb(px(12.)).px(px(24.)).type_style(Type::Title1).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Notifications");
     let mut col = div().id("notifications").size_full().overflow_y_scroll().pb(px(16.)).child(title);
     let Some(items) = cx.global::<Activity>().0.clone() else {
-        return col.child(div().px(px(24.)).type_style(Type::Body).text_color(t.text_secondary).child("Loading…")).into_any_element();
+        let rows = crate::widgets::slow_skeleton("notif-skel", window, cx, |cx| {
+            div()
+                .children((0..8).map(|_| {
+                    div()
+                        .px(px(24.))
+                        .py(px(8.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(ui::skeleton(cx).size(px(44.)).rounded(radius::FULL))
+                        .child(div().flex().flex_col().gap(px(6.)).child(ui::skeleton(cx).w(px(200.)).h(px(12.))).child(ui::skeleton(cx).w(px(120.)).h(px(10.))))
+                })).into_any_element()
+        });
+        return col.child(rows).into_any_element();
     };
     if items.is_empty() {
-        return col.child(div().px(px(24.)).type_style(Type::Body).text_color(t.text_secondary).child("No notifications yet.")).into_any_element();
+        let body = match cx.global::<Activity>().1.clone() {
+            Some(why) => ui::error_state(
+                why,
+                |_, cx| {
+                    cx.remove_global::<Activity>();
+                    cx.refresh_windows();
+                },
+                cx,
+            ),
+            None => ui::empty_state("bell", "No notifications yet", "Likes, comments and new followers show up here.", None, cx),
+        };
+        return col.child(body).into_any_element();
     }
     let now = mock::now();
     let bucket = |at: i64| match now - at {
