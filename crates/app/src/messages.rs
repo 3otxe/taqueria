@@ -2747,9 +2747,11 @@ impl MessagesView {
                 .when(mine, |d| d.justify_end())
                 .opacity(actions)
                 .child(IconButton::new("react", "smile-plus").side(16.).on_click(cx.listener(move |this, _, _, cx| this.open_picker(row_ix, cx))))
-                .child(IconButton::new("reply", "reply").side(16.).on_click(cx.listener(move |this, _, _, cx| {
+                .child(IconButton::new("reply", "reply").side(16.).on_click(cx.listener(move |this, _, window, cx| {
                     this.reply_to = Some(reply_name.clone());
                     this.reply_msg = this.pane.as_ref().and_then(|p| p.messages.get(ix)).cloned();
+                    // Type the reply straight away, like Instagram.
+                    this.composer.update(cx, |c, cx| c.focus(window, cx));
                     cx.notify();
                 })))
                 .child(IconButton::new("more", "ellipsis").side(16.).on_click(cx.listener(move |this, _, _, cx| {
