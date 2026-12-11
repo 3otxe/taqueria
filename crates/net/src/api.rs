@@ -367,12 +367,14 @@ pub struct Suggestion {
 pub struct Client {
     net: Net,
     tokens: Mutex<Option<Tokens>>,
+    /// Held while the home page is fetched for tokens, so parallel first calls fetch it once.
+    refreshing: Mutex<()>,
     doc_ids: std::sync::Arc<crate::docids::DocIds>,
 }
 
 impl Client {
     pub fn new(net: Net) -> Self {
-        Client { net, tokens: Mutex::new(None), doc_ids: Default::default() }
+        Client { net, tokens: Mutex::new(None), refreshing: Mutex::new(()), doc_ids: Default::default() }
     }
 
     pub fn net(&self) -> &Net {
@@ -381,8 +383,14 @@ impl Client {
 
     /// Current tokens, fetching the home page HTML when missing or older than 12 h.
     pub fn tokens(&self) -> Result<Tokens, String> {
-        if let Some(t) = self.tokens.lock().unwrap().as_ref().filter(|t| !t.stale()) {
-            return Ok(t.clone());
+        let fresh = || self.tokens.lock().unwrap().as_ref().filter(|t| !t.stale()).cloned();
+        if let Some(t) = fresh() {
+            return Ok(t);
+        }
+        // Feed, stories and suggestions start together: one fetches, the others wait and reuse it.
+        let _one = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = fresh() {
+            return Ok(t);
         }
         self.refresh_tokens()
     }

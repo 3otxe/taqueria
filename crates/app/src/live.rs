@@ -489,6 +489,7 @@ impl DataSource for InstagramDataSource {
     }
 
     fn suggested(&self) -> Vec<Suggestion> {
+        self.me();
         let rows = self.client.suggested(5).unwrap_or_else(|e| {
             eprintln!("[live] suggested: {e}");
             Vec::new()
@@ -923,6 +924,8 @@ impl DataSource for InstagramDataSource {
     }
 
     fn stories(&self) -> Vec<Story> {
+        // Runs alongside feed(): make sure "you" is named before the tray registers your own reel.
+        self.me();
         let tray = match self.client.story_tray() {
             Ok(t) => t,
             Err(e) => {
