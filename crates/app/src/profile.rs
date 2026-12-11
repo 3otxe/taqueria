@@ -9,8 +9,9 @@ use ui::px;
 use mock::Post;
 use gpui_kit::AnyElement;
 use gpui_kit::{
-    App, Bounds, ElementId, FocusHandle, FontWeight, Global, InteractiveElement, IntoElement, MouseButton, ParentElement, RenderOnce,
+    App, AppContext as _, Bounds, ElementId, Entity, FocusHandle, ScrollHandle, Subscription, Task, FontWeight, Global, InteractiveElement, IntoElement, MouseButton, ParentElement, RenderOnce,
     StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point, prelude::FluentBuilder, size,
+    base::input::{Input, InputEvent, InputState},
 };
 use ui::{IconButton, Pressable, Type, TypeExt, icon, radius, skeleton, story_ring, theme};
 
@@ -41,6 +42,16 @@ struct PeopleList {
     open: bool,
     /// `None` while loading.
     ids: Option<Vec<u64>>,
+    /// Cursor of the next page; `None` once everything is loaded.
+    next: Option<String>,
+    loading_more: bool,
+    query: String,
+    /// Bumped on every new search so late pages of an older one are dropped.
+    generation: u64,
+    input: Entity<InputState>,
+    scroll: ScrollHandle,
+    _sub: Subscription,
+    _debounce: Option<Task<()>>,
 }
 
 /// Per-user profile UI state for the whole run, plus the open people list.
@@ -84,22 +95,83 @@ fn list_focus(cx: &mut App) -> FocusHandle {
 }
 
 fn open_list(owner: u64, followers: bool, window: &mut Window, cx: &mut App) {
-    let focus = list_focus(cx);
-    cx.default_global::<ProfileUi>().list = Some(PeopleList { owner, followers, open: true, ids: None });
-    window.focus(&focus, cx);
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+    let sub = cx.subscribe(&input, |input, ev: &InputEvent, cx| {
+        if matches!(ev, InputEvent::Change) {
+            let q = input.read(cx).value().to_string();
+            set_query(q, cx);
+        }
+    });
+    cx.default_global::<ProfileUi>().list = Some(PeopleList {
+        owner,
+        followers,
+        open: true,
+        ids: None,
+        next: None,
+        loading_more: false,
+        query: String::new(),
+        generation: 0,
+        input: input.clone(),
+        scroll: ScrollHandle::new(),
+        _sub: sub,
+        _debounce: None,
+    });
+    input.update(cx, |i, cx| i.focus(window, cx));
+    load_page(0, String::new(), None, cx);
+}
+
+/// Fetch a page (the first one when `cursor` is `None`) and add it to the list on screen,
+/// unless the list was closed or searched again meanwhile.
+fn load_page(generation: u64, query: String, cursor: Option<String>, cx: &mut App) {
+    let Some((owner, followers)) = cx.default_global::<ProfileUi>().list.as_ref().map(|l| (l.owner, l.followers)) else { return };
     let source = cx.global::<Data>().0.clone();
     cx.spawn(async move |cx| {
-        let ids = cx.background_executor().spawn(async move { if followers { source.followers(owner) } else { source.following(owner) } }).await;
+        let (ids, next) = cx.background_executor().spawn(async move { source.follow_page(owner, followers, &query, cursor.as_deref()) }).await;
         let _ = cx.update(|cx| {
             crate::data::refresh_users(cx);
-            // Only if this is still the list on screen.
-            if let Some(l) = cx.default_global::<ProfileUi>().list.as_mut().filter(|l| l.open && l.owner == owner && l.followers == followers) {
-                l.ids = Some(ids);
+            if let Some(l) = cx.default_global::<ProfileUi>().list.as_mut().filter(|l| l.open && l.owner == owner && l.followers == followers && l.generation == generation) {
+                match l.ids.as_mut() {
+                    Some(have) if l.loading_more => have.extend(ids.into_iter().filter(|id| !have.contains(id)).collect::<Vec<_>>()),
+                    _ => l.ids = Some(ids),
+                }
+                l.next = next;
+                l.loading_more = false;
             }
             cx.refresh_windows();
         });
     })
     .detach();
+}
+
+/// A new search: start over from the first page, ~250 ms after the last keystroke.
+fn set_query(query: String, cx: &mut App) {
+    let Some(l) = cx.default_global::<ProfileUi>().list.as_mut() else { return };
+    if l.query.trim() == query.trim() {
+        return;
+    }
+    l.query = query.clone();
+    l.generation += 1;
+    l.ids = None;
+    l.next = None;
+    l.loading_more = false;
+    let generation = l.generation;
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+        let _ = cx.update(|cx| load_page(generation, query, None, cx));
+    });
+    if let Some(l) = cx.default_global::<ProfileUi>().list.as_mut() {
+        l._debounce = Some(task);
+    }
+    cx.refresh_windows();
+}
+
+/// Near the end of what's loaded: fetch the next page, once.
+fn load_more(cx: &mut App) {
+    let Some(l) = cx.default_global::<ProfileUi>().list.as_mut() else { return };
+    let Some(cursor) = l.next.clone().filter(|_| l.ids.is_some() && !l.loading_more) else { return };
+    l.loading_more = true;
+    let (generation, query) = (l.generation, l.query.clone());
+    load_page(generation, query, Some(cursor), cx);
 }
 
 fn close_list(cx: &mut App) {
@@ -652,15 +724,24 @@ impl RenderOnce for Profile {
 }
 
 const LIST_W: f32 = 400.;
-const LIST_H: f32 = 420.;
+const LIST_H: f32 = 520.;
 const ROW_H: f32 = 60.;
 
 /// Followers / following modal over the window below the title bar: fades in, closes on Esc,
 /// outside click or ×, stays mounted while fading out.
 fn people_list(window: &mut Window, cx: &mut App) -> gpui_kit::AnyElement {
-    let Some((owner, followers, open, ids)) = cx.default_global::<ProfileUi>().list.as_ref().map(|l| (l.owner, l.followers, l.open, l.ids.clone())) else {
+    let Some((owner, followers, open, ids, input, scroll, searching, more)) = cx
+        .default_global::<ProfileUi>()
+        .list
+        .as_ref()
+        .map(|l| (l.owner, l.followers, l.open, l.ids.clone(), l.input.clone(), l.scroll.clone(), !l.query.trim().is_empty(), l.next.is_some()))
+    else {
         return div().into_any_element();
     };
+    // Within a few rows of the bottom (or everything fits): get the next page.
+    if more && ids.is_some() && -scroll.offset().y >= scroll.max_offset().y - px(ROW_H * 5.) {
+        load_more(cx);
+    }
     let a = crate::widgets::spring_to("people-list", 0., if open { 1. } else { 0. }, motion::Spring::SNAPPY, true, window, cx);
     if !open && a < 0.01 {
         cx.default_global::<ProfileUi>().list = None;
@@ -692,7 +773,7 @@ fn people_list(window: &mut Window, cx: &mut App) -> gpui_kit::AnyElement {
                 .justify_center()
                 .type_style(Type::Callout)
                 .text_color(t.text_secondary)
-                .child(if followers { "No followers to show." } else { "Not following anyone to show." })
+                .child(if searching { "No one matches." } else if followers { "No followers to show." } else { "Not following anyone to show." })
                 .into_any_element(),
         ],
         Some(ids) => ids
@@ -779,7 +860,36 @@ fn people_list(window: &mut Window, cx: &mut App) -> gpui_kit::AnyElement {
                         .child(div().type_style(Type::BodyStrong).text_color(t.text).child(if followers { "Followers" } else { "Following" }))
                         .child(div().absolute().right(px(8.)).child(IconButton::new("people-close", "x").side(20.).color(t.text).on_click(|_, _, cx| close_list(cx)))),
                 )
-                .child(div().id("people-rows").flex_1().overflow_y_scroll().py_2().children(rows)),
+                .child(
+                    div()
+                        .mx_4()
+                        .mt_3()
+                        .mb_1()
+                        .h(px(36.))
+                        .px_3()
+                        .rounded(radius::LG)
+                        .bg(t.surface1)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .type_style(Type::Body)
+                        .text_color(t.text)
+                        .child(icon("search", 16., t.text_secondary))
+                        .child(div().flex_1().min_w_0().child(Input::new(&input))),
+                )
+                .child(
+                    div()
+                        .id("people-rows")
+                        .track_scroll(&scroll)
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .py_2()
+                        .children(rows)
+                        .when(more && ids.is_some(), |d| {
+                            d.child(div().h(px(ROW_H)).flex().items_center().justify_center().child(skeleton(cx).w(px(120.)).h(px(12.))))
+                        }),
+                ),
         );
     deferred(anchored().position(point(px(0.), top)).child(modal)).with_priority(1).into_any_element()
 }

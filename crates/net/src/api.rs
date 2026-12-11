@@ -626,6 +626,34 @@ impl Client {
         Ok(parse_user_list(&self.follow_list_raw(user_pk, followers)?))
     }
 
+    /// One page of someone's followers (`followers`) or of who they follow, narrowed to `query`
+    /// when it isn't empty (the web's `/api/v1/friendships/{id}/followers|following/`).
+    /// Falls back to the first page of the GraphQL list if that endpoint fails.
+    pub fn follow_page(&self, user_pk: &str, followers: bool, query: &str, max_id: Option<&str>) -> Result<Page<UserRef>, String> {
+        if !user_pk.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("bad user id".into());
+        }
+        let mut path = format!("/api/v1/friendships/{user_pk}/{}/?count=50&search_surface=follow_list_page", if followers { "followers" } else { "following" });
+        let q = query.trim();
+        if !q.is_empty() {
+            path.push_str("&query=");
+            path.push_str(&url_component(q));
+        }
+        if let Some(m) = max_id.filter(|m| !m.is_empty()) {
+            path.push_str("&max_id=");
+            path.push_str(&url_component(m));
+        }
+        match self.rest_get(&path) {
+            Ok(v) => Ok(parse_follow_page(&v)),
+            Err(e) if max_id.is_none() => {
+                eprintln!("[api] follow list: {e}; trying GraphQL");
+                let v = self.call(FOLLOW_LIST, &json!({ "isFollowerList": followers, "query": q, "userID": user_pk }))?;
+                Ok(Page { items: parse_user_list(&v), next_cursor: None })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn search_raw(&self, query: &str) -> Result<Value, String> {
         self.call(SEARCH, &json!({
             "data": { "context": "blended", "include_reel": "true", "query": query, "rank_token": "", "search_session_id": "", "search_surface": "web_top_search" },
@@ -1218,6 +1246,29 @@ pub fn parse_profile(v: &Value) -> Option<Profile> {
 
 /// The first list of people anywhere under `data` (likers and follow lists hang off root fields
 /// whose names vary): an array of user dicts, or of `{node: user}` / `{user: user}` wrappers.
+/// `{users: [...], next_max_id}` from the friendships endpoints; no `next_max_id` means the end.
+pub fn parse_follow_page(v: &Value) -> Page<UserRef> {
+    let next = match &v["next_max_id"] {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    Page { items: v["users"].as_array().into_iter().flatten().filter_map(parse_user).collect(), next_cursor: next }
+}
+
+/// Percent-encode everything but unreserved characters, for a query-string value.
+fn url_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 pub fn parse_user_list(v: &Value) -> Vec<UserRef> {
     fn user_of(x: &Value) -> Option<UserRef> {
         parse_user(x).or_else(|| parse_user(&x["node"])).or_else(|| parse_user(&x["user"]))
@@ -1617,6 +1668,17 @@ fn direct_message(n: &Value) -> Option<DirectMessage> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn follow_page_reads_users_and_cursor() {
+        let v = json!({"users":[{"pk":"5","username":"a"},{"pk":"6","username":"b"}],"next_max_id":"50"});
+        let p = parse_follow_page(&v);
+        assert_eq!(p.items.len(), 2);
+        assert_eq!(p.next_cursor.as_deref(), Some("50"));
+        let end = parse_follow_page(&json!({"users":[{"pk":"7","username":"c"}]}));
+        assert_eq!(end.next_cursor, None);
+        assert_eq!(url_component("a b&c"), "a%20b%26c");
+    }
+
     use super::*;
 
     #[test]

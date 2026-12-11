@@ -592,6 +592,19 @@ impl DataSource for InstagramDataSource {
         self.people("following", self.user_pk_of(user).and_then(|pk| self.client.follow_list(&pk, false)))
     }
 
+    fn follow_page(&self, user: u64, followers: bool, query: &str, cursor: Option<&str>) -> (Vec<u64>, Option<String>) {
+        match self.user_pk_of(user).and_then(|pk| self.client.follow_page(&pk, followers, query, cursor)) {
+            Ok(page) => {
+                let mut reg = self.reg.lock().unwrap();
+                (page.items.iter().map(|u| reg.user_ref(u)).collect(), page.next_cursor)
+            }
+            Err(e) => {
+                eprintln!("[live] follow list: {e}");
+                (Vec::new(), None)
+            }
+        }
+    }
+
     fn search_users(&self, query: &str) -> Vec<u64> {
         let q = query.trim();
         if q.is_empty() {
