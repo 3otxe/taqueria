@@ -16,7 +16,7 @@ use net::api::{self, Client};
 
 use crate::{
     data::{ActivityItem, CollectionKey, CommentData, DataSource, GifItem, HighlightData, ProfileData, ProfileForm, SavedCollection, SearchHits, Suggestion},
-    images::url_seed,
+    images::{image_seed, url_seed},
 };
 
 /// Instagram ids of one inbox thread.
@@ -152,7 +152,7 @@ impl InstagramDataSource {
         Some(Post {
             id: hash(&p.id),
             user,
-            image_seed: url_seed(&img.url),
+            image_seed: image_seed(img),
             aspect: Aspect::Exact(img.width as f32 / img.height.max(1) as f32),
             caption: p.caption.clone(),
             likes: p.like_count.min(u32::MAX as u64) as u32,
@@ -161,7 +161,7 @@ impl InstagramDataSource {
             reposts: p.repost_count.min(u32::MAX as u64) as u32,
             shares: p.share_count.min(u32::MAX as u64) as u32,
             posted_at: p.taken_at,
-            slides: p.slides.iter().skip(1).map(|i| url_seed(&i.url)).collect(),
+            slides: p.slides.iter().skip(1).map(image_seed).collect(),
             video: p.video_url.clone(),
         })
     }
@@ -482,7 +482,7 @@ impl DataSource for InstagramDataSource {
     }
 
     fn highlight_frames(&self, key: &str) -> Vec<u64> {
-        self.client.highlight_frames(key).map(|f| f.iter().map(|i| url_seed(&i.url)).collect()).unwrap_or_else(|e| {
+        self.client.highlight_frames(key).map(|f| f.iter().map(image_seed).collect()).unwrap_or_else(|e| {
             eprintln!("[live] highlight: {e}");
             Vec::new()
         })
@@ -780,7 +780,7 @@ impl DataSource for InstagramDataSource {
             reg.frames.insert((user, i), (pk.clone(), p.clone()));
         }
         let shown: Vec<&api::Post> = f.iter().filter(|p| p.image.is_some()).collect();
-        Some(Story { user, seen: false, segments: shown.iter().filter_map(|p| p.image.as_ref()).map(|i| url_seed(&i.url)).collect(), videos: shown.iter().map(|p| p.video_url.clone()).collect() })
+        Some(Story { user, seen: false, segments: shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(), videos: shown.iter().map(|p| p.video_url.clone()).collect() })
     }
 
     fn reels(&self, more: bool) -> Vec<Post> {
@@ -823,7 +823,7 @@ impl DataSource for InstagramDataSource {
 
     fn collections(&self) -> Vec<SavedCollection> {
         match self.client.collections() {
-            Ok(c) => c.into_iter().map(|(id, name, cover)| SavedCollection { id, name, cover: cover.map(|i| url_seed(&i.url)) }).collect(),
+            Ok(c) => c.into_iter().map(|(id, name, cover)| SavedCollection { id, name, cover: cover.as_ref().map(image_seed) }).collect(),
             Err(e) => {
                 eprintln!("[live] collections: {e}");
                 Vec::new()
@@ -966,7 +966,7 @@ impl DataSource for InstagramDataSource {
                             reg.frames.insert((user, i), (r.id.clone(), p.clone()));
                         }
                         let shown: Vec<&api::Post> = f.iter().filter(|p| p.image.is_some()).collect();
-                        (shown.iter().filter_map(|p| p.image.as_ref()).map(|i| url_seed(&i.url)).collect(), shown.iter().map(|p| p.video_url.clone()).collect())
+                        (shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(), shown.iter().map(|p| p.video_url.clone()).collect())
                     }
                     None => (vec![reg.users[user as usize].avatar_seed], Vec::new()),
                 };

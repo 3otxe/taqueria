@@ -1,10 +1,14 @@
 //! Image cache: procedural images (mock) or Instagram CDN photos (live), produced on workers at
-//! display size and LRU-evicted under a byte budget.
+//! display size and LRU-evicted under a byte budget. CDN downloads are kept as encoded bytes, in
+//! memory and in `%LOCALAPPDATA%\Lumen\cache\images`, so a new display size or an evicted tile is a
+//! re-decode, not a re-download, and a restart doesn't fetch the whole feed again.
 
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
-    sync::{Arc, OnceLock, RwLock},
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, RwLock},
+    time::SystemTime,
 };
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, RenderImage};
@@ -15,6 +19,10 @@ const BUCKET: u32 = 32;
 const BUDGET_BYTES: usize = 32 * 1024 * 1024;
 /// At most this many generations in flight; extra requests wait for the next frame's ask.
 const MAX_IN_FLIGHT: usize = 6;
+/// Encoded (JPEG/WebP) bytes kept in memory in front of the disk cache: several hundred photos.
+const BLOB_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+/// The disk cache is trimmed back to 3/4 of this, oldest use first, when the app starts.
+const DISK_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ImageKey {
@@ -50,6 +58,7 @@ impl Global for Images {}
 pub fn init(cx: &mut App) {
     let cache = cx.new(|_| ImageCache { entries: HashMap::new(), pending: HashMap::new(), bytes: 0, clock: 0 });
     cx.set_global(Images(cache));
+    std::thread::Builder::new().name("image-cache-trim".into()).spawn(trim_disk).ok();
 }
 
 /// Remote images are addressed by a seed like procedural ones; this maps seeds to their URL.
@@ -58,25 +67,192 @@ fn urls() -> &'static RwLock<HashMap<u64, String>> {
     URLS.get_or_init(Default::default)
 }
 
-/// Seed for a remote image. The top bit is set so it can never collide with a procedural seed.
-pub fn url_seed(url: &str) -> u64 {
-    // CDN links re-sign (oh=, oe=, _nc_*) on every fetch: key on the path and the size (`stp`) so a
-    // refresh keeps the same image instead of flashing grey while it downloads again.
+/// Smaller renditions of a remote image, `(width, height, url)` smallest first with the original
+/// last, for seeds made by [`image_seed`].
+fn variants() -> &'static RwLock<HashMap<u64, Vec<(u32, u32, String)>>> {
+    static VARIANTS: OnceLock<RwLock<HashMap<u64, Vec<(u32, u32, String)>>>> = OnceLock::new();
+    VARIANTS.get_or_init(Default::default)
+}
+
+/// Stable identity of a CDN file. Links re-sign (oh=, oe=, _nc_*) on every fetch: key on the path and
+/// the size (`stp`) so a refresh keeps the same image instead of downloading it again.
+fn blob_key(url: &str) -> u64 {
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     let stp = query.split('&').find(|kv| kv.starts_with("stp=")).unwrap_or("");
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (path, stp).hash(&mut h);
-    let seed = h.finish() | 1 << 63;
+    h.finish()
+}
+
+/// Seed for a remote image. The top bit is set so it can never collide with a procedural seed.
+pub fn url_seed(url: &str) -> u64 {
+    let seed = blob_key(url) | 1 << 63;
     // The newest signature, for the next download.
     urls().write().unwrap().insert(seed, url.to_owned());
     seed
 }
 
-/// Download, decode and cover-crop a CDN photo to exactly `w × h`; neutral grey on failure.
-/// shortcut: each display size downloads again and the download blocks an executor thread; cache the
-/// encoded bytes per URL and use a dedicated download pool if many sizes or slow networks show up.
+/// Seed for an API image that also lists smaller sizes: each display size downloads the smallest
+/// rendition that still covers it (a 300 px grid tile no longer pulls the 1080 px original).
+pub fn image_seed(img: &net::api::Image) -> u64 {
+    let seed = url_seed(&img.url);
+    if !img.smaller.is_empty() {
+        let mut all = img.smaller.clone();
+        all.push((img.width, img.height, img.url.clone()));
+        variants().write().unwrap().insert(seed, all);
+    }
+    seed
+}
+
+/// The smallest rendition at least `w × h` device px, else the original.
+fn pick(sizes: &[(u32, u32, String)], w: u32, h: u32) -> Option<&str> {
+    sizes.iter().find(|(cw, ch, _)| *cw >= w && *ch >= h).or(sizes.last()).map(|(_, _, u)| u.as_str())
+}
+
+/// URL to download for a remote seed shown at `w × h`, or None for a procedural seed.
+fn source(seed: u64, w: u32, h: u32) -> Option<String> {
+    if let Some(url) = variants().read().unwrap().get(&seed).and_then(|v| pick(v, w, h)) {
+        return Some(url.to_owned());
+    }
+    urls().read().unwrap().get(&seed).cloned()
+}
+
+/// In-memory LRU of encoded image bytes, keyed by [`blob_key`].
+#[derive(Default)]
+struct Blobs {
+    map: HashMap<u64, (Arc<[u8]>, u64)>,
+    bytes: usize,
+    clock: u64,
+    budget: usize,
+}
+
+impl Blobs {
+    fn get(&mut self, key: u64) -> Option<Arc<[u8]>> {
+        self.clock += 1;
+        let e = self.map.get_mut(&key)?;
+        e.1 = self.clock;
+        Some(e.0.clone())
+    }
+
+    fn insert(&mut self, key: u64, bytes: Arc<[u8]>) {
+        self.clock += 1;
+        self.bytes += bytes.len();
+        if let Some((old, _)) = self.map.insert(key, (bytes, self.clock)) {
+            self.bytes -= old.len();
+        }
+        while self.bytes > self.budget {
+            let Some((&k, _)) = self.map.iter().min_by_key(|(_, e)| e.1) else { break };
+            let (b, _) = self.map.remove(&k).expect("key from iter");
+            self.bytes -= b.len();
+        }
+    }
+
+    fn remove(&mut self, key: u64) {
+        if let Some((b, _)) = self.map.remove(&key) {
+            self.bytes -= b.len();
+        }
+    }
+}
+
+fn blobs() -> &'static Mutex<Blobs> {
+    static BLOBS: OnceLock<Mutex<Blobs>> = OnceLock::new();
+    BLOBS.get_or_init(|| Mutex::new(Blobs { budget: BLOB_BUDGET_BYTES, ..Default::default() }))
+}
+
+/// `%LOCALAPPDATA%\Lumen\cache\images`, created on first use; None if it can't be created.
+fn disk_dir() -> Option<&'static PathBuf> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir = base.join("Lumen").join("cache").join("images");
+        std::fs::create_dir_all(&dir).ok().map(|_| dir)
+    })
+    .as_ref()
+}
+
+/// Encoded bytes of a CDN image: memory, then disk, then the network (which fills both).
+fn fetch(url: &str) -> Option<Arc<[u8]>> {
+    let key = blob_key(url);
+    if let Some(b) = blobs().lock().unwrap().get(key) {
+        return Some(b);
+    }
+    let path = disk_dir().map(|d| d.join(format!("{key:016x}")));
+    let on_disk = path.as_ref().and_then(|p| std::fs::read(p).ok()).filter(|b| !b.is_empty());
+    let bytes: Arc<[u8]> = match on_disk {
+        Some(b) => {
+            // Mark it recently used so the startup trim keeps it.
+            if let Some(f) = path.as_ref().and_then(|p| std::fs::File::options().write(true).open(p).ok()) {
+                let _ = f.set_modified(SystemTime::now());
+            }
+            b.into()
+        }
+        None => {
+            let b: Arc<[u8]> = net::cdn::get(url).ok()?.into();
+            // Write then rename, so a crash never leaves a half file under the real name.
+            if let Some(p) = &path {
+                let part = p.with_extension("part");
+                if std::fs::write(&part, &b).is_ok() && std::fs::rename(&part, p).is_err() {
+                    let _ = std::fs::remove_file(&part);
+                }
+            }
+            b
+        }
+    };
+    blobs().lock().unwrap().insert(key, bytes.clone());
+    Some(bytes)
+}
+
+/// Drop a cached file that didn't decode, so the next ask downloads it again.
+fn forget(url: &str) {
+    let key = blob_key(url);
+    blobs().lock().unwrap().remove(key);
+    if let Some(d) = disk_dir() {
+        let _ = std::fs::remove_file(d.join(format!("{key:016x}")));
+    }
+}
+
+/// Keep the disk cache under its budget: delete leftover partial files, then the least recently
+/// used files until it is back to 3/4 of the budget.
+fn trim_disk() {
+    let Some(dir) = disk_dir() else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for e in rd.flatten() {
+        let path = e.path();
+        if path.extension().is_some_and(|x| x == "part") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let Ok(m) = e.metadata() else { continue };
+        if m.is_file() {
+            total += m.len();
+            files.push((m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), path));
+        }
+    }
+    if total <= DISK_BUDGET_BYTES {
+        return;
+    }
+    files.sort_by_key(|(t, _, _)| *t);
+    for (_, len, path) in files {
+        if total <= DISK_BUDGET_BYTES / 4 * 3 {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total -= len;
+        }
+    }
+}
+
+/// Decode and cover-crop a CDN photo to exactly `w × h`; neutral grey on failure.
 fn remote(url: &str, w: u32, h: u32) -> Vec<u8> {
-    let decoded = net::cdn::get(url).ok().and_then(|bytes| image::load_from_memory(&bytes).ok());
+    let decoded = fetch(url).and_then(|bytes| {
+        let img = image::load_from_memory(&bytes).ok();
+        if img.is_none() {
+            forget(url);
+        }
+        img
+    });
     match decoded {
         Some(img) => fit(img, w, h).into_raw(),
         None => [38u8, 38, 38, 255].repeat((w * h) as usize),
@@ -106,7 +282,34 @@ fn fit(img: image::DynamicImage, w: u32, h: u32) -> image::RgbaImage {
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{Blobs, fit, pick};
+    use std::sync::Arc;
+
+    #[test]
+    fn picks_the_smallest_size_that_covers() {
+        let sizes = [(320, 400, "s".to_owned()), (640, 800, "m".to_owned()), (1080, 1350, "l".to_owned())];
+        assert_eq!(pick(&sizes, 288, 352), Some("s"));
+        assert_eq!(pick(&sizes, 352, 416), Some("m"));
+        assert_eq!(pick(&sizes, 640, 800), Some("m"));
+        // Bigger than every rendition: the original.
+        assert_eq!(pick(&sizes, 1440, 1800), Some("l"));
+        assert_eq!(pick(&[], 10, 10), None);
+    }
+
+    #[test]
+    fn blob_lru_stays_under_budget() {
+        let mut b = Blobs { budget: 10, ..Default::default() };
+        b.insert(1, Arc::from(vec![0u8; 4]));
+        b.insert(2, Arc::from(vec![0u8; 4]));
+        assert!(b.get(1).is_some(), "touch 1 so 2 is the oldest");
+        b.insert(3, Arc::from(vec![0u8; 4]));
+        assert!(b.get(2).is_none() && b.get(1).is_some() && b.get(3).is_some());
+        assert_eq!(b.bytes, 8);
+        b.insert(3, Arc::from(vec![0u8; 2]));
+        assert_eq!(b.bytes, 6, "replacing an entry counts only the new bytes");
+        b.remove(1);
+        assert_eq!(b.bytes, 2);
+    }
 
     #[test]
     fn square_in_story_is_contained_not_cropped() {
@@ -145,7 +348,7 @@ impl ImageCache {
             return None;
         }
         self.pending.insert(key, ());
-        let url = urls().read().unwrap().get(&key.seed).cloned();
+        let url = source(key.seed, key.w, key.h);
         let job = cx.background_executor().spawn(async move {
             let rgba = match url {
                 Some(url) => remote(&url, key.w, key.h),

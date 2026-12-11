@@ -127,6 +127,9 @@ pub struct Image {
     pub url: String,
     pub width: u32,
     pub height: u32,
+    /// Smaller renditions of the same crop as `(width, height, url)`, smallest first, so a small
+    /// tile can download a small file instead of the original.
+    pub smaller: Vec<(u32, u32, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1082,12 +1085,21 @@ pub fn parse_feed(v: &Value) -> Page<Post> {
 }
 
 fn best_image(m: &Value) -> Option<Image> {
-    m["image_versions2"]["candidates"].as_array().and_then(|c| {
-        c.iter()
-            .filter_map(|c| Some(Image { url: c["url"].as_str()?.into(), width: c["width"].as_u64()? as u32, height: c["height"].as_u64()? as u32 }))
-            // Equal widths: the taller one is the uncropped original (a square crop is also listed).
-            .max_by_key(|i| (i.width, i.height))
-    })
+    let all: Vec<(u32, u32, String)> = m["image_versions2"]["candidates"]
+        .as_array()?
+        .iter()
+        .filter_map(|c| Some((c["width"].as_u64()? as u32, c["height"].as_u64()? as u32, c["url"].as_str()?.to_owned())))
+        .collect();
+    // Equal widths: the taller one is the uncropped original (a square crop is also listed).
+    let (width, height, url) = all.iter().max_by_key(|(w, h, _)| (*w, *h))?.clone();
+    let ratio = width as f32 / height.max(1) as f32;
+    let mut smaller: Vec<(u32, u32, String)> = all
+        .into_iter()
+        .filter(|(w, h, _)| *w < width && (*w as f32 / (*h).max(1) as f32 / ratio - 1.).abs() < 0.03)
+        .collect();
+    smaller.sort_by_key(|(w, _, _)| *w);
+    smaller.dedup_by_key(|(w, _, _)| *w);
+    Some(Image { url, width, height, smaller })
 }
 
 fn video_url(m: &Value) -> Option<String> {
@@ -1758,6 +1770,9 @@ mod tests {
         assert!(p.is_verified);
         assert_eq!(p.slides.iter().map(|i| i.url.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(p.image.as_ref().map(|i| i.url.as_str()), Some("a"));
+        // The square crop is a different shape, so only same-shape sizes are offered as smaller.
+        assert!(p.slides[0].smaller.is_empty());
+        assert_eq!(p.slides[1].smaller, [(320, 400, "b-small".to_owned())]);
         let single = parse_post(&json!({"id":"3","image_versions2":{"candidates":[{"url":"x","width":10,"height":10}]}})).unwrap();
         assert!(single.slides.is_empty() && !single.is_verified && single.image.is_some());
     }
