@@ -40,13 +40,16 @@ struct Wake {
 pub struct Media {
     now: Option<NowPlaying>,
     wake: Arc<Mutex<Wake>>,
-    /// Volume for everything that plays (0 – 1), kept across videos.
+    /// Volume for everything that plays (0 – 1), kept across videos and runs.
     volume: f32,
+    /// Mute, shared the same way: muting one video mutes the next.
+    muted: bool,
 }
 
 impl Default for Media {
     fn default() -> Self {
-        Self { now: None, wake: Arc::default(), volume: 1.0 }
+        let (volume, muted) = crate::settings::sound();
+        Self { now: None, wake: Arc::default(), volume, muted }
     }
 }
 
@@ -58,10 +61,18 @@ pub fn volume(cx: &App) -> f32 {
 pub fn set_volume(cx: &mut App, v: f32) {
     let m = cx.default_global::<Media>();
     m.volume = v.clamp(0., 1.);
+    m.muted = false;
     if let Some(n) = &m.now {
         n.player.set_volume(m.volume);
         n.player.set_muted(false);
     }
+    crate::settings::save_sound(m.volume, false);
+}
+
+/// Give a new player the shared volume and mute.
+fn apply_sound(cx: &App, player: &Player) {
+    player.set_volume(volume(cx));
+    player.set_muted(cx.try_global::<Media>().is_some_and(|m| m.muted));
 }
 impl Global for Media {}
 
@@ -155,16 +166,21 @@ pub fn seek(cx: &mut App, key: &str, ms: u64) {
     }
 }
 
-/// Toggle mute on `key`; returns the new state.
+/// Toggle mute for `key` and everything after it; returns the new state.
 pub fn toggle_mute(cx: &mut App, key: &str) -> bool {
-    let Some(n) = cx.default_global::<Media>().now.as_ref().filter(|n| n.key == key) else { return false };
-    let m = !n.player.is_muted();
-    n.player.set_muted(m);
-    m
+    let m = cx.default_global::<Media>();
+    m.muted = !m.muted;
+    if let Some(n) = m.now.as_ref().filter(|n| n.key == key) {
+        n.player.set_muted(m.muted);
+    }
+    let (v, muted) = (m.volume, m.muted);
+    crate::settings::save_sound(v, muted);
+    muted
 }
 
-pub fn is_muted(cx: &App, key: &str) -> bool {
-    cx.try_global::<Media>().and_then(|m| m.now.as_ref()).is_some_and(|n| n.key == key && n.player.is_muted())
+/// Sound is off (shared by every video, so it shows right before one starts too).
+pub fn is_muted(cx: &App, _key: &str) -> bool {
+    cx.try_global::<Media>().is_some_and(|m| m.muted)
 }
 
 /// Played to the end.
@@ -190,7 +206,7 @@ pub fn toggle_video(cx: &mut App, key: &str, url: &str, w: f32, h: f32, looping:
     };
     match Player::video(url, (w * scale) as u32, (h * scale) as u32, looping, on_frame) {
         Ok(player) => {
-            player.set_volume(volume(cx));
+            apply_sound(cx, &player);
             cx.default_global::<Media>().now = Some(NowPlaying::new(key, player));
         }
         Err(e) => {
@@ -208,7 +224,7 @@ pub fn toggle_audio(cx: &mut App, key: &str, url: &str) {
     stop(cx);
     match Player::audio(url, false) {
         Ok(player) => {
-            player.set_volume(volume(cx));
+            apply_sound(cx, &player);
             let tick = cx.spawn(async move |cx| {
                 loop {
                     cx.background_executor().timer(AUDIO_TICK).await;

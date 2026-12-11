@@ -26,6 +26,23 @@ pub fn save_zoom(z: f32) {
     let _ = std::fs::write(p, v.to_string());
 }
 
+/// Video volume and mute you left on, shared by the feed, reels and chats.
+pub fn sound() -> (f32, bool) {
+    let v = read();
+    (v["volume"].as_f64().map_or(1.0, |x| x as f32), v["muted"].as_bool().unwrap_or(false))
+}
+
+pub fn save_sound(volume: f32, muted: bool) {
+    let mut v = read();
+    v["volume"] = (volume as f64).into();
+    v["muted"] = muted.into();
+    let p = path();
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(p, v.to_string());
+}
+
 /// Closing the window keeps Lumen running in the tray (default on).
 pub fn tray() -> bool {
     read()["tray"].as_bool().unwrap_or(true)
