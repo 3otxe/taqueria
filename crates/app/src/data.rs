@@ -21,6 +21,14 @@ pub trait DataSource: Send + Sync + 'static {
         (Vec::new(), None)
     }
     fn messages(&self, thread: &Thread) -> Vec<Message>;
+    /// The newest messages and the cursor of the older page (`None`: that's the whole chat).
+    fn messages_page(&self, thread: &Thread) -> (Vec<Message>, Option<String>) {
+        (self.messages(thread), None)
+    }
+    /// The page older than `cursor`, and the next cursor.
+    fn older_messages(&self, _thread: &Thread, _cursor: &str) -> (Vec<Message>, Option<String>) {
+        (Vec::new(), None)
+    }
     fn feed(&self) -> Vec<Post>;
     fn stories(&self) -> Vec<Story>;
     /// Calls. Start rings the other side.

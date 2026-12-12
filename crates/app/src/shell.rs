@@ -51,6 +51,15 @@ pub fn sidebar_w(_window: &Window) -> f32 {
     SIDEBAR_W
 }
 
+/// Where you are, for mouse back / forward.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Place {
+    section: Section,
+    profile_user: u64,
+}
+
+const HISTORY_MAX: usize = 50;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     Home,
@@ -281,6 +290,10 @@ pub struct AppView {
     edit_profile: Option<Entity<crate::edit_profile::EditProfile>>,
     /// "Switch accounts" dialog.
     accounts_open: bool,
+    /// Mouse back / forward stacks; `navigating` while a history move replays a place.
+    back: Vec<Place>,
+    fwd: Vec<Place>,
+    navigating: bool,
     /// First-run walkthrough step on screen (`None`: done).
     pub(crate) onboard: Option<u8>,
     /// Likes / follows / comments: polled in the background, Windows notifications when away.
@@ -357,6 +370,9 @@ impl AppView {
             edit_profile: None,
             accounts_open: false,
             onboard: crate::settings::onboard_step(),
+            back: Vec::new(),
+            fwd: Vec::new(),
+            navigating: false,
             _activity: None,
             health: net::health::Health::Online,
             banner_kind: net::health::Health::Offline,
@@ -402,7 +418,9 @@ impl AppView {
         if section == self.section {
             return;
         }
+        let before = self.place();
         self.section = section;
+        self.record(before);
         // Leaving a page stops what it was playing.
         crate::media::stop(cx);
         self.messages.update(cx, |m, cx| m.set_visible(section == Section::Messages, cx));
@@ -687,8 +705,62 @@ impl AppView {
             self.appear.snap(0.6);
             self.appear.animate_to(1.0);
         }
+        let (before, was) = (self.place(), std::mem::replace(&mut self.navigating, true));
         self.profile_user = user;
         self.select(Section::Profile, cx);
+        self.navigating = was;
+        self.record(before);
+        cx.notify();
+    }
+
+    fn place(&self) -> Place {
+        Place { section: self.section, profile_user: self.profile_user }
+    }
+
+    /// A move to a new place: `before` goes on the back stack and forward is forgotten.
+    fn record(&mut self, before: Place) {
+        if self.navigating || before == self.place() {
+            return;
+        }
+        self.back.push(before);
+        if self.back.len() > HISTORY_MAX {
+            self.back.remove(0);
+        }
+        self.fwd.clear();
+    }
+
+    /// An overlay Esc would close (same checks as `dismiss`).
+    fn overlay_open(&self, cx: &gpui_kit::App) -> bool {
+        self.shortcuts
+            || self.palette.is_some()
+            || self.media_view.as_ref().is_some_and(|m| !m.read(cx).is_closed())
+            || self.post_view.as_ref().is_some_and(|p| !p.read(cx).is_closed())
+            || self.story.is_some()
+            || self.edit_profile.as_ref().is_some_and(|e| !e.read(cx).is_closed())
+            || self.accounts_open
+            || self.more_open
+            || self.panel.is_some()
+    }
+
+    /// Mouse 4 / 5. Back closes whatever is on top first, like a browser's back on a modal.
+    fn history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.onboard.is_some() {
+            return;
+        }
+        if !forward && self.overlay_open(cx) {
+            return self.dismiss(window, cx);
+        }
+        let (from, to) = if forward { (&mut self.fwd, &mut self.back) } else { (&mut self.back, &mut self.fwd) };
+        let Some(place) = from.pop() else { return };
+        to.push(Place { section: self.section, profile_user: self.profile_user });
+        self.navigating = true;
+        if place.section == Section::Profile {
+            self.show_profile(place.profile_user, window, cx);
+        } else {
+            self.set_panel(None, window, cx);
+            self.select(place.section, cx);
+        }
+        self.navigating = false;
         cx.notify();
     }
 
@@ -823,7 +895,8 @@ impl AppView {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shortcuts {
+        if crate::smooth_scroll::stop_autoscroll(window) {
+        } else if self.shortcuts {
             self.shortcuts = false;
         } else if self.close_palette(window, cx) {
         } else if let Some(m) = self.media_view.as_ref().filter(|m| !m.read(cx).is_closed()) {
@@ -840,6 +913,7 @@ impl AppView {
             self.accounts_open = false;
         } else if self.more_open {
             self.more_open = false;
+        } else if self.section == Section::Messages && self.messages.update(cx, |m, cx| m.drop_attachment(cx)) {
         } else if self.panel.is_some() {
             self.set_panel(None, window, cx);
         }
@@ -1529,6 +1603,8 @@ impl Render for AppView {
                 }
             }))
             .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
+            .on_mouse_down(MouseButton::Navigate(gpui_kit::NavigationDirection::Back), cx.listener(|this, _, w, cx| this.history(false, w, cx)))
+            .on_mouse_down(MouseButton::Navigate(gpui_kit::NavigationDirection::Forward), cx.listener(|this, _, w, cx| this.history(true, w, cx)))
             .on_action(cx.listener(|this, _: &NavNext, _, cx| this.nav(NavKey::Next, cx)))
             .on_action(cx.listener(|this, _: &NavPrev, _, cx| this.nav(NavKey::Prev, cx)))
             .on_action(cx.listener(|this, _: &NavUp, _, cx| this.nav(NavKey::Up, cx)))
@@ -1674,6 +1750,8 @@ impl Render for AppView {
             })
             .children(crate::call::ring_card(window, cx))
             .child(self.ctx_menu.clone())
+            // Above everything, like the browser's autoscroll marker.
+            .children(crate::smooth_scroll::indicator(window, cx))
     }
 }
 

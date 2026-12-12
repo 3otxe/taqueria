@@ -173,6 +173,12 @@ fn watch_system(cx: &mut App) {
 
 fn main() {
     let started = std::time::Instant::now();
+    // One taqueria at a time: a second launch brings the running one back (from the tray too).
+    // `--account` launches come from switching accounts, while the old process is still quitting.
+    let args: Vec<String> = std::env::args().collect();
+    if !net::tray::claim_single_instance(args.iter().any(|a| a == "--account"), args.iter().any(|a| a == "--background")) {
+        return;
+    }
     gpui_kit::application().with_assets(Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         // A blinking caret in every text box, like Windows (530 ms phases).

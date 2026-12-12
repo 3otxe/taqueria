@@ -1114,10 +1114,20 @@ impl Client {
         Ok(parse_notes_tray(&self.call(INBOX_TRAY, &json!({}))?))
     }
 
-    pub fn messages(&self, thread_id: &str, count: u32) -> Result<Vec<DirectMessage>, String> {
-        let vars = json!({ "id": thread_id, "first": count, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 });
+    /// The newest messages of a chat (one page).
+    pub fn messages(&self, thread_id: &str) -> Result<Vec<DirectMessage>, String> {
+        Ok(self.messages_page(thread_id, None)?.0)
+    }
+
+    /// One page of a chat, newest first: the newest page (`after` = `None`), or the page older than
+    /// a cursor this returned. The page size is Instagram's own (20), whatever `first` says.
+    pub fn messages_page(&self, thread_id: &str, after: Option<&str>) -> Result<(Vec<DirectMessage>, Option<String>), String> {
+        let mut vars = json!({ "id": thread_id, "first": 20, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 });
+        if let Some(a) = after {
+            vars["after"] = a.into();
+        }
         let v = self.call(THREAD_MESSAGES, &vars)?;
-        Ok(parse_messages(&v))
+        Ok(parse_messages_page(&v))
     }
 
     pub fn my_posts(&self, after: Option<&str>) -> Result<Page<Post>, String> {
@@ -1715,6 +1725,12 @@ fn note_text(n: &Value) -> Option<String> {
 }
 
 pub fn parse_messages(v: &Value) -> Vec<DirectMessage> {
+    parse_messages_page(v).0
+}
+
+/// Messages plus the cursor of the older page. Like the inbox, `has_next_page` can say `false` while
+/// older messages exist, so any `end_cursor` on a non-empty page is followed; an empty page ends it.
+pub fn parse_messages_page(v: &Value) -> (Vec<DirectMessage>, Option<String>) {
     // The message list hangs off whichever root field the query selects; find `slide_messages`.
     fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
         match v {
@@ -1723,8 +1739,10 @@ pub fn parse_messages(v: &Value) -> Vec<DirectMessage> {
             _ => None,
         }
     }
-    let Some(conn) = find(v, "slide_messages") else { return Vec::new() };
-    edges(conn).filter_map(direct_message).collect()
+    let Some(conn) = find(v, "slide_messages") else { return (Vec::new(), None) };
+    let messages: Vec<DirectMessage> = edges(conn).filter_map(direct_message).collect();
+    let next = conn["page_info"]["end_cursor"].as_str().filter(|c| !c.is_empty() && !messages.is_empty()).map(str::to_owned);
+    (messages, next)
 }
 
 /// `"123"` or `123` → 123.
@@ -1918,6 +1936,16 @@ mod tests {
         assert_eq!((sh.title.as_str(), sh.target_id.as_str(), sh.decoration.as_str(), sh.width, sh.text.as_str()), ("ann", "123", "REEL", 9, "cap"));
         assert!(m[1].sticker && m[1].media.as_ref().is_some_and(|x| x.url == "gif"));
         assert_eq!((m[2].view_once, m[0].view_once), (Some(true), None));
+    }
+
+    #[test]
+    fn message_page_follows_end_cursor_until_empty() {
+        let page = |edges: Value, more: bool| json!({"data":{"x":{"as_ig_direct_thread":{"slide_messages":{"edges":edges,"page_info":{"end_cursor":"c9","has_next_page":more}}}}}});
+        let one = json!([{"node":{"id":"m","content_type":"TEXT","timestamp_ms":5,"content":{"__typename":"SlideMessageText","text_body":"hi"}}}]);
+        // Instagram can say "no next page" while older messages exist: the cursor is followed anyway.
+        let (m, next) = parse_messages_page(&page(one, false));
+        assert_eq!((m.len(), next.as_deref()), (1, Some("c9")));
+        assert_eq!(parse_messages_page(&page(json!([]), true)), (vec![], None), "an empty page is the start of the chat");
     }
 
     #[test]

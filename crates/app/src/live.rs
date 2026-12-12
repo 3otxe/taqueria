@@ -566,12 +566,38 @@ impl DataSource for InstagramDataSource {
     }
 
     fn messages(&self, thread: &Thread) -> Vec<Message> {
-        let Some((fbid, viewer)) = self.thread_ids(thread.id) else { return Vec::new() };
-        match self.client.messages(&fbid, 40) {
-            Ok(m) => self.messages_from(thread.id, thread.user, &viewer, &m),
+        self.messages_page(thread).0
+    }
+
+    fn messages_page(&self, thread: &Thread) -> (Vec<Message>, Option<String>) {
+        let Some((fbid, viewer)) = self.thread_ids(thread.id) else { return (Vec::new(), None) };
+        match self.client.messages_page(&fbid, None) {
+            Ok((m, next)) => (self.messages_from(thread.id, thread.user, &viewer, &m), next),
             Err(e) => {
                 eprintln!("[live] messages: {e}");
-                Vec::new()
+                (Vec::new(), None)
+            }
+        }
+    }
+
+    fn older_messages(&self, thread: &Thread, cursor: &str) -> (Vec<Message>, Option<String>) {
+        let Some((fbid, viewer)) = self.thread_ids(thread.id) else { return (Vec::new(), None) };
+        match self.client.messages_page(&fbid, Some(cursor)) {
+            Ok((m, next)) => {
+                // An older page must not move the "newest message" read receipts point at.
+                let newest = self.reg.lock().unwrap().threads.get(&thread.id).map(|t| t.newest.clone());
+                let out = self.messages_from(thread.id, thread.user, &viewer, &m);
+                if let Some(n) = newest
+                    && let Some(t) = self.reg.lock().unwrap().threads.get_mut(&thread.id)
+                {
+                    t.newest = n;
+                }
+                (out, next)
+            }
+            Err(e) => {
+                eprintln!("[live] older messages: {e}");
+                // Keep the cursor so scrolling up tries again.
+                (Vec::new(), Some(cursor.to_owned()))
             }
         }
     }

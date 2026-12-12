@@ -43,6 +43,8 @@ const JOINED: gpui_kit::Pixels = gpui_kit::px(4.);
 enum Row {
     /// Big avatar + "View profile" at the very top of the thread.
     Top,
+    /// Older messages exist above: loads them when it scrolls into view.
+    Older,
     Time(SharedString),
     Msg { ix: usize, first: bool, last: bool, seen: bool },
     Typing,
@@ -88,6 +90,11 @@ struct Pane {
     unread: usize,
     pill: Animated<f32>,
     down: Animated<f32>,
+    /// Cursor of the next older page (`None`: the whole chat is loaded), a fetch in flight, and
+    /// when a failed fetch may retry.
+    older_cursor: Option<String>,
+    loading_older: bool,
+    older_retry: Option<std::time::Instant>,
 }
 
 impl Pane {
@@ -118,13 +125,16 @@ impl Pane {
             unread: 0,
             pill: Animated::fade(0.0, Spring::SNAPPY),
             down: Animated::fade(0.0, Spring::SNAPPY),
+            older_cursor: None,
+            loading_older: false,
+            older_retry: None,
         }
     }
 
     fn rebuild_rows(&mut self) {
         let old = self.rows.len();
         self.rows.clear();
-        self.rows.push(Row::Top);
+        self.rows.push(if self.older_cursor.is_some() { Row::Older } else { Row::Top });
         let mut prev: Option<&Message> = None;
         for (ix, m) in self.messages.iter().enumerate() {
             let pause = prev.is_none_or(|p| m.sent_at - p.sent_at > TIME_GAP);
@@ -159,6 +169,24 @@ impl Pane {
 }
 
 impl Pane {
+    /// An older page goes on top; the rows you're reading stay where they are on screen.
+    fn prepend(&mut self, older: Vec<Message>, next: Option<String>) {
+        let top = self.list.logical_scroll_top();
+        let old_len = self.rows.len();
+        let mut older: Vec<Message> = older.into_iter().filter(|m| !self.messages.iter().any(|o| o.id == m.id)).collect();
+        older.append(&mut self.messages);
+        self.messages = older;
+        self.older_cursor = next;
+        // Row indices all shift: close anything pinned to one.
+        (self.hovered, self.picker, self.full_picker, self.reactors_open, self.menu) = (None, None, None, None, None);
+        self.rebuild_rows();
+        // The old rows keep their order at the end; everything above them is new.
+        let added = self.rows.len().saturating_sub(old_len);
+        self.list.reset(self.rows.len());
+        self.list.set_follow_mode(gpui_kit::FollowMode::Normal);
+        self.list.scroll_to(gpui_kit::ListOffset { item_ix: top.item_ix + added, offset_in_item: top.offset_in_item });
+    }
+
     fn remeasure_message(&self, id: u64) {
         if let Some(r) = self.rows.iter().position(|r| matches!(r, Row::Msg { ix, .. } if self.messages[*ix].id == id)) {
             self.list.remeasure_items(r..r + 1);
@@ -686,9 +714,9 @@ impl MessagesView {
         }
         let data = cx.global::<Data>().0.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let messages = cx
+            let (messages, older) = cx
                 .background_spawn(async move {
-                    let m = data.messages(&thread);
+                    let m = data.messages_page(&thread);
                     // Live needs the newest message id, known only once messages have loaded.
                     if thread.unread {
                         data.mark_thread_read(&thread);
@@ -699,6 +727,7 @@ impl MessagesView {
             this.update(cx, |v, cx| {
                 if let Some(p) = v.pane.as_mut().filter(|p| p.thread.id == id) {
                     p.messages = messages;
+                    p.older_cursor = older;
                     p.loading = false;
                     p.rebuild_rows();
                     p.list.set_follow_mode(gpui_kit::FollowMode::Tail);
@@ -709,6 +738,39 @@ impl MessagesView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The page above what's loaded, when the top of the chat scrolls into view. A failed fetch
+    /// waits 3 s before trying again.
+    fn load_older_messages(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.pane.as_mut() else { return };
+        if p.loading || p.loading_older || p.older_retry.is_some_and(|t| t > std::time::Instant::now()) {
+            return;
+        }
+        let Some(cursor) = p.older_cursor.clone() else { return };
+        p.loading_older = true;
+        let (data, thread, id) = (cx.global::<Data>().0.clone(), p.thread.clone(), p.thread.id);
+        cx.spawn(async move |this, cx| {
+            let c = cursor.clone();
+            let (older, next) = cx.background_spawn(async move { data.older_messages(&thread, &c) }).await;
+            this.update(cx, |v, cx| {
+                let Some(p) = v.pane.as_mut().filter(|p| p.thread.id == id) else { return };
+                p.loading_older = false;
+                if older.is_empty() && next.as_deref() == Some(cursor.as_str()) {
+                    p.older_retry = Some(std::time::Instant::now() + Duration::from_secs(3));
+                    return;
+                }
+                if let (Some(first), Some(newest)) = (p.messages.first(), older.iter().map(|m| m.sent_at).max())
+                    && newest > first.sent_at
+                {
+                    eprintln!("[dm] older page isn't older ({newest} > {}): check the paging direction", first.sent_at);
+                }
+                p.prepend(older, next);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Live inbox refresh: newest list from Instagram, the open thread stays read.
@@ -1483,6 +1545,17 @@ impl MessagesView {
         cx.notify();
     }
 
+    /// Esc with a pasted / picked image waiting to send takes the newest one off. `false`: none.
+    pub fn drop_attachment(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.attachments.pop().is_none() {
+            return false;
+        }
+        let has = !self.composer.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
+        self.set_has_text(has, cx);
+        cx.notify();
+        true
+    }
+
     /// Messages-wide keys: Ctrl+F, Alt+Up/Down, Ctrl+Shift+M, Esc closes search / menus.
     fn on_key(&mut self, e: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
@@ -1507,7 +1580,7 @@ impl MessagesView {
             }
             "escape" if self.search.is_some() || self.forwarding.is_some() || self.editing.is_some() => {
                 self.search = None;
-                        self.forwarding = None;
+                self.forwarding = None;
                 if self.editing.take().is_some() {
                     self.composer.update(cx, |c, cx| c.set_value("", window, cx));
                     self.set_has_text(false, cx);
@@ -2381,8 +2454,16 @@ impl MessagesView {
     // ------------------------------------------------------------------ thread rows
 
     fn render_row(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // Near the top: fetch the page above before you reach it.
+        if row_ix < 6 {
+            self.load_older_messages(cx);
+        }
         let Some(p) = self.pane.as_ref() else { return div().into_any_element() };
         match p.rows.get(row_ix) {
+            Some(Row::Older) => {
+                let t = theme(cx);
+                div().w_full().h(px(52.)).flex().items_center().justify_center().type_style(Type::Caption).text_color(t.text_secondary).child("Loading older messages…").into_any_element()
+            }
             Some(Row::Time(label)) => {
                 let t = theme(cx);
                 div()
@@ -2651,7 +2732,11 @@ impl MessagesView {
                         d.child(
                             div()
                                 .relative()
-                                .child(photo(ElementId::Name(format!("mshare-img-{}", m.id).into()), sd, w, h))
+                                // The card clips to a rectangle only: the photo rounds its own bottom when it ends the card.
+                                .child({
+                                    let b = if text.is_empty() { radius::BUBBLE } else { px(0.) };
+                                    photo(ElementId::Name(format!("mshare-img-{}", m.id).into()), sd, w, h).corners(px(0.), px(0.), b, b)
+                                })
                                 .when(*reel, |d| d.child(div().absolute().top(px(8.)).right(px(8.)).child(ui::icon("clapperboard-fill", 20., gpui_kit::white())))),
                         )
                     })

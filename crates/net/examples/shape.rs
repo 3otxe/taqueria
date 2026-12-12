@@ -116,7 +116,7 @@ fn main() {
         // Counts only (no text): duplicate message ids / timestamps and sender matching, per thread.
         "msg-dups" => c.inbox().map(|p| {
             let rows: Vec<_> = p.items.iter().take(5).map(|t| {
-                let m = c.messages(&t.id, 40).unwrap_or_default();
+                let m = c.messages(&t.id).unwrap_or_default();
                 let ids: std::collections::HashSet<_> = m.iter().map(|x| x.id.clone()).collect();
                 let keys: std::collections::HashSet<_> = m.iter().map(|x| (x.sender_fbid.clone(), x.timestamp_ms, x.text.clone())).collect();
                 serde_json::json!({ "total": m.len(), "unique_ids": ids.len(), "unique_sender_time_text": keys.len(), "mine": m.iter().filter(|x| x.sender_fbid == t.viewer_fbid).count(), "viewer_set": !t.viewer_fbid.is_empty() })

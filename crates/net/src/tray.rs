@@ -4,11 +4,11 @@ use std::sync::{Arc, OnceLock};
 
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM},
         System::{
             LibraryLoader::GetModuleHandleW,
             Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW},
-            Threading::GetCurrentProcessId,
+            Threading::{CreateMutexW, GetCurrentProcessId, WaitForSingleObject},
         },
         UI::{
             Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW},
@@ -16,7 +16,7 @@ use windows::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW,
                 GetWindowThreadProcessId, HWND_MESSAGE, IDI_APPLICATION, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, RegisterClassW, SW_HIDE,
                 SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_LBUTTONUP,
-                WM_RBUTTONUP, WNDCLASSW, GetWindowTextW, IsIconic,
+                WM_RBUTTONUP, WNDCLASSW, GetWindowTextW, IsIconic, AllowSetForegroundWindow, FindWindowExW, PostMessageW,
             },
         },
     },
@@ -126,6 +126,32 @@ fn main_window() -> Option<HWND> {
         let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut Find as isize));
     }
     f.found
+}
+
+/// One taqueria at a time. Returns `false` if another one is running: unless `quiet`, it's asked to
+/// show its window (as if its tray icon were clicked) and this one should exit. An account switch
+/// (`wait`) starts while the old process is still quitting, so it waits for it instead (up to 10 s).
+pub fn claim_single_instance(wait: bool, quiet: bool) -> bool {
+    unsafe {
+        // Held (leaked) for the life of the process; Windows releases it when we exit.
+        let Ok(mutex) = CreateMutexW(None, true, w!("Local\\taqueria-single-instance")) else { return true };
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return true;
+        }
+        if wait {
+            // Signalled or abandoned: either way the old process has let go.
+            let _ = WaitForSingleObject(mutex, 10_000);
+            return true;
+        }
+        if !quiet && let Ok(tray) = FindWindowExW(Some(HWND_MESSAGE), None, w!("LumenTray"), None) {
+            // We were launched by the user, so we may hand them the foreground.
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(tray, Some(&mut pid));
+            let _ = AllowSetForegroundWindow(pid);
+            let _ = PostMessageW(Some(tray), CALLBACK, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
+        }
+        false
+    }
 }
 
 /// Hide Lumen's window (it keeps running in the tray).

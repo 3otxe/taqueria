@@ -62,7 +62,7 @@ fn main() {
             println!("inbox         {:>5} ms  {} threads ({} unread, {} muted), more: {}", t.elapsed().as_millis(), p.items.len(), p.items.iter().filter(|x| x.unread).count(), p.items.iter().filter(|x| x.muted).count(), p.next_cursor.is_some());
             if let Some(first) = p.items.first() {
                 let t = Instant::now();
-                match c.messages(&first.id, 20) {
+                match c.messages(&first.id) {
                     Ok(m) => println!("thread msgs   {:>5} ms  {} messages ({} with text)", t.elapsed().as_millis(), m.len(), m.iter().filter(|x| x.text.is_some()).count()),
                     Err(e) => println!("thread msgs   FAILED: {e}"),
                 }
@@ -82,7 +82,7 @@ fn main() {
         let c = Arc::new(c);
         let started = Instant::now();
         let (c1, c2) = (c.clone(), c.clone());
-        let w = Watch::start(Timing::default(), move || c1.inbox(), move |id| c2.messages(id, 20), move |u| {
+        let w = Watch::start(Timing::default(), move || c1.inbox(), move |id| c2.messages(id), move |u| {
             let at = started.elapsed().as_secs();
             match u {
                 Update::Inbox(p) => println!("watch {at:>3}s  inbox changed: {} threads", p.items.len()),

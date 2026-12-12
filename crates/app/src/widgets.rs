@@ -69,16 +69,23 @@ pub struct Photo {
     seed: u64,
     w: f32,
     h: f32,
-    radius: Pixels,
+    /// Corner radii: top-left, top-right, bottom-right, bottom-left.
+    radius: [Pixels; 4],
 }
 
 pub fn photo(id: impl Into<ElementId>, seed: u64, w: f32, h: f32) -> Photo {
-    Photo { id: id.into(), seed, w, h, radius: px(0.) }
+    Photo { id: id.into(), seed, w, h, radius: [px(0.); 4] }
 }
 
 impl Photo {
     pub fn radius(mut self, r: Pixels) -> Self {
-        self.radius = r;
+        self.radius = [r; 4];
+        self
+    }
+
+    /// Different corners, e.g. a photo under a card's header rounds only its bottom.
+    pub fn corners(mut self, tl: Pixels, tr: Pixels, br: Pixels, bl: Pixels) -> Self {
+        self.radius = [tl, tr, br, bl];
         self
     }
 }
@@ -97,14 +104,20 @@ impl RenderOnce for Photo {
             (a.tick(), a.value())
         });
         motion::drive(window, moving);
+        let [tl, tr, br, bl] = self.radius;
         div()
             .w(px(self.w))
             .h(px(self.h))
-            .rounded(self.radius)
+            .rounded_tl(tl)
+            .rounded_tr(tr)
+            .rounded_br(br)
+            .rounded_bl(bl)
             .overflow_hidden()
             .bg(theme(cx).surface4)
             // overflow_hidden clips to a rectangle, so the image carries the radius itself.
-            .when_some(image, |d, image| d.child(img(ImageSource::Render(image)).size_full().rounded(self.radius).object_fit(gpui_kit::ObjectFit::Cover).opacity(opacity)))
+            .when_some(image, |d, image| {
+                d.child(img(ImageSource::Render(image)).size_full().rounded_tl(tl).rounded_tr(tr).rounded_br(br).rounded_bl(bl).object_fit(gpui_kit::ObjectFit::Cover).opacity(opacity))
+            })
     }
 }
 

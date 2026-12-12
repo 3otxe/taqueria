@@ -7,7 +7,9 @@
 //! - while Instagram's chat socket is connected (`set_socket`), it pokes on activity, so polling
 //!   relaxes to `socket_every`, a safety net; when the socket drops, check now and go back to the
 //!   normal pace
-//! - `poke()` (open a thread, after sending, on refocus): check now
+//! - `poke()` (open a thread, after sending, on refocus): check now. Instagram's thread query can
+//!   lag its inbox by a beat, so an unchanged thread is re-checked a few times right after a poke
+//!   (`settle_every` ×1, ×2, ×4), focused or not
 //! - errors back off ×2 up to `max_backoff`; unchanged results are not re-sent
 
 use std::{
@@ -37,6 +39,8 @@ pub struct Timing {
     /// Inbox and thread interval while the chat socket is connected (it pokes on activity).
     pub socket_every: Duration,
     pub max_backoff: Duration,
+    /// First re-check of an unchanged thread after a poke (then ×2, ×4).
+    pub settle_every: Duration,
 }
 
 impl Default for Timing {
@@ -48,6 +52,7 @@ impl Default for Timing {
             background_every: Duration::from_secs(30),
             socket_every: Duration::from_secs(60),
             max_backoff: Duration::from_secs(120),
+            settle_every: Duration::from_millis(600),
         }
     }
 }
@@ -96,9 +101,13 @@ impl Watch {
                 // Starts unfocused: the first background check waits a full interval (the app loads the inbox itself).
                 let (mut next_inbox, mut next_thread) = (Instant::now() + timing.inbox(false, socket), Instant::now());
                 let mut backoff = Duration::ZERO;
+                // Re-checks left of the open thread after a poke (it can lag the inbox).
+                const SETTLE_TRIES: u8 = 3;
+                let mut settle = 0u8;
                 loop {
-                    // Unfocused: only the (slower) inbox timer runs.
-                    let due = if focused && open.is_some() { next_inbox.min(next_thread) } else { next_inbox };
+                    // Unfocused: only the (slower) inbox timer runs, plus re-checks after a poke.
+                    let thread_on = open.is_some() && (focused || settle > 0);
+                    let due = if thread_on { next_inbox.min(next_thread) } else { next_inbox };
                     let msg = rx.recv_timeout(due.saturating_duration_since(Instant::now()));
                     match msg {
                         Ok(Ctl::Stop) | Err(RecvTimeoutError::Disconnected) => return,
@@ -134,6 +143,7 @@ impl Watch {
                         Ok(Ctl::Poke) if backoff.is_zero() => {
                             next_inbox = Instant::now();
                             next_thread = Instant::now();
+                            settle = SETTLE_TRIES;
                             continue;
                         }
                         Ok(Ctl::Poke) => continue,
@@ -147,20 +157,31 @@ impl Watch {
                                 if last_inbox.as_ref() != Some(&p) {
                                     last_inbox = Some(p.clone());
                                     on_update(Update::Inbox(p));
+                                    // Something moved in the inbox: the open chat may be what changed.
+                                    if open.is_some() {
+                                        next_thread = now;
+                                        settle = settle.max(1);
+                                    }
                                 }
                                 next_inbox = now + timing.inbox(focused, socket);
                             }
                             Err(e) => failed = Some(e),
                         }
                     }
-                    if let Some(id) = open.clone().filter(|_| focused && failed.is_none() && now >= next_thread) {
+                    if let Some(id) = open.clone().filter(|_| (focused || settle > 0) && failed.is_none() && now >= next_thread) {
                         match thread(&id) {
                             Ok(m) => {
                                 if last_thread.as_ref() != Some(&m) {
                                     last_thread = Some(m.clone());
                                     on_update(Update::Thread { id, messages: m });
+                                    settle = 0;
+                                    next_thread = now + timing.thread(socket);
+                                } else if settle > 0 {
+                                    next_thread = now + timing.settle_every * (1 << (SETTLE_TRIES - settle));
+                                    settle -= 1;
+                                } else {
+                                    next_thread = now + timing.thread(socket);
                                 }
-                                next_thread = now + timing.thread(socket);
                             }
                             Err(e) => failed = Some(e),
                         }
@@ -233,6 +254,7 @@ mod tests {
         background_every: Duration::from_millis(1000),
         socket_every: Duration::from_millis(1000),
         max_backoff: Duration::from_millis(200),
+        settle_every: Duration::from_millis(20),
     };
 
     #[test]
@@ -256,6 +278,28 @@ mod tests {
         assert!(inbox_calls.load(Ordering::SeqCst) > i0 && thread_calls.load(Ordering::SeqCst) > t0, "socket drop: checks now");
         std::thread::sleep(Duration::from_millis(150));
         assert!(thread_calls.load(Ordering::SeqCst) >= t0 + 3, "and polls at the normal pace again");
+    }
+
+    #[test]
+    fn poke_rechecks_a_lagging_thread_even_unfocused() {
+        // The thread query lags: the first fetch after a poke is still the old list.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fresh_from = Arc::new(AtomicUsize::new(usize::MAX));
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let (c, f, u) = (calls.clone(), fresh_from.clone(), updates.clone());
+        let msg = |id: &str| vec![DirectMessage { id: id.into(), ..Default::default() }];
+        let w = Watch::start(T, || Ok(page(0)), move |_| Ok(msg(if c.fetch_add(1, Ordering::SeqCst) >= f.load(Ordering::SeqCst) { "new" } else { "old" })), move |x| u.lock().unwrap().push(x));
+        w.tx.send(Ctl::Socket(true)).unwrap();
+        w.set_thread(Some("t".into()));
+        w.set_focused(true);
+        std::thread::sleep(Duration::from_millis(60));
+        // Unfocused, with the socket up the plain thread timer is 500 ms away.
+        w.set_focused(false);
+        fresh_from.store(calls.load(Ordering::SeqCst) + 1, Ordering::SeqCst);
+        w.poke();
+        std::thread::sleep(Duration::from_millis(120));
+        let got = updates.lock().unwrap().iter().any(|x| matches!(x, Update::Thread { messages, .. } if messages[0].id == "new"));
+        assert!(got, "the lagging thread is re-checked within the settle window");
     }
 
     fn thread_(n: usize) -> InboxThread {
