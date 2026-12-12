@@ -1,0 +1,38 @@
+//! Whole-app memory budget: taqueria and its WebView2
+//! processes stay under 250 MB as Task Manager counts them. Every 10 s the total is read; past
+//! `TRIM_AT` the caches are dropped (visible images come back from the disk cache) and unused pages
+//! go back to Windows. Calls trim first too, so their start-up doesn't stack on full caches.
+
+use std::time::{Duration, Instant};
+
+use gpui_kit::App;
+
+const TRIM_AT: u64 = 220 * 1024 * 1024;
+/// Don't trim again within this: redecoding what's on screen every 10 s would cost more than it saves.
+const COOLDOWN: Duration = Duration::from_secs(30);
+
+pub fn start(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut last: Option<Instant> = None;
+        loop {
+            cx.background_executor().timer(Duration::from_secs(10)).await;
+            let total = cx.background_executor().spawn(async { net::memory::total() }).await;
+            if total > TRIM_AT && last.is_none_or(|t| t.elapsed() > COOLDOWN) {
+                last = Some(Instant::now());
+                cx.update(|cx| trim(cx, "over budget"));
+                let after = cx.background_executor().spawn(async { net::memory::total() }).await;
+                eprintln!("[memory] {} MB → {} MB", total >> 20, after >> 20);
+            }
+        }
+    })
+    .detach();
+}
+
+/// Drop every cache and hand unused pages back to Windows. Outside render only.
+pub fn trim(cx: &mut App, why: &str) {
+    crate::images::trim(cx);
+    crate::anim::trim(cx);
+    net::memory::trim_self();
+    eprintln!("[memory] trimmed ({why})");
+    cx.refresh_windows();
+}

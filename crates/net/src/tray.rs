@@ -169,7 +169,7 @@ pub fn set_start_with_windows(on: bool) -> Result<(), String> {
     unsafe {
         if on {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let cmd = format!("\"{}\" --live --background", exe.display());
+            let cmd = format!("\"{}\" --background", exe.display());
             let wide: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
             // Older builds registered it as "Lumen": drop that one so it never starts twice.
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &HSTRING::from("Lumen"));

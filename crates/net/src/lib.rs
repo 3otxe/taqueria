@@ -10,6 +10,7 @@
 pub const APP_NAME: &str = "taqueria";
 
 pub mod accent;
+pub mod memory;
 pub mod api;
 pub mod capture;
 pub mod cdn;

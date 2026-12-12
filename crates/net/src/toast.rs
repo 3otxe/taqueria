@@ -35,6 +35,8 @@ pub enum Action {
     Reply { tag: String, text: String },
     /// Join (`true`) or Decline on an incoming-call notification.
     Call { join: bool },
+    /// "Sicnorp": stop ringing here without answering; the caller still hears it ring.
+    CallIgnore,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -149,6 +151,9 @@ fn activation(a: &ToastActivatedEventArgs, tag: &str) -> Action {
     })()
     .unwrap_or_default();
     let args = a.Arguments().map(|s| s.to_string()).unwrap_or_default();
+    if args == "call-ignore" {
+        return Action::CallIgnore;
+    }
     if args == "call-join" || args == "call-decline" {
         return Action::Call { join: args == "call-join" };
     }
@@ -184,7 +189,7 @@ fn toast_xml(title: &str, body: &str, kind: Kind) -> String {
         // Windows' own call toast and looping ringtone: no ringtone file, nothing kept in memory.
         Kind::Call => (
             r#" scenario="incomingCall""#,
-            r#"<actions><action content="Decline" arguments="call-decline" activationType="foreground"/><action content="Join" arguments="call-join" activationType="foreground"/></actions>"#,
+            r#"<actions><action content="Decline" arguments="call-decline" activationType="foreground"/><action content="Sicnorp" arguments="call-ignore" activationType="foreground"/><action content="Join" arguments="call-join" activationType="foreground"/></actions>"#,
             r#"<audio src="ms-winsoundevent:Notification.Looping.Call" loop="true"/>"#,
         ),
     };

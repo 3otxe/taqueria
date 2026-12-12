@@ -428,10 +428,6 @@ impl InstagramDataSource {
 }
 
 impl DataSource for InstagramDataSource {
-    fn is_live(&self) -> bool {
-        true
-    }
-
     fn reconnect(&self) {
         let _ = self.client.ping();
     }

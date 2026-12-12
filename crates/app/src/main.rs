@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
+mod budget;
 mod call;
 mod ctxmenu;
 mod data;
@@ -13,6 +14,7 @@ mod live;
 mod media;
 mod media_view;
 mod messages;
+mod onboarding;
 mod overlays;
 mod profile;
 mod panels;
@@ -30,7 +32,7 @@ use gpui_kit::{
     WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
 };
 
-use crate::data::{Data, MockDataSource, Users};
+use crate::data::{Data, Users};
 
 /// Lumen icons/fonts/emoji first, then gpui-kit's component icons.
 struct Assets;
@@ -46,11 +48,6 @@ impl AssetSource for Assets {
         v.extend(gpui_kit::assets::Assets.list(path)?);
         Ok(v)
     }
-}
-
-/// `--live` or `LUMEN_LIVE=1`: your real Instagram account instead of mock data.
-fn live_mode() -> bool {
-    std::env::args().any(|a| a == "--live") || std::env::var("LUMEN_LIVE").is_ok_and(|v| v == "1")
 }
 
 /// Start the hidden WebView2 (in parallel with the first frame) and the live data source.
@@ -186,7 +183,7 @@ fn main() {
         cx.set_global(ui::Appearance { pref: settings::theme_pref(), accent: settings::accent(), system_dark: net::accent::system_dark(), windows_accent: net::accent::windows_accent().unwrap_or(0x0095f6) });
         cx.set_global(cx.global::<ui::Appearance>().theme());
         watch_system(cx);
-        let source: Arc<dyn crate::data::DataSource> = if live_mode() { Arc::new(start_live()) } else { Arc::new(MockDataSource) };
+        let source: Arc<dyn crate::data::DataSource> = Arc::new(start_live());
         cx.set_global(Users(Arc::new(source.users())));
         cx.set_global(crate::data::Overrides::default());
         cx.set_global(Data(source));
@@ -194,6 +191,7 @@ fn main() {
         media::init(cx);
         emoji_picker::init(cx);
         call::init(cx);
+        budget::start(cx);
         // gpui-base read Windows "Animation effects" into App::reduce_motion during init.
         motion::set_reduced_motion(cx.reduce_motion());
 

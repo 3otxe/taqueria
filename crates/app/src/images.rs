@@ -1,4 +1,4 @@
-//! Image cache: procedural images (mock) or Instagram CDN photos (live), produced on workers at
+//! Image cache: Instagram CDN photos, produced on workers at
 //! display size and LRU-evicted under a byte budget. CDN downloads are kept as encoded bytes, in
 //! memory and in `%LOCALAPPDATA%\Lumen\cache\images`, so a new display size or an evicted tile is a
 //! re-decode, not a re-download, and a restart doesn't fetch the whole feed again.
@@ -16,7 +16,7 @@ use gpui_kit::{App, AppContext as _, Context, Entity, Global, RenderImage};
 /// Generated images are rounded up to this many device pixels so tiny resizes reuse entries.
 const BUCKET: u32 = 32;
 /// Texture/memory budget for generated images (4 bytes per pixel).
-const BUDGET_BYTES: usize = 32 * 1024 * 1024;
+const BUDGET_BYTES: usize = 16 * 1024 * 1024;
 /// At most this many generations in flight; extra requests wait for the next frame's ask.
 const MAX_IN_FLIGHT: usize = 6;
 /// Encoded (JPEG/WebP) bytes kept in memory in front of the disk cache (fast to re-read). Part of
@@ -339,6 +339,21 @@ mod tests {
     }
 }
 
+/// Free every decoded image (and its GPU tile) and the in-memory encoded bytes; what's on screen is
+/// redecoded from the disk cache on the next frame. Call outside render (the memory watchdog does).
+pub fn trim(cx: &mut App) {
+    let cache = cx.global::<Images>().0.clone();
+    cache.update(cx, |c, cx| {
+        for (_, e) in c.entries.drain() {
+            cx.drop_image(e.image, None);
+        }
+        c.bytes = 0;
+    });
+    let mut b = blobs().lock().unwrap();
+    b.map = HashMap::new();
+    b.bytes = 0;
+}
+
 /// Returns the image if ready, otherwise schedules generation on a worker (never decodes on the UI thread).
 pub fn get(key: ImageKey, cx: &mut App) -> Option<Arc<RenderImage>> {
     let cache = cx.global::<Images>().0.clone();
@@ -360,7 +375,7 @@ impl ImageCache {
         let job = cx.background_executor().spawn(async move {
             let rgba = match url {
                 Some(url) => remote(&url, key.w, key.h),
-                None => mock::render_gradient(key.seed, key.w, key.h),
+                None => [38u8, 38, 38, 255].repeat((key.w * key.h) as usize),
             };
             let buf = ui::assets::RgbaImage::from_raw(key.w, key.h, rgba).expect("buffer size matches");
             ui::assets::rgba_to_render_image(buf)

@@ -31,6 +31,16 @@ fn bytes_of(img: &RenderImage) -> usize {
 }
 impl Global for Anims {}
 
+/// Free every decoded animation (and its GPU frames); visible ones decode again. Outside render only.
+pub fn trim(cx: &mut App) {
+    let a = cx.default_global::<Anims>();
+    let done: Vec<_> = a.done.drain().filter_map(|(_, i)| i).collect();
+    (a.lru, a.bytes) = (Vec::new(), 0);
+    for img in done {
+        cx.drop_image(img, None);
+    }
+}
+
 /// The animation for `url` drawn about `side` px wide, once decoded; `None` meanwhile (show the
 /// still) or if it isn't an animated WebP.
 pub fn get(url: &str, side: u32, cx: &mut App) -> Option<Arc<RenderImage>> {

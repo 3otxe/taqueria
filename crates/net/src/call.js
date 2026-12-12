@@ -56,6 +56,9 @@
   if (md && md.getUserMedia) {
     const gum = md.getUserMedia.bind(md);
     md.getUserMedia = async (c) => {
+      // Memory budget: Instagram asks for 1280×720@30; capture and encode 640×360@24
+      // instead. The renderer's camera and encoder buffers shrink about 4×.
+      if (c && c.video) c = { ...c, video: { ...(typeof c.video === "object" ? c.video : {}), width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24, max: 24 } } };
       const s = await gum(c);
       local.push(s);
       const cam = s.getVideoTracks()[0];

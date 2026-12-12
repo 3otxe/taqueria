@@ -910,22 +910,7 @@ impl Palette {
     }
 
     fn search(&mut self, q: &str, cx: &mut Context<Self>) {
-        if crate::data::is_live(cx) {
-            return self.search_live(q.trim().to_owned(), cx);
-        }
-        let users = cx.global::<crate::data::Users>().0.clone();
-        let mut scored: Vec<(i32, Hit)> = Vec::new();
-        for u in users.iter() {
-            let s = fuzzy(q, &u.name).max(fuzzy(q, &u.username));
-            if s > i32::MIN {
-                // Users 1..=200 own threads 0..200 (see mock::threads).
-                let thread = (1..=mock::THREAD_COUNT as u64).contains(&u.id).then(|| u.id - 1);
-                let subtitle = if thread.is_some() { format!("@{} · conversation", u.username) } else { format!("@{}", u.username) };
-                scored.push((s, Hit { title: u.name.clone().into(), subtitle: subtitle.into(), user: u.id, event_thread: thread }));
-            }
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
-        self.set_hits(scored.into_iter().take(8).map(|(_, h)| h).collect(), cx);
+        self.search_live(q.trim().to_owned(), cx);
     }
 
     /// Instagram's people search, 200 ms after the last keystroke, on a worker.
@@ -1010,31 +995,6 @@ impl Palette {
     }
 }
 
-/// Subsequence match: consecutive and word-start hits score higher; `i32::MIN` = no match.
-fn fuzzy(q: &str, text: &str) -> i32 {
-    if q.is_empty() {
-        return 0;
-    }
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    let mut score = 0;
-    let mut ti = 0;
-    let mut prev_hit = false;
-    for qc in q.to_lowercase().chars().filter(|c| !c.is_whitespace()) {
-        let Some(off) = t[ti..].iter().position(|c| *c == qc) else { return i32::MIN };
-        let at = ti + off;
-        score += 10 - (off as i32).min(9);
-        if off == 0 && prev_hit {
-            score += 8;
-        }
-        if at == 0 || matches!(t[at - 1], ' ' | '.' | '_') {
-            score += 6;
-        }
-        prev_hit = true;
-        ti = at + 1;
-    }
-    score - t.len() as i32 / 4
-}
-
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let moving = self.highlight.tick() | self.appear.tick();
@@ -1115,7 +1075,7 @@ impl Render for Palette {
                             }))
                             .when(self.hits.is_empty(), |d| {
                                 let empty_q = self.input.read(cx).value().trim().is_empty();
-                                let msg = if self.searching.is_some() { "Searching…" } else if empty_q && crate::data::is_live(cx) { "Search for people." } else { "No people or conversations match." };
+                                let msg = if self.searching.is_some() { "Searching…" } else if empty_q { "Search for people." } else { "No people or conversations match." };
                                 d.child(div().h(px(64.)).flex().items_center().justify_center().type_style(Type::Callout).text_color(t.text_secondary).child(msg))
                             }),
                     ),

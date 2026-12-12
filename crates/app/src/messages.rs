@@ -88,7 +88,6 @@ struct Pane {
     unread: usize,
     pill: Animated<f32>,
     down: Animated<f32>,
-    _typing_task: Option<Task<()>>,
 }
 
 impl Pane {
@@ -119,7 +118,6 @@ impl Pane {
             unread: 0,
             pill: Animated::fade(0.0, Spring::SNAPPY),
             down: Animated::fade(0.0, Spring::SNAPPY),
-            _typing_task: None,
         }
     }
 
@@ -269,7 +267,7 @@ pub struct MessagesView {
     composer: Entity<TextareaState>,
     send: Animated<f32>,
     has_text: bool,
-    /// Messages is the screen on show (the mock typing demo only runs then).
+    /// Messages is the screen on show.
     visible: bool,
     /// Lumen's window is focused; new messages notify in-app then, through Windows otherwise.
     focused: bool,
@@ -524,7 +522,7 @@ impl MessagesView {
             }
         });
         let data = cx.global::<Data>().0.clone();
-        let live = data.is_live().then(|| LiveWatch::start(data.clone(), cx));
+        let live = Some(LiveWatch::start(data.clone(), cx));
         if let Some(l) = &live {
             l.watch.set_focused(window.is_window_active());
         }
@@ -643,8 +641,8 @@ impl MessagesView {
         }
     }
 
-    /// The shell says whether Messages is on screen: the typing demo and thread polling run only then.
-    pub fn set_visible(&mut self, on: bool, cx: &mut Context<Self>) {
+    /// The shell says whether Messages is on screen: thread polling runs only then.
+    pub fn set_visible(&mut self, on: bool, _cx: &mut Context<Self>) {
         if self.visible == on {
             return;
         }
@@ -652,7 +650,6 @@ impl MessagesView {
         if let Some(l) = &self.live {
             l.watch.set_thread(self.pane.as_ref().filter(|_| on).map(|p| p.thread.id.to_string()));
         }
-        self.sync_typing(cx);
     }
 
     /// Window focus: full-speed polling while focused, a slow inbox check otherwise.
@@ -660,23 +657,6 @@ impl MessagesView {
         self.focused = on;
         if let Some(l) = &self.live {
             l.watch.set_focused(on);
-        }
-    }
-
-    /// Start or stop the mock typing loop to match "Messages on screen with a thread open".
-    fn sync_typing(&mut self, cx: &mut Context<Self>) {
-        let run = self.visible && !cx.global::<Data>().0.is_live();
-        let Some(p) = self.pane.as_mut() else { return };
-        if run && p._typing_task.is_none() {
-            p._typing_task = Some(Self::typing_loop(p.thread.id, cx));
-        } else if !run {
-            p._typing_task = None;
-            if p.typing {
-                p.typing = false;
-                p.typing_h.animate_to(0.0);
-                p.dots.iter_mut().for_each(|d| d.animate_to(0.0));
-                cx.notify();
-            }
         }
     }
 
@@ -699,8 +679,6 @@ impl MessagesView {
         let mut pane = Pane::new(thread.clone());
         pane.appear.animate_to(1.0);
         self.pane = Some(pane);
-        // The typing loop is a mock demo; real typing events aren't available over polling.
-        self.sync_typing(cx);
         if let Some(l) = &self.live {
             *l.open.lock().unwrap() = Some(thread.clone());
             l.watch.set_thread(self.visible.then(|| id.to_string()));
@@ -787,7 +765,7 @@ impl MessagesView {
             net::toast::Action::Open { tag } => (tag, None),
             net::toast::Action::Reply { tag, text } => (tag, Some(text)),
             // Call toasts come from `crate::call`'s own notifier.
-            net::toast::Action::Call { .. } => return,
+            net::toast::Action::Call { .. } | net::toast::Action::CallIgnore => return,
         };
         let Some(thread) = tag.parse::<u64>().ok().and_then(|id| self.threads.iter().flatten().find(|t| t.id == id).cloned()) else { return };
         let Some(text) = reply else {
@@ -861,50 +839,6 @@ impl MessagesView {
             p.list.scroll_to(gpui_kit::ListOffset { item_ix: row, offset_in_item: top.offset_in_item });
         }
         cx.notify();
-    }
-
-    /// Mock "other person is typing": idle ~4.7 s (no wakeups in between), then ~2.4 s of dots.
-    fn typing_loop(thread: u64, cx: &mut Context<Self>) -> Task<()> {
-        cx.spawn(async move |this, cx| {
-            // Returns false once the thread is closed, which ends the task.
-            let set = |typing: Option<bool>, tick: usize, this: &gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
-                this.update(cx, |v, cx| {
-                    let Some(p) = v.pane.as_mut().filter(|p| p.thread.id == thread) else { return false };
-                    if p.loading {
-                        return true;
-                    }
-                    if let Some(typing) = typing {
-                        p.typing = typing;
-                        p.typing_h.animate_to(if typing { 1.0 } else { 0.0 });
-                        if typing && !matches!(p.rows.last(), Some(Row::Typing)) {
-                            p.rebuild_rows();
-                        }
-                    }
-                    // Staggered hop: a 1.5 s cycle of 12 ticks; dot i hops on tick 2i (250 ms apart).
-                    for (i, d) in p.dots.iter_mut().enumerate() {
-                        d.animate_to(if p.typing && tick % 12 == 2 * i { -5.0 } else { 0.0 });
-                    }
-                    cx.notify();
-                    true
-                })
-                .unwrap_or(false)
-            };
-            loop {
-                cx.background_executor().timer(Duration::from_millis(4700)).await;
-                if !set(Some(true), 0, &this, cx) {
-                    break;
-                }
-                for tick in 1..24 {
-                    cx.background_executor().timer(Duration::from_millis(125)).await;
-                    if !set(None, tick, &this, cx) {
-                        return;
-                    }
-                }
-                if !set(Some(false), 3, &this, cx) {
-                    break;
-                }
-            }
-        })
     }
 
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3184,7 +3118,7 @@ impl MessagesView {
                     .child(div().type_style(Type::Headline).text_color(t.text).truncate().child(thread_name(cx, &p.thread)))
                     .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(subtitle)),
             )
-            .when(crate::data::is_live(cx) && !is_draft(p.thread.id), |d| {
+            .when(!is_draft(p.thread.id), |d| {
                 let thread = p.thread.clone();
                 d.child(IconButton::new("call-start", "phone").side(24.).color(t.text).tooltip("Start voice call").on_click(move |_, _, cx| crate::call::start(cx, &thread)))
             })
@@ -3273,7 +3207,7 @@ impl MessagesView {
     fn notes_tray(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let me = user(cx, 0).clone();
         let mut items = vec![note_item("note-me", &me, "Your note".into(), self.my_note.clone(), window, cx).on_click(cx.listener(|this, _, window, cx| this.open_note(0, window, cx)))];
-        // Instagram's own tray has everyone; per-thread notes are only the fallback (mock mode).
+        // Instagram's own tray has everyone; per-thread notes are only the fallback.
         for (u, note, _) in &self.tray {
             let (id, who) = (*u, user(cx, *u).clone());
             items.push(

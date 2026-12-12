@@ -46,8 +46,8 @@ impl SearchPanel {
                 this.search(cx);
             }
         });
-        // Live: only what you open this run; mock: a seeded history.
-        let recent = if crate::data::is_live(cx) { Vec::new() } else { vec![12, 4, 27, 8, 31, 45] };
+        // Only what you open this run.
+        let recent = Vec::new();
         Self { input, query: String::new(), recent, hits: None, tags: Vec::new(), places: Vec::new(), _search: None, _sub: sub }
     }
 
@@ -512,54 +512,6 @@ fn live_notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::
     col.into_any_element()
 }
 
-/// Mock activity, bucketed like Instagram: Today / Yesterday / This week / This month / Earlier.
 pub fn notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::AnyElement {
-    let t = theme(cx).clone();
-    if crate::data::is_live(cx) {
-        return live_notifications(window, cx);
-    }
-    let posts = mock::posts();
-    const BUCKETS: [(&str, &[&str]); 5] = [
-        ("Today", &["2h", "5h", "9h"]),
-        ("Yesterday", &["1d", "1d"]),
-        ("This week", &["2d", "3d", "4d", "6d"]),
-        ("This month", &["1w", "2w", "2w", "3w"]),
-        ("Earlier", &["5w", "7w", "9w", "12w", "20w"]),
-    ];
-    let verbs = ["liked your post.", "started following you.", "commented: so good 🔥", "liked your comment.", "mentioned you in a comment."];
-    let mut i = 0u64;
-    let mut col = div().id("notifications").size_full().overflow_y_scroll().pb(px(16.)).child(
-        div().pt(px(24.)).pb(px(12.)).px(px(24.)).type_style(Type::Title1).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Notifications"),
-    );
-    for (bi, (bucket, ages)) in BUCKETS.iter().enumerate() {
-        col = col.child(
-            div()
-                .when(bi > 0, |d| d.border_t_1().border_color(t.border_subtle))
-                .px(px(24.))
-                .pt(px(16.))
-                .pb(px(8.))
-                .type_style(Type::Headline)
-                .text_color(t.text)
-                .child(*bucket),
-        );
-        for age in ages.iter() {
-            let u = user(cx, 7 + i * 5).clone();
-            let p = &posts[i as usize % posts.len()];
-            let follow = i % verbs.len() as u64 == 1;
-            let text = format!("{} {} {age}", u.username, verbs[i as usize % verbs.len()]);
-            let trailing: AnyElement = if follow {
-                follow_button(ElementId::NamedInteger("notif-follow".into(), i), u.id, false, false, cx)
-            } else {
-                photo(ElementId::NamedInteger("notif-img".into(), i), p.image_seed, 44., 44.).radius(radius::MD).into_any_element()
-            };
-            col = col.child(
-                notif_row(ElementId::NamedInteger("notif".into(), i), u.id)
-                    .child(crate::widgets::profile_link(ElementId::NamedInteger("notif-avatar".into(), i), u.id, user_avatar(&u, 44., window, cx)))
-                    .child(div().flex_1().min_w_0().type_style(Type::Body).text_color(t.text).child(emoji_text(text).bold_prefix(u.username.len())))
-                    .child(trailing),
-            );
-            i += 1;
-        }
-    }
-    col.into_any_element()
+    live_notifications(window, cx)
 }

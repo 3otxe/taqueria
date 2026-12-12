@@ -50,8 +50,6 @@ const NAV_ITEM: f32 = 48.;
 pub fn sidebar_w(_window: &Window) -> f32 {
     SIDEBAR_W
 }
-/// Mock unread counts for the nav and the Messages pill.
-const UNREAD_THREADS: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
@@ -283,9 +281,11 @@ pub struct AppView {
     edit_profile: Option<Entity<crate::edit_profile::EditProfile>>,
     /// "Switch accounts" dialog.
     accounts_open: bool,
+    /// First-run walkthrough step on screen (`None`: done).
+    pub(crate) onboard: Option<u8>,
     /// Likes / follows / comments: polled in the background, Windows notifications when away.
     _activity: Option<gpui_kit::Task<()>>,
-    /// Network / session state as the last requests saw it, polled once a second in live mode.
+    /// Network / session state as the last requests saw it, polled once a second.
     health: net::health::Health,
     /// Last non-online state: the banner keeps its words while it slides away.
     banner_kind: net::health::Health,
@@ -356,6 +356,7 @@ impl AppView {
             media_view: None,
             edit_profile: None,
             accounts_open: false,
+            onboard: crate::settings::onboard_step(),
             _activity: None,
             health: net::health::Health::Online,
             banner_kind: net::health::Health::Offline,
@@ -535,7 +536,8 @@ impl AppView {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
                 let ok = this.update(cx, |v, cx| {
                     let h = net::health::state();
-                    if h != v.health {
+                    // The sign-in step moves on by itself once Instagram's login lands.
+                    if h != v.health || v.onboard == Some(1) {
                         v.health = h;
                         cx.notify();
                     }
@@ -750,7 +752,9 @@ impl AppView {
     /// Keyboard focus follows the topmost overlay: into it when it opens (dialogs, menu, notifications),
     /// back to whatever had it before when the last one closes.
     fn sync_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let layer = if self.shortcuts {
+        let layer = if self.onboard.is_some() {
+            Some("onboard")
+        } else if self.shortcuts {
             Some("shortcuts")
         } else if self.palette.is_some() {
             Some("palette")
@@ -803,7 +807,7 @@ impl AppView {
     /// A navigation key: the open post dialog takes it, else the feed / profile grid under it;
     /// anything unhandled (or any overlay open) falls through to the normal key handling.
     fn nav(&mut self, k: NavKey, cx: &mut Context<Self>) {
-        let free = !self.shortcuts && self.palette.is_none() && self.media_view.is_none() && self.story.is_none() && self.edit_profile.is_none() && !self.accounts_open && !self.more_open && self.panel.is_none() && !self.ctx_menu.read(cx).is_open();
+        let free = self.onboard.is_none() && !self.shortcuts && self.palette.is_none() && self.media_view.is_none() && self.story.is_none() && self.edit_profile.is_none() && !self.accounts_open && !self.more_open && self.panel.is_none() && !self.ctx_menu.read(cx).is_open();
         let done = free
             && match self.post_view.clone().filter(|p| !p.read(cx).is_closed()) {
                 Some(pv) => pv.update(cx, |p, cx| p.nav(k, cx)),
@@ -1053,11 +1057,9 @@ impl AppView {
         } else {
             icon(if active { active_glyph } else { glyph }, 24., t.text).with_transformation(Transformation::scale(size(scale, scale))).into_any_element()
         };
-        // Badge counts are mock-only for now.
-        let live = crate::data::is_live(cx);
         let badge = match nav {
             Nav::Go(Section::Messages) => {
-                let n = if live { self.messages.read(cx).unread_threads() } else { UNREAD_THREADS };
+                let n = self.messages.read(cx).unread_threads();
                 (n > 0).then(|| count_badge(n, &t))
             }
             // 8 px dot with a 2 px ring in the nav colour.
@@ -1140,6 +1142,10 @@ impl AppView {
                             this.show_profile(0, window, cx);
                         }
                         "Your activity" => this.set_panel(Some(Panel::Notifications), window, cx),
+                        "Replay onboarding" => {
+                            crate::settings::set_onboard_step(Some(0));
+                            this.onboard = Some(0);
+                        }
                         // A fresh account id opens Instagram's sign-in, same as "Add account".
                         "Log out" => match crate::settings::switch_to(&format!("a{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))) {
                             Ok(()) => {
@@ -1173,6 +1179,7 @@ impl AppView {
             .child(row("Your activity", "activity"))
             .child(row("Saved", "bookmark"))
             .child(row("Switch appearance", "moon"))
+            .child(row("Replay onboarding", "play"))
             .child(div().my(px(8.)).mx(px(-8.)).h(px(6.)).bg(t.border_subtle))
             .child(row("Switch accounts", ""))
             .child(div().my(px(4.)).h(px(1.)).bg(t.border_subtle))
@@ -1282,10 +1289,9 @@ impl AppView {
     fn messages_pill(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let compact = ui::zoom::viewport(window).width < PILL_MIN_W;
-        let live = crate::data::is_live(cx);
-        // One face per recent conversation, like Instagram (live), or fixed mock faces.
-        let people = if live { self.messages.read(cx).recent_people(3) } else { vec![3, 9, 17] };
-        let unread = if live { self.messages.read(cx).unread_threads() } else { UNREAD_THREADS };
+        // One face per recent conversation, like Instagram.
+        let people = self.messages.read(cx).recent_people(3);
+        let unread = self.messages.read(cx).unread_threads();
         let faces: Vec<AnyElement> = people
             .iter()
             .enumerate()
@@ -1454,13 +1460,13 @@ impl Render for AppView {
             base.tokens.colors.selection = accent.opacity(0.35);
         }
         let me = crate::data::user(cx, 0).username.to_string();
-        if crate::data::is_live(cx) && me != "you" && !me.is_empty() {
+        if me != "you" && !me.is_empty() {
             crate::settings::remember_account(&crate::settings::account(), &me);
         }
-        if self._activity.is_none() && crate::data::is_live(cx) {
+        if self._activity.is_none() {
             self.start_activity_watch(window, cx);
         }
-        if self._health.is_none() && crate::data::is_live(cx) {
+        if self._health.is_none() {
             self.start_health_watch(cx);
         }
         if self.health != net::health::Health::Online {
@@ -1659,6 +1665,7 @@ impl Render for AppView {
             .children(self.accounts_dialog(window, cx).map(|el| trapped("accounts", el, window, cx)))
             .when_some(self.palette.clone(), |d, p| d.child(trapped("palette", p, window, cx)))
             .children(self.shortcuts_dialog(cx).map(|el| trapped("shortcuts", el, window, cx)))
+            .when_some(self.onboard, |d, step| d.child(trapped("onboard", crate::onboarding::view(step, window, cx), window, cx)))
             // A call stays reachable everywhere: the strip unless its chat's panel is on screen.
             .children({
                 let call_thread = cx.try_global::<crate::call::Call>().and_then(|c| c.thread);

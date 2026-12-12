@@ -132,7 +132,7 @@ pub struct FeedView {
     tray_avatars: std::rc::Rc<std::cell::RefCell<Vec<Bounds<Pixels>>>>,
     /// Story tray scroll position while an arrow-button page animates (None when idle).
     tray_x: Option<Animated<f32>>,
-    /// Live "Suggested for you" (mock mode builds its own in `rail`).
+    /// Instagram's "Suggested for you".
     suggested: Vec<crate::data::Suggestion>,
     /// Skeleton → feed crossfade.
     appear: Animated<f32>,
@@ -546,8 +546,6 @@ impl FeedView {
         let img_h = media_h(&p);
         let cur_p = crate::widgets::spring_to(ElementId::NamedInteger("post-cur".into(), p.id), 0., if self.cur == Some(ix) { 1. } else { 0. }, Spring::SNAPPY, true, window, cx);
         let unseen_story = self.stories.iter().any(|s| s.user == u.id && !crate::data::story_seen(cx, s.user, s.seen));
-        // Mock posts have no "suggested" flag; mark every 4th. Live feed posts come without one.
-        let suggested = !crate::data::is_live(cx) && ix % 4 == 3;
         let (reposts, shares) = (p.reposts, p.shares);
 
         let image = div()
@@ -637,7 +635,6 @@ impl FeedView {
                             .child(div().type_style(Type::Body).text_color(t.text_secondary).child(mock::relative_time(p.posted_at))),
                     )
                     .child(div().flex_1())
-                    .when(suggested, |d| d.child(follow_toggle(ElementId::NamedInteger("follow".into(), p.id), u.id, false, false, false, cx).mr_2()))
                     .child(div().mr(px(-8.)).child(action("ellipsis").tooltip("More options").on_click({
                         let post = p.clone();
                         cx.listener(move |this, _, window, cx| this.open_sheet(SheetKind::Options(post.clone()), window, cx))
@@ -1055,7 +1052,6 @@ impl FeedView {
         };
         let name = div().type_style(Type::Body).text_color(t.text_secondary).truncate().child(me.name.clone()).into_any_element();
         let switch = semi(Type::Caption, t.accent).id("rail-switch").cursor_pointer().on_click(|_, _, cx| crate::shell::open_accounts(cx)).child("Switch").into_any_element();
-        let live = crate::data::is_live(cx);
         let mut col = div()
             .absolute()
             .top_0()
@@ -1065,7 +1061,7 @@ impl FeedView {
             .flex()
             .flex_col()
             .child(row(&me, name, switch, window, cx))
-            .when(!live || !self.suggested.is_empty(), |d| d.child(
+            .when(!self.suggested.is_empty(), |d| d.child(
                 div()
                     .mt_6()
                     .mb_2()
@@ -1093,26 +1089,6 @@ impl FeedView {
                 .child(small(t.text_secondary).min_w_0().truncate().child(if s.context.is_empty() { u.name.clone() } else { s.context.clone() }))
                 .into_any_element();
             let btn = follow_toggle(ElementId::NamedInteger("suggest".into(), s.user), s.user, false, true, false, cx).into_any_element();
-            col = col.child(row(&u, sub, btn, window, cx));
-        }
-        for id in [41u64, 52, 63, 74, 85].into_iter().filter(|_| !live) {
-            let u = user(cx, id).clone();
-            let friends = [user(cx, id + 7).clone(), user(cx, id + 11).clone()];
-            // 14 px facepile: 2 px app-colored border, overlapping.
-            let mut pile = div().flex().flex_row().flex_shrink_0();
-            for (i, f) in friends.iter().enumerate() {
-                pile = pile.child(div().when(i > 0, |d| d.ml(px(-6.))).p(px(2.)).rounded(radius::FULL).bg(t.bg_app).child(user_avatar(f, 14., window, cx)));
-            }
-            let more = id * 7 % 20 + 1;
-            let sub = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(pile)
-                .child(small(t.text_secondary).min_w_0().truncate().child(format!("Followed by {} + {more} more", friends[0].username)))
-                .into_any_element();
-            let btn = follow_toggle(ElementId::NamedInteger("suggest".into(), id), id, false, true, false, cx).into_any_element();
             col = col.child(row(&u, sub, btn, window, cx));
         }
         col.child(small(t.text_secondary).mt_6().child("About · Help · Privacy · Terms · Language"))

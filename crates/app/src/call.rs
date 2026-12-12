@@ -20,6 +20,11 @@ use crate::{
 
 /// Unanswered outgoing calls give up after this, like Instagram.
 const RING_TIMEOUT: Duration = Duration::from_secs(45);
+/// Sicnorp's colour (the third ring button and the "Sicnorped" strip).
+fn sicnorp_color() -> gpui_kit::Hsla {
+    gpui_kit::rgb(0x4c1fe0).into()
+}
+
 /// "Call ended" stays on screen this long before the UI goes away.
 const ENDED_FOR: Duration = Duration::from_millis(1500);
 
@@ -29,6 +34,9 @@ pub enum Phase {
     Idle,
     /// Someone is calling you.
     Incoming,
+    /// "Sicnorped": you stopped the ring without answering. Instagram still rings them; you can
+    /// still Join or Decline until they give up.
+    Ignored,
     /// You're calling; the other side is ringing.
     Outgoing,
     Connecting,
@@ -78,6 +86,8 @@ enum Msg {
     Net(CallEvent),
     /// Join / Decline from the Windows notification.
     Toast(bool),
+    /// Sicnorp from the Windows notification.
+    Ignore,
 }
 
 /// Events arrive on the WebView2 and toast threads; the app drains them on its own.
@@ -97,10 +107,11 @@ pub fn push(e: CallEvent) {
 }
 
 pub fn init(cx: &mut App) {
-    let live = cx.global::<Data>().0.is_live();
-    let toasts = live.then(|| net::toast::Toasts::start(|a| {
-        if let net::toast::Action::Call { join } = a {
-            enqueue(Msg::Toast(join));
+    let toasts = Some(net::toast::Toasts::start(|a| {
+        match a {
+            net::toast::Action::Call { join } => enqueue(Msg::Toast(join)),
+            net::toast::Action::CallIgnore => enqueue(Msg::Ignore),
+            _ => {}
         }
     }));
     cx.set_global(Call { toasts, ..Default::default() });
@@ -121,6 +132,7 @@ pub fn init(cx: &mut App) {
                     match m {
                         Msg::Net(e) => apply(e, cx),
                         Msg::Toast(join) => answer(cx, join),
+                        Msg::Ignore => ignore(cx),
                     }
                 }
                 cx.refresh_windows();
@@ -155,7 +167,8 @@ fn apply(e: CallEvent, cx: &mut App) {
             if let Some(t) = &c.toasts {
                 t.hide_call();
             }
-            if c.phase == Phase::Incoming {
+            // Rang out or the caller hung up (Instagram adds the "Missed call" card itself).
+            if matches!(c.phase, Phase::Incoming | Phase::Ignored) {
                 *c = Call { toasts: c.toasts.take(), ..Default::default() };
             }
         }
@@ -311,6 +324,8 @@ pub fn start(cx: &mut App, thread: &Thread) {
     if is_active(cx) {
         return crate::shell::toast(cx, "You're already in a call", "Hang up first.", 2);
     }
+    // A call's start-up (Instagram's call page, camera) is the biggest memory jump: make room first.
+    crate::budget::trim(cx, "call starting");
     let data = cx.global::<Data>().0.clone();
     if let Err(e) = data.call_start(thread, false) {
         return crate::shell::toast(cx, "Couldn't start the call", e, 3);
@@ -333,13 +348,30 @@ pub fn start(cx: &mut App, thread: &Thread) {
     cx.refresh_windows();
 }
 
-/// Join or decline the incoming call (ring card or Windows notification).
+/// Sicnorp: stop ringing here, answer nothing. Instagram's ring dialog stays open on its side, so
+/// the caller keeps ringing and Join / Decline still work from the strip.
+pub fn ignore(cx: &mut App) {
+    let c = cx.global_mut::<Call>();
+    if c.phase != Phase::Incoming {
+        return;
+    }
+    c.phase = Phase::Ignored;
+    if let Some(t) = &c.toasts {
+        t.hide_call();
+    }
+    cx.refresh_windows();
+}
+
+/// Join or decline the incoming call (ring card, Windows notification, or the Sicnorped strip).
 pub fn answer(cx: &mut App, join: bool) {
-    if cx.global::<Call>().phase != Phase::Incoming {
+    if !matches!(cx.global::<Call>().phase, Phase::Incoming | Phase::Ignored) {
         return;
     }
     if let Some(t) = &cx.global::<Call>().toasts {
         t.hide_call();
+    }
+    if join {
+        crate::budget::trim(cx, "call starting");
     }
     cx.global::<Data>().0.clone().call_answer(join);
     let c = cx.global_mut::<Call>();
@@ -381,6 +413,7 @@ fn status(c: &Call) -> String {
     match c.phase {
         Phase::Incoming if c.incoming_video => "Incoming video call…".into(),
         Phase::Incoming => "Incoming audio call…".into(),
+        Phase::Ignored => "Still ringing".into(),
         Phase::Outgoing => "Calling…".into(),
         Phase::Connecting => "Connecting…".into(),
         Phase::Connected => {
@@ -601,7 +634,17 @@ pub fn strip(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     }
     let t = theme(cx).clone();
     let (them, them_on, name, line, thread) = (c.user, c.them_speaking, c.name.clone(), status(c), c.thread);
-    let label = if c.video_on || c.camera_on { "Video connected" } else { "Voice connected" };
+    let ignored = c.phase == Phase::Ignored;
+    let label = if ignored { "Sicnorped" } else if c.video_on || c.camera_on { "Video connected" } else { "Voice connected" };
+    // Sicnorped: still ringing on their side, so Join / Decline instead of call controls.
+    let small = |id: &'static str, label: &'static str, fill: gpui_kit::Hsla, join: bool| {
+        Pressable::new(id).radius(radius::MD).fill(fill).h(px(32.)).px(px(12.)).flex().items_center().justify_center().on_click(move |_, _, cx| answer(cx, join)).child(div().type_style(Type::CalloutStrong).text_color(gpui_kit::white()).child(label))
+    };
+    let actions = if ignored {
+        div().flex().flex_row().gap_2().child(small("strip-decline", "Decline", t.danger, false)).child(small("strip-join", "Join", t.success, true)).into_any_element()
+    } else {
+        controls(cx).into_any_element()
+    };
     Some(
         div()
             .id("call-strip")
@@ -631,13 +674,13 @@ pub fn strip(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().type_style(Type::CalloutStrong).text_color(t.success).child(label))
+                            .child(div().type_style(Type::CalloutStrong).text_color(if ignored { sicnorp_color() } else { t.success }).child(label))
                             .child(div().type_style(Type::Caption).text_color(t.text_secondary).truncate().child(format!("{name} · {line}"))),
                     ),
             )
-            .child(controls(cx))
+            .child(actions)
             // Back to the call's chat with the full panel (and video).
-            .when(thread.is_some(), |d| d.child(IconButton::new("call-open", "square").color(t.text).fill(t.surface3).tooltip("Open call").on_click(|_, _, cx| open(cx))))
+            .when(thread.is_some() && !ignored, |d| d.child(IconButton::new("call-open", "square").color(t.text).fill(t.surface3).tooltip("Open call").on_click(|_, _, cx| open(cx))))
             .into_any_element(),
     )
 }
@@ -664,7 +707,7 @@ pub fn ring_card(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
             .justify_center()
             .child(
                 div()
-                    .w(px(320.))
+                    .w(px(380.))
                     .p(px(24.))
                     .rounded(radius::XL)
                     .bg(t.surface2)
@@ -676,7 +719,18 @@ pub fn ring_card(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
                     .child(face(None, 88., true, window, cx))
                     .child(div().type_style(Type::Headline).text_color(t.text).text_center().child(name))
                     .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(line))
-                    .child(div().w_full().mt_2().flex().flex_row().gap_2().child(button("call-decline", "Decline", t.danger, false)).child(button("call-join", "Join", t.success, true))),
+                    .child(
+                        div()
+                            .w_full()
+                            .mt_2()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(button("call-decline", "Decline", t.danger, false))
+                            // Sicnorp: stop the ring here without answering (they keep ringing).
+                            .child(Pressable::new("call-sicnorp").radius(radius::LG).fill(sicnorp_color()).h(px(40.)).flex_1().flex().items_center().justify_center().on_click(|_, _, cx| ignore(cx)).child(div().type_style(Type::BodyStrong).text_color(gpui_kit::white()).child("Sicnorp")))
+                            .child(button("call-join", "Join", t.success, true)),
+                    ),
             )
             .into_any_element(),
     )

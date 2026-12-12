@@ -97,10 +97,37 @@ pub fn set(key: &str, on: bool) {
     write(&v);
 }
 
-/// The account this Lumen runs as (`--account <id>`; "main" by default).
+/// The account this Lumen runs as (`--account <id>`; else your default account).
 pub fn account() -> String {
-    let args: Vec<String> = std::env::args().collect();
-    args.iter().position(|a| a == "--account").and_then(|i| args.get(i + 1)).filter(|id| id.bytes().all(|b| b.is_ascii_alphanumeric())).cloned().unwrap_or_else(|| "main".into())
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let args: Vec<String> = std::env::args().collect();
+        args.iter().position(|a| a == "--account").and_then(|i| args.get(i + 1)).filter(|id| id.bytes().all(|b| b.is_ascii_alphanumeric())).cloned().unwrap_or_else(default_account)
+    })
+    .clone()
+}
+
+/// The account a plain launch (Start menu, starting with Windows) opens.
+pub fn default_account() -> String {
+    read()["default_account"].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or("main").to_owned()
+}
+
+/// Onboarding step to show: `Some(0)` on first run, `None` once finished.
+pub fn onboard_step() -> Option<u8> {
+    match read()["onboard"].as_u64() {
+        None => Some(0),
+        Some(s) => (s < 4).then_some(s as u8),
+    }
+}
+
+/// `None` marks onboarding finished.
+pub fn set_onboard_step(step: Option<u8>) {
+    let mut v = read();
+    v["onboard"] = step.map_or(4, u64::from).into();
+    if let Some(d) = path().parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    write(&v);
 }
 
 /// Each account signs in with its own WebView2 profile, so sessions never mix.
@@ -143,5 +170,5 @@ pub fn forget_account(id: &str) {
 
 /// Restart Lumen signed in as account `id` (a new id: Instagram's sign-in opens for it).
 pub fn switch_to(id: &str) -> std::io::Result<()> {
-    std::process::Command::new(std::env::current_exe()?).args(["--live", "--account", id]).spawn().map(drop)
+    std::process::Command::new(std::env::current_exe()?).args(["--account", id]).spawn().map(drop)
 }

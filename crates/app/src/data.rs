@@ -1,12 +1,8 @@
-//! The seam between the screens and their data: `MockDataSource`, or `live::InstagramDataSource`.
+//! The seam between the screens and their data: `live::InstagramDataSource`.
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
+    sync::Arc,
 };
 
 use gpui_kit::{App, Global};
@@ -27,11 +23,7 @@ pub trait DataSource: Send + Sync + 'static {
     fn messages(&self, thread: &Thread) -> Vec<Message>;
     fn feed(&self) -> Vec<Post>;
     fn stories(&self) -> Vec<Story>;
-    /// Real account data: no simulated activity (fake typing etc.).
-    fn is_live(&self) -> bool {
-        false
-    }
-    /// Calls (live only; mock mode has none). Start rings the other side.
+    /// Calls. Start rings the other side.
     fn call_start(&self, _thread: &Thread, _video: bool) -> Result<(), String> {
         Err("Calls need your Instagram account".into())
     }
@@ -56,11 +48,11 @@ pub trait DataSource: Send + Sync + 'static {
     fn answer_follow_request(&self, _user: u64, _approve: bool) -> Result<(), String> {
         Ok(())
     }
-    /// Notifications, newest first. Mock mode builds its own in the panel.
+    /// Notifications, newest first.
     fn activity(&self) -> Vec<ActivityItem> {
         Vec::new()
     }
-    /// "Suggested for you". Mock mode builds its own in the rail.
+    /// "Suggested for you".
     fn suggested(&self) -> Vec<Suggestion> {
         Vec::new()
     }
@@ -546,194 +538,6 @@ pub struct Suggestion {
     pub facepile: Vec<u64>,
 }
 
-/// Deterministic mock data with 50–400 ms simulated latency.
-pub struct MockDataSource;
-
-impl MockDataSource {
-    fn latency(&self, salt: u64) {
-        let ms = 50 + mock::Rng::new(salt).below(351) as u64;
-        std::thread::sleep(Duration::from_millis(ms));
-    }
-
-    /// Account actions: a short round trip that always succeeds.
-    fn action(&self, salt: u64) -> Result<(), String> {
-        std::thread::sleep(Duration::from_millis(50 + mock::Rng::new(0xAC_0000 ^ salt).below(151) as u64));
-        Ok(())
-    }
-}
-
-/// Mock feed paging: `feed` returns the first posts, each `feed_more` the next page.
-/// shortcut: one global cursor (MockDataSource is a unit struct), fine for the single feed view.
-static MOCK_FEED_OFFSET: AtomicUsize = AtomicUsize::new(MOCK_FEED_FIRST);
-const MOCK_FEED_FIRST: usize = 60;
-const MOCK_FEED_PAGE: usize = 30;
-
-/// `n` distinct mock users (never you), deterministic per seed.
-fn mock_people(seed: u64, n: usize) -> Vec<u64> {
-    let mut rng = mock::Rng::new(seed);
-    let mut out: Vec<u64> = Vec::new();
-    while out.len() < n.min(mock::USER_COUNT - 1) {
-        let u = 1 + rng.below(mock::USER_COUNT as u32 - 1) as u64;
-        if !out.contains(&u) {
-            out.push(u);
-        }
-    }
-    out
-}
-
-/// Case-insensitive substring match on username or name; prefix matches first.
-fn mock_search(users: &[User], query: &str) -> Vec<u64> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let mut hits: Vec<(bool, u64)> = users
-        .iter()
-        .filter(|u| u.id != 0)
-        .filter_map(|u| {
-            let (un, name) = (u.username.to_lowercase(), u.name.to_lowercase());
-            (un.contains(&q) || name.contains(&q)).then(|| (!(un.starts_with(&q) || name.starts_with(&q)), u.id))
-        })
-        .collect();
-    hits.sort();
-    hits.into_iter().map(|h| h.1).take(50).collect()
-}
-
-impl DataSource for MockDataSource {
-    fn users(&self) -> Vec<User> {
-        mock::users()
-    }
-    fn threads(&self) -> Vec<Thread> {
-        self.latency(1);
-        mock::threads()
-    }
-    fn messages(&self, thread: &Thread) -> Vec<Message> {
-        self.latency(100 + thread.id);
-        mock::messages(thread)
-    }
-    fn feed(&self) -> Vec<Post> {
-        self.latency(2);
-        MOCK_FEED_OFFSET.store(MOCK_FEED_FIRST, Ordering::Relaxed);
-        mock::posts().into_iter().take(MOCK_FEED_FIRST).collect()
-    }
-    fn feed_more(&self) -> Vec<Post> {
-        let start = MOCK_FEED_OFFSET.fetch_add(MOCK_FEED_PAGE, Ordering::Relaxed);
-        self.latency(8 + start as u64);
-        mock::posts().into_iter().skip(start).take(MOCK_FEED_PAGE).collect()
-    }
-    fn likers(&self, post: &Post) -> Vec<u64> {
-        self.latency(9 + post.id);
-        mock_people(0x11_0000 + post.id, post.likes.min(60) as usize)
-    }
-    fn followers(&self, user: u64) -> Vec<u64> {
-        self.latency(10 + user);
-        mock_people(0x12_0000 + user, 40)
-    }
-    fn following(&self, user: u64) -> Vec<u64> {
-        self.latency(11 + user);
-        mock_people(0x13_0000 + user, 30)
-    }
-    fn follow_page(&self, user: u64, followers: bool, query: &str, cursor: Option<&str>) -> (Vec<u64>, Option<String>) {
-        const PAGE: usize = 40;
-        self.latency(if followers { 10 } else { 11 } + user);
-        let mut all = mock_people(if followers { 0x12_0000 } else { 0x13_0000 } + user, if followers { 200 } else { 130 });
-        let q = query.trim().to_lowercase();
-        if !q.is_empty() {
-            let users = mock::users();
-            all.retain(|id| users.iter().find(|u| u.id == *id).is_some_and(|u| u.username.to_lowercase().contains(&q) || u.name.to_lowercase().contains(&q)));
-        }
-        let from = cursor.and_then(|c| c.parse::<usize>().ok()).unwrap_or(0).min(all.len());
-        let to = (from + PAGE).min(all.len());
-        (all[from..to].to_vec(), (to < all.len()).then(|| to.to_string()))
-    }
-    fn search_users(&self, query: &str) -> Vec<u64> {
-        self.latency(12);
-        mock_search(&mock::users(), query)
-    }
-    fn thread_for_user(&self, user: u64) -> Option<u64> {
-        mock::threads().iter().find(|t| t.user == user).map(|t| t.id)
-    }
-    fn set_like(&self, post: &Post, _on: bool) -> Result<(), String> {
-        self.action(post.id)
-    }
-    fn set_saved(&self, post: &Post, _on: bool) -> Result<(), String> {
-        self.action(post.id)
-    }
-    fn add_comment(&self, post: &Post, text: &str, _reply_to: Option<&str>) -> Result<CommentData, String> {
-        self.action(post.id)?;
-        Ok(CommentData { key: String::new(), user: 0, text: text.to_owned(), at: mock::now(), likes: 0, replies: 0 })
-    }
-    fn set_follow(&self, user: u64, _on: bool) -> Result<bool, String> {
-        self.action(user).map(|_| false)
-    }
-    fn send_message(&self, thread: &Thread, _text: &str) -> Result<(), String> {
-        self.action(thread.id)
-    }
-    fn react_message(&self, _thread: &Thread, message: &Message, _emoji: char, _on: bool) -> Result<(), String> {
-        self.action(message.id)
-    }
-    fn stories(&self) -> Vec<Story> {
-        self.latency(3);
-        mock::stories()
-    }
-    fn profile(&self, user: u64) -> Option<ProfileData> {
-        self.latency(4 + user);
-        let mut rng = mock::Rng::new(0x9_0000 + user);
-        let own = user == 0;
-        // Your profile shows a full grid; others show the mock posts they authored (often a few).
-        let grid: Vec<Post> = if own { mock::posts().into_iter().take(36).collect() } else { mock::posts().into_iter().filter(|p| p.user == user).collect() };
-        Some(ProfileData {
-            bio: if own { "Shooting light, mostly at golden hour. Film and digital between Lisbon and Porto. Prints and commissions open for spring; say hi in DMs.".into() } else { mock::sentence(&mut rng, 4, 14) },
-            posts: grid.len() as u64,
-            followers: if own { 12_480 } else { rng.below(50_000) as u64 },
-            following: if own { 318 } else { rng.below(900) as u64 },
-            is_private: !own && rng.chance(0.15),
-            verified: !own && rng.chance(0.05),
-            you_follow: !own && rng.chance(0.5),
-            requested: false,
-            highlights: [("Lisbon", 0xA11), ("Studio", 0xB22), ("Film", 0xC33)]
-                .into_iter()
-                .filter(|_| own || rng.chance(0.6))
-                .map(|(title, seed)| HighlightData { key: format!("mock:{seed}"), title: title.into(), cover: seed + user })
-                .collect(),
-            grid,
-        })
-    }
-    fn highlight_frames(&self, key: &str) -> Vec<u64> {
-        let seed: u64 = key.trim_start_matches("mock:").parse().unwrap_or(1);
-        (0..4).map(|i| seed * 31 + i).collect()
-    }
-    fn replies(&self, post: &Post, comment: &CommentData) -> Vec<CommentData> {
-        self.latency(9 + post.id);
-        let mut rng = mock::Rng::new(0xEE_0000 + post.id * 131 + comment.key.parse::<u64>().unwrap_or(0));
-        (0..comment.replies.min(12))
-            .map(|i| CommentData {
-                key: format!("{}.{i}", comment.key),
-                user: rng.below(mock::USER_COUNT as u32) as u64,
-                text: mock::sentence(&mut rng, 1, 9),
-                at: comment.at + 60 * (i as i64 + 1) * (1 + rng.below(60) as i64),
-                likes: if rng.chance(0.3) { rng.below(12) as u64 } else { 0 },
-                replies: 0,
-            })
-            .collect()
-    }
-    fn comments(&self, post: &Post) -> Vec<CommentData> {
-        self.latency(7 + post.id);
-        let mut rng = mock::Rng::new(0xC0_0000 + post.id);
-        let n = post.comments.min(24) as u64;
-        (0..n)
-            .map(|i| CommentData {
-                key: i.to_string(),
-                user: rng.below(mock::USER_COUNT as u32) as u64,
-                text: mock::sentence(&mut rng, 1, 12),
-                at: post.posted_at + 60 * (i as i64 + 1) * (1 + rng.below(90) as i64),
-                likes: if rng.chance(0.4) { rng.below(40) as u64 } else { 0 },
-                replies: if rng.chance(0.2) { 1 + rng.below(4) as u64 } else { 0 },
-            })
-            .collect()
-    }
-}
-
 /// The active data source, shared by all views.
 #[derive(Clone)]
 pub struct Data(pub Arc<dyn DataSource>);
@@ -743,37 +547,13 @@ impl Global for Data {}
 pub struct Users(pub Arc<Vec<User>>);
 impl Global for Users {}
 
-/// Real account data on screen: hide anything mock-only rather than invent it.
-pub fn is_live(cx: &App) -> bool {
-    cx.global::<Data>().0.is_live()
-}
-
 /// Re-read the user table after a load: live sources discover users as content arrives.
 pub fn refresh_users(cx: &mut App) {
     let users = cx.global::<Data>().0.users();
-    if users.len() != cx.global::<Users>().0.len() || cx.global::<Data>().0.is_live() {
-        cx.set_global(Users(Arc::new(users)));
-    }
+    cx.set_global(Users(Arc::new(users)));
 }
 
 pub fn user(cx: &App, id: u64) -> &User {
     let users = &cx.global::<Users>().0;
     &users[id as usize % users.len()]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mock_lookups() {
-        let users = mock::users();
-        let q = users[7].username[..3].to_uppercase();
-        let hits = mock_search(&users, &q);
-        assert!(hits.contains(&7) && !hits.contains(&0));
-        assert!(hits.iter().all(|&id| users[id as usize].username.to_lowercase().contains(&q.to_lowercase()) || users[id as usize].name.to_lowercase().contains(&q.to_lowercase())));
-        assert!(mock_search(&users, "  ").is_empty());
-        let p = mock_people(5, 40);
-        assert_eq!((p.len(), p, mock_people(5, 40).len()), (40, mock_people(5, 40), 40));
-    }
 }

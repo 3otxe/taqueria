@@ -1,20 +1,11 @@
-//! Deterministic mock data (seeded RNG) and procedural images. No dependencies, no I/O.
-//! Text stays within Latin-1 + the bundled emoji set so it never falls back to a system font.
+//! Shared data types (users, threads, posts, stories) and time/count formatting. No dependencies, no I/O.
 
 mod image;
-mod rng;
-mod words;
 
-pub use image::{ASPECTS, Aspect, render_gradient};
-pub use rng::Rng;
+pub use image::Aspect;
 
 /// Fixed "now" (2026-12-01 12:00 UTC) so timestamps are reproducible.
 pub const NOW: i64 = 1_796_126_400;
-pub const USER_COUNT: usize = 240;
-pub const THREAD_COUNT: usize = 200;
-pub const POST_COUNT: usize = 300;
-/// The first thread is the long one used for the scroll benchmark.
-pub const LONG_THREAD_MESSAGES: usize = 2000;
 
 #[derive(Clone, Debug)]
 pub struct User {
@@ -138,187 +129,7 @@ pub struct Story {
     pub liked: Vec<bool>,
 }
 
-pub fn users() -> Vec<User> {
-    let mut rng = Rng::new(0x5EED_0001);
-    (0..USER_COUNT as u64)
-        .map(|id| {
-            let first = rng.pick(words::FIRST);
-            let last = rng.pick(words::LAST);
-            let username = match rng.below(4) {
-                0 => format!("{}.{}", first.to_lowercase(), last.to_lowercase()),
-                1 => format!("{}{}", first.to_lowercase(), rng.below(999)),
-                2 => format!("{}_{}", rng.pick(words::HANDLE), first.to_lowercase()),
-                _ => format!("{}{}", first.to_lowercase(), last.to_lowercase()),
-            };
-            User { id, name: format!("{first} {last}"), username, avatar_seed: rng.next_u64(), hue: rng.unit(), verified: id % 17 == 5, you_follow: None }
-        })
-        .collect()
-}
-
-pub fn threads() -> Vec<Thread> {
-    let mut rng = Rng::new(0x5EED_0002);
-    let mut t = NOW - 60 * 4;
-    (0..THREAD_COUNT as u64)
-        .map(|id| {
-            t -= (rng.unit().powi(3) * 86_400.0 * 6.0) as i64 + 30;
-            let message_count = if id == 0 { LONG_THREAD_MESSAGES } else { 20 + rng.below(280) as usize };
-            let (preview, unread) = (sentence(&mut rng, 3, 14), id < 40 && rng.chance(0.45));
-            // Separate stream so the fields above keep their existing values.
-            let mut x = Rng::new(0x5EED_0005 ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let preview = match x.below(10) {
-                0 => "Liked a message".into(),
-                1 => "Sent an attachment".into(),
-                2..=4 if !unread => format!("You: {preview}"),
-                _ => preview,
-            };
-            Thread {
-                id,
-                user: 1 + id,
-                members: vec![1 + id],
-                title: None,
-                last_from_me: preview.starts_with("You: "),
-                seen_at: None,
-                preview,
-                last_at: t,
-                unread,
-                message_count,
-                muted: x.chance(0.1),
-                active_ago: match x.below(10) {
-                    0..=2 => Some(0),
-                    3..=5 => Some(1 + x.below(600) as i64),
-                    _ => None,
-                },
-                unread_count: if unread { 1 + x.below(5) } else { 0 },
-                note: (id < 40 && x.chance(0.3)).then(|| sentence(&mut x, 1, 5)),
-                note_audio: None,
-                pinned: false,
-                icon: None,
-            }
-        })
-        .collect()
-}
-
-/// All messages of a thread, oldest first. Deterministic per thread id.
-pub fn messages(thread: &Thread) -> Vec<Message> {
-    let mut rng = Rng::new(0x5EED_1000 ^ thread.id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let n = thread.message_count;
-    // Walk backwards from the thread's last activity to spread messages across the past year.
-    let span = (NOW - thread.last_at + 86_400 * 365).max(1);
-    let mut gaps: Vec<i64> = (0..n).map(|_| burst_gap(&mut rng, span, n)).collect();
-    gaps.reverse();
-    let mut at = thread.last_at - gaps.iter().sum::<i64>();
-    let mut from_me = rng.chance(0.5);
-    (0..n)
-        .map(|i| {
-            at += gaps[i];
-            if rng.chance(0.38) {
-                from_me = !from_me;
-            }
-            let body = if rng.chance(0.06) {
-                MessageBody::Image { seed: rng.next_u64(), aspect: *rng.pick(ASPECTS) }
-            } else {
-                MessageBody::Text(message_text(&mut rng))
-            };
-            let reactions = if rng.chance(0.08) { vec![*rng.pick(&REACTIONS)] } else { Vec::new() };
-            let reactors = reactions.iter().map(|_| if from_me { thread.user } else { 0 }).collect();
-            Message { id: thread.id << 20 | i as u64, thread: thread.id, from_me, sender: if from_me { 0 } else { thread.user }, sent_at: at, body, reactions, reactors, nickname: None, reply: None }
-        })
-        .collect()
-}
-
-/// Mostly seconds-to-minutes apart, occasionally days (so date separators appear).
-fn burst_gap(rng: &mut Rng, span: i64, n: usize) -> i64 {
-    if rng.chance(0.06) { (span as f64 / n as f64 * 12.0 * rng.unit() as f64) as i64 + 3600 } else { 5 + rng.below(240) as i64 }
-}
-
 pub const REACTIONS: [char; 6] = ['❤', '😂', '😮', '😢', '😡', '👍'];
-
-fn message_text(rng: &mut Rng) -> String {
-    match rng.below(100) {
-        0..=3 => (0..1 + rng.below(3)).map(|_| *rng.pick(words::EMOJI)).collect(),
-        4..=5 => {
-            // A long unbroken string to exercise wrapping.
-            let base = rng.pick(words::LONG_TOKENS);
-            format!("check this {base}")
-        }
-        6..=55 => sentence(rng, 1, 8),
-        56..=88 => sentence(rng, 6, 22),
-        _ => {
-            let a = sentence(rng, 12, 30);
-            let b = sentence(rng, 8, 24);
-            format!("{a} {b}")
-        }
-    }
-}
-
-pub fn sentence(rng: &mut Rng, min: u32, max: u32) -> String {
-    let n = min + rng.below(max - min + 1);
-    let mut s = String::new();
-    for i in 0..n {
-        if i > 0 {
-            s.push(' ');
-        }
-        let w = rng.pick(words::WORDS);
-        if i == 0 {
-            let mut c = w.chars();
-            if let Some(f) = c.next() {
-                s.extend(f.to_uppercase());
-                s.push_str(c.as_str());
-            }
-        } else {
-            s.push_str(w);
-        }
-    }
-    match rng.below(10) {
-        0..=5 => {}
-        6 => s.push('?'),
-        7 => s.push('!'),
-        _ => {
-            s.push(' ');
-            s.push(*rng.pick(words::EMOJI));
-        }
-    }
-    s
-}
-
-pub fn posts() -> Vec<Post> {
-    let mut rng = Rng::new(0x5EED_0003);
-    let mut t = NOW - 600;
-    (0..POST_COUNT as u64)
-        .map(|id| {
-            t -= 600 + rng.below(30_000) as i64;
-            let likes = (rng.unit().powi(4) * 48_000.0) as u32 + rng.below(40);
-            Post {
-                id,
-                user: rng.below(USER_COUNT as u32) as u64,
-                image_seed: rng.next_u64(),
-                aspect: *rng.pick(ASPECTS),
-                caption: sentence(&mut rng, 4, 26),
-                likes,
-                liked: rng.chance(0.12),
-                comments: (likes / 40) + rng.below(12),
-                reposts: if id % 3 == 0 { 0 } else { likes / (17 + (id % 13) as u32) },
-                shares: likes / (9 + (id % 7) as u32),
-                posted_at: t,
-                slides: if id % 5 == 2 { (1..=(2 + id % 4)).map(|i| id * 977 + i).collect() } else { Vec::new() },
-                video: None,
-            }
-        })
-        .collect()
-}
-
-pub fn stories() -> Vec<Story> {
-    let mut rng = Rng::new(0x5EED_0004);
-    (0..24u64)
-        .map(|i| Story {
-            videos: Vec::new(),
-            liked: Vec::new(),
-            user: 2 + i * 3,
-            seen: i > 15,
-            segments: (0..2 + rng.below(4)).map(|_| rng.next_u64()).collect(),
-        })
-        .collect()
-}
 
 static CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(NOW);
 
@@ -426,18 +237,6 @@ pub fn compact_count(n: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn deterministic_and_sized() {
-        let a = threads();
-        let b = threads();
-        assert_eq!(a.len(), THREAD_COUNT);
-        assert_eq!(a[3].preview, b[3].preview);
-        let m = messages(&a[0]);
-        assert_eq!(m.len(), LONG_THREAD_MESSAGES);
-        assert!(m.windows(2).all(|w| w[0].sent_at <= w[1].sent_at), "messages must be chronological");
-        assert_eq!(posts().len(), POST_COUNT);
-    }
 
     #[test]
     fn calendar() {
