@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/app", "crates/ui", "crates/motion", "crates/mock", "crates/net"]
+members = ["crates/app", "crates/ui", "crates/motion", "crates/mock", "crates/net", "crates/setup"]
+# The installer embeds a release build of the app: build it with `cargo build --release -p app -p setup` in that order (see README).
+default-members = ["crates/app"]
 
 [workspace.package]
 edition = "2024"
