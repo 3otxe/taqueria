@@ -11,6 +11,8 @@ use gpui_kit::{App, Global, RenderImage};
 
 const MAX_FRAMES: usize = 150;
 const IN_FLIGHT: usize = 2;
+/// Decoded animations kept (RGBA bytes, all frames); the least recently used go past this.
+const BUDGET_BYTES: usize = 192 * 1024 * 1024;
 
 #[derive(Default)]
 struct Anims {
@@ -18,6 +20,14 @@ struct Anims {
     done: HashMap<String, Option<Arc<RenderImage>>>,
     pending: HashSet<String>,
     queue: Vec<(String, u32)>,
+    /// Decoded ones, least recently used first, with their byte size.
+    lru: Vec<(String, usize)>,
+    bytes: usize,
+}
+
+fn bytes_of(img: &RenderImage) -> usize {
+    let s = img.size(0);
+    img.frame_count() * (s.width.0 as usize) * (s.height.0 as usize) * 4
 }
 impl Global for Anims {}
 
@@ -26,7 +36,12 @@ impl Global for Anims {}
 pub fn get(url: &str, side: u32, cx: &mut App) -> Option<Arc<RenderImage>> {
     let a = cx.default_global::<Anims>();
     if let Some(done) = a.done.get(url) {
-        return done.clone();
+        let done = done.clone();
+        if let Some(i) = a.lru.iter().position(|(u, _)| u == url) {
+            let e = a.lru.remove(i);
+            a.lru.push(e);
+        }
+        return done;
     }
     if a.pending.insert(url.to_owned()) {
         a.queue.push((url.to_owned(), side));
@@ -48,7 +63,25 @@ fn pump(cx: &mut App) {
         cx.update(|cx| {
             let a = cx.default_global::<Anims>();
             a.pending.remove(&url);
-            a.done.insert(url, image.map(Arc::new));
+            let image = image.map(Arc::new);
+            if let Some(img) = &image {
+                let n = bytes_of(img);
+                a.bytes += n;
+                a.lru.push((url.clone(), n));
+            }
+            a.done.insert(url, image);
+            // Outside render, so `drop_image` reaches every window's atlas.
+            let mut evicted = Vec::new();
+            while a.bytes > BUDGET_BYTES && a.lru.len() > 1 {
+                let (u, n) = a.lru.remove(0);
+                a.bytes -= n;
+                if let Some(Some(img)) = a.done.remove(&u) {
+                    evicted.push(img);
+                }
+            }
+            for img in evicted {
+                cx.drop_image(img, None);
+            }
             pump(cx);
             cx.refresh_windows();
         });

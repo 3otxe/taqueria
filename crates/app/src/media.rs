@@ -44,12 +44,15 @@ pub struct Media {
     volume: f32,
     /// Mute, shared the same way: muting one video mutes the next.
     muted: bool,
+    /// Frames to free on the next render: `App::drop_image` skips the window that is mid-render,
+    /// so a frame dropped without that window would stay in its GPU atlas for good.
+    to_drop: Vec<Arc<RenderImage>>,
 }
 
 impl Default for Media {
     fn default() -> Self {
         let (volume, muted) = crate::settings::sound();
-        Self { now: None, wake: Arc::default(), volume, muted }
+        Self { now: None, wake: Arc::default(), volume, muted, to_drop: Vec::new() }
     }
 }
 
@@ -135,10 +138,9 @@ pub fn progress(cx: &App, key: &str) -> Option<(u64, u64)> {
 
 /// Stop whatever plays (closing a story, leaving a chat…).
 pub fn stop(cx: &mut App) {
-    if let Some(n) = cx.default_global::<Media>().now.take()
-        && let Some((_, img)) = n.image
-    {
-        cx.drop_image(img, None);
+    let media = cx.default_global::<Media>();
+    if let Some((_, img)) = media.now.take().and_then(|n| n.image) {
+        media.to_drop.push(img);
     }
 }
 
@@ -264,8 +266,11 @@ fn toggle_current(cx: &mut App, key: &str) -> bool {
 
 /// The newest frame of `key` as an image (rebuilt only when a new frame arrived; the old one's
 /// GPU tile is freed). The view rendering this is redrawn on each new frame (see [`watch`]).
-pub fn frame(window: &Window, cx: &mut App, key: &str) -> Option<Arc<RenderImage>> {
+pub fn frame(window: &mut Window, cx: &mut App, key: &str) -> Option<Arc<RenderImage>> {
     watch(window, cx, key);
+    for img in std::mem::take(&mut cx.default_global::<Media>().to_drop) {
+        cx.drop_image(img, Some(window));
+    }
     let media = cx.default_global::<Media>();
     let n = media.now.as_mut().filter(|n| n.key == key)?;
     let seq = n.player.frame_seq();
@@ -280,7 +285,8 @@ pub fn frame(window: &Window, cx: &mut App, key: &str) -> Option<Arc<RenderImage
     let img = ui::assets::bgra_to_render_image(f.width, f.height, f.bgra)?;
     let old = n.image.replace((f.seq, img.clone()));
     if let Some((_, old)) = old {
-        cx.drop_image(old, None);
+        // This runs mid-render: pass the window, or its atlas keeps every frame (gigabytes per minute).
+        cx.drop_image(old, Some(window));
     }
     Some(img)
 }
