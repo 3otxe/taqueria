@@ -44,7 +44,16 @@ impl EmojiImages {
 }
 
 /// Is this char in the bundled emoji pack?
+/// Asks the app to render an emoji that isn't bundled (Windows draws it; the result lands in
+/// `EmojiImages`). Set once by the app at startup.
+pub static EMOJI_REQUEST: std::sync::OnceLock<Box<dyn Fn(char) + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Bundled, or a pictograph Windows can draw (rendered on demand via `EMOJI_REQUEST`).
 pub fn has_emoji(ch: char) -> bool {
+    bundled_emoji(ch) || (ch as u32) >= 0x1F000 || (0x2600..=0x27BF).contains(&(ch as u32))
+}
+
+fn bundled_emoji(ch: char) -> bool {
     static SET: std::sync::OnceLock<std::collections::HashSet<char>> = std::sync::OnceLock::new();
     SET.get_or_init(|| {
         ASSETS
@@ -73,7 +82,8 @@ pub fn load_emoji(cx: &mut App) {
     cx.spawn(async move |cx| {
         let map = task.await;
         cx.update(|cx| {
-            cx.set_global(EmojiImages(map));
+            // Keep emoji Windows rendered while the bundled set was decoding.
+            cx.default_global::<EmojiImages>().0.extend(map);
             cx.refresh_windows();
         });
     })

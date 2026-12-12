@@ -244,6 +244,141 @@ impl Render for SearchPanel {
 struct Activity(Option<Vec<crate::data::ActivityItem>>, Option<String>);
 impl gpui_kit::Global for Activity {}
 
+/// People asking to follow you: loaded once (first profile visit or the Notifications panel);
+/// `open` = the collapsed "Follow requests" row is expanded.
+#[derive(Default)]
+struct FollowRequests {
+    ids: Vec<u64>,
+    open: bool,
+}
+impl gpui_kit::Global for FollowRequests {}
+
+/// Start loading follow requests once per app run.
+fn ensure_follow_requests(cx: &mut gpui_kit::App) {
+    if cx.try_global::<FollowRequests>().is_some() {
+        return;
+    }
+    cx.set_global(FollowRequests::default());
+    let data = cx.global::<crate::data::Data>().0.clone();
+    cx.spawn(async move |cx| {
+        let ids = cx.background_spawn(async move { data.follow_requests() }).await;
+        let _ = cx.update(|cx| {
+            crate::data::refresh_users(cx);
+            cx.global_mut::<FollowRequests>().ids = ids;
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+/// Is `user` asking to follow you? (Starts the load on first use.)
+pub fn wants_to_follow(cx: &mut gpui_kit::App, user: u64) -> bool {
+    ensure_follow_requests(cx);
+    cx.global::<FollowRequests>().ids.contains(&user)
+}
+
+/// Confirm / Delete buttons, shared by the Notifications rows and the profile banner.
+pub fn request_buttons(user: u64, cx: &gpui_kit::App) -> gpui_kit::Div {
+    let t = theme(cx).clone();
+    let button = |id: &'static str, label: &'static str, primary: bool| {
+        Pressable::new(ElementId::NamedInteger(id.into(), user))
+            .radius(radius::MD)
+            .fill(if primary { t.accent_fill } else { t.surface3 })
+            .h(px(32.))
+            .px(px(16.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(move |_, _, cx| answer_request(user, primary, cx))
+            .child(div().type_style(Type::CalloutStrong).text_color(if primary { t.on_accent_fill } else { t.text }).child(label))
+    };
+    div().flex().flex_row().gap_2().child(button("req-confirm", "Confirm", true)).child(button("req-delete", "Delete", false))
+}
+
+/// Confirm / Delete: the row goes at once, and comes back with a toast if Instagram refuses.
+fn answer_request(user: u64, approve: bool, cx: &mut gpui_kit::App) {
+    cx.default_global::<FollowRequests>().ids.retain(|u| *u != user);
+    cx.refresh_windows();
+    let data = cx.global::<crate::data::Data>().0.clone();
+    cx.spawn(async move |cx| {
+        let res = cx.background_spawn(async move { data.answer_follow_request(user, approve) }).await;
+        if let Err(e) = res {
+            eprintln!("[action] follow request: {e}");
+            let _ = cx.update(|cx| {
+                cx.default_global::<FollowRequests>().ids.insert(0, user);
+                crate::shell::toast(cx, if approve { "Couldn't confirm request" } else { "Couldn't delete request" }, "Try again in a moment.", 3);
+                cx.refresh_windows();
+            });
+        }
+    })
+    .detach();
+}
+
+fn follow_requests_section(window: &mut Window, cx: &mut gpui_kit::App) -> Option<gpui_kit::AnyElement> {
+    ensure_follow_requests(cx);
+    let (ids, open) = cx.try_global::<FollowRequests>().map(|r| (r.ids.clone(), r.open)).filter(|(r, _)| !r.is_empty())?;
+    let t = theme(cx).clone();
+    // Collapsed like Instagram: one row ("name + N others"); clicking it lists everyone.
+    let first = crate::data::user(cx, ids[0]).clone();
+    let others = ids.len() - 1;
+    let summary = if others == 0 { first.username.to_string() } else { format!("{} + {others} other{}", first.username, if others == 1 { "" } else { "s" }) };
+    let header = div()
+        .id("follow-requests")
+        .px(px(24.))
+        .py(px(8.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.))
+        .cursor_pointer()
+        .hover(|s| s.bg(t.overlay_hover))
+        .on_click(|_, _, cx| {
+            let r = cx.global_mut::<FollowRequests>();
+            r.open = !r.open;
+            cx.refresh_windows();
+        })
+        .child(crate::widgets::user_avatar(&first, 44., window, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().type_style(Type::CalloutStrong).text_color(t.text).child("Follow requests"))
+                .child(div().type_style(Type::Callout).text_color(t.text_secondary).truncate().child(summary)),
+        )
+        .child(ui::icon(if open { "chevron-down" } else { "chevron-right" }, 18., t.text_secondary));
+    let rows: Vec<gpui_kit::AnyElement> = if open {
+        ids.iter()
+            .map(|&id| {
+                let u = crate::data::user(cx, id).clone();
+                div()
+                    .px(px(24.))
+                    .py(px(8.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(crate::widgets::profile_link(ElementId::NamedInteger("req-avatar".into(), id), id, crate::widgets::user_avatar(&u, 44., window, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().type_style(Type::CalloutStrong).text_color(t.text).truncate().child(u.username.clone()))
+                            .child(div().type_style(Type::Callout).text_color(t.text_secondary).truncate().child(u.name.clone())),
+                    )
+                    .child(request_buttons(id, cx))
+                    .into_any_element()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some(div().pb(px(8.)).child(header).children(rows).into_any_element())
+}
+
 /// Follow / Following pill; through `Overrides` so it agrees with every other screen.
 fn follow_button(id: ElementId, user: u64, loaded: bool, back: bool, cx: &mut gpui_kit::App) -> AnyElement {
     let t = theme(cx).clone();
@@ -301,7 +436,8 @@ fn live_notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::
         .detach();
     }
     let title = div().pt(px(24.)).pb(px(12.)).px(px(24.)).type_style(Type::Title1).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Notifications");
-    let mut col = div().id("notifications").size_full().overflow_y_scroll().pb(px(16.)).child(title);
+    let requests = follow_requests_section(window, cx);
+    let mut col = div().id("notifications").size_full().overflow_y_scroll().pb(px(16.)).child(title).children(requests);
     let Some(items) = cx.global::<Activity>().0.clone() else {
         let rows = crate::widgets::slow_skeleton("notif-skel", window, cx, |cx| {
             div()

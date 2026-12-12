@@ -19,6 +19,8 @@ pub const FEED: Op = ("PolarisFeedTimelineRootV2Query", "29376573852004086", tru
 pub const STORY_TRAY: Op = ("PolarisStoriesV3TrayContainerQuery", "38657722893875056", false);
 pub const STORY_REEL: Op = ("PolarisStoriesV3ReelPageStandaloneQuery", "39989351314045574", false);
 pub const INBOX: Op = ("PolarisDirectInboxQuery", "28881837051457834", false);
+/// Older chats: the inbox's own query ignores `after`; the web pages with this one on the mailbox node.
+pub const INBOX_PAGE: Op = ("IGDThreadListOffMsysPaginationQuery", "29461858216751557", false);
 pub const THREAD_MESSAGES: Op = ("IGDMessageListOffMsysQuery", "29008944932098151", false);
 pub const PROFILE_POSTS: Op = ("PolarisProfilePostsQuery", "29193435673644836", false);
 /// Someone's note (`variables: {user_id}` → `xdt_get_inbox_tray_items`), from the profile's note bubble.
@@ -213,6 +215,8 @@ pub struct InboxThread {
     pub pinned: bool,
     /// Newest read-receipt watermark (ms) of anyone in the thread but you; 0 when unknown.
     pub seen_by_others_ms: i64,
+    /// A group's custom photo, if it has one.
+    pub image_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -604,14 +608,17 @@ impl Client {
 
     /// The inbox, or the chats after `after` (the previous page's cursor). Like the feed, the root
     /// query takes `after` itself.
+    /// `after` is `parse_inbox`'s cursor: "<mailbox id>|<relay cursor>".
     pub fn inbox_raw_after(&self, after: Option<&str>) -> Result<Value, String> {
         let t = self.tokens()?;
+        if let Some((mailbox, cursor)) = after.and_then(|a| a.split_once('|')) {
+            let mut vars = json!({ "id": mailbox, "cursor": cursor, "count": 20, "folder": null, "newer_than_timestamp_ms": null });
+            inbox_flags(&mut vars, &t);
+            vars.as_object_mut().map(|o| o.remove("__relay_internal__pv__IGDIsProfessionalAccountGKrelayprovider"));
+            return self.call(INBOX_PAGE, &vars);
+        }
         let device = t.device_id.clone().ok_or("home page had no IGDMqttWebDeviceID")?;
         let mut vars = json!({ "device_id_for_iris_subscription": device });
-        if let Some(c) = after {
-            vars["after"] = c.into();
-            vars["first"] = 20.into();
-        }
         inbox_flags(&mut vars, &t);
         self.call(INBOX, &vars)
     }
@@ -664,7 +671,11 @@ impl Client {
             path.push_str(&url_component(m));
         }
         match self.rest_get(&path) {
-            Ok(v) => Ok(parse_follow_page(&v)),
+            Ok(v) => {
+                let mut page = parse_follow_page(&v);
+                self.fill_follow_state(&mut page.items);
+                Ok(page)
+            }
             Err(e) if max_id.is_none() => {
                 eprintln!("[api] follow list: {e}; trying GraphQL");
                 let v = self.call(FOLLOW_LIST, &json!({ "isFollowerList": followers, "query": q, "userID": user_pk }))?;
@@ -720,8 +731,12 @@ impl Client {
     /// Someone's reposts grid.
     pub fn reposts(&self, user_id: &str) -> Result<Vec<Post>, String> {
         let v = self.call(REPOSTS, &json!({ "user_id": user_id }))?;
-        let items = v["data"]["fetch__XDTUserDict"]["user_reposts_timeline"]["repost_grid_items"].as_array().cloned().unwrap_or_default();
-        Ok(items.iter().filter_map(|i| parse_post(if i["media"].is_object() { &i["media"] } else { i })).collect())
+        let posts = media_list(&v["data"]);
+        if posts.is_empty() {
+            let keys: Vec<&String> = v["data"].as_object().map(|o| o.keys().collect()).unwrap_or_default();
+            eprintln!("[api] reposts: no media found under data {keys:?}");
+        }
+        Ok(posts)
     }
 
     /// Upload a photo, video or voice clip for DMs (`FileMercuryUploadService`). Returns the
@@ -873,6 +888,46 @@ impl Client {
             "is_forwarded_from_own_message": null, "offline_threading_id": offline_threading_id(), "recipient_users": null, "thread_id": to_thread_fbid,
         });
         self.call(FORWARD_MEDIA, &vars).map(drop)
+    }
+
+    /// People asking to follow you (private accounts).
+    pub fn follow_requests(&self) -> Result<Vec<UserRef>, String> {
+        Ok(parse_follow_page(&self.rest_get("/api/v1/friendships/pending/")?).items)
+    }
+
+    /// Confirm (`approve`) or delete a follow request, as the web's request list does.
+    pub fn answer_follow_request(&self, user_pk: &str, approve: bool) -> Result<(), String> {
+        if !user_pk.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("bad user id".into());
+        }
+        let path = format!("/api/v1/web/friendships/{user_pk}/{}/", if approve { "approve" } else { "ignore" });
+        let r = recv(self.net.request(crate::Method::Post, &path, Some(String::new()), &[("x-ig-app-id", crate::IG_APP_ID), ("content-type", "application/x-www-form-urlencoded")]))?;
+        if r.status == 200 { Ok(()) } else { Err(format!("{path}: HTTP {}", r.status)) }
+    }
+
+    /// The friendships list endpoints leave out whether you follow each person; the web asks
+    /// `friendships/show_many` for that. Best effort: on failure the state stays unknown.
+    fn fill_follow_state(&self, users: &mut [UserRef]) {
+        let ids: Vec<&str> = users.iter().filter(|u| u.you_follow.is_none() && u.pk.bytes().all(|b| b.is_ascii_digit())).map(|u| u.pk.as_str()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let body = format!("user_ids={}", ids.join("%2C"));
+        let res = recv(self.net.request(crate::Method::Post, "/api/v1/friendships/show_many/", Some(body), &[("x-ig-app-id", crate::IG_APP_ID), ("content-type", "application/x-www-form-urlencoded")]));
+        let Some(v) = res.ok().filter(|r| r.status == 200).and_then(|r| serde_json::from_str::<Value>(&r.body).ok()) else {
+            return eprintln!("[api] show_many failed");
+        };
+        for u in users.iter_mut().filter(|u| u.you_follow.is_none()) {
+            u.you_follow = v["friendship_statuses"][&u.pk]["following"].as_bool();
+        }
+    }
+
+    fn rest_post(&self, path: &str, form: String) -> Result<Value, String> {
+        let r = recv(self.net.request(crate::Method::Post, path, Some(form), &[("x-ig-app-id", crate::IG_APP_ID), ("content-type", "application/x-www-form-urlencoded")]))?;
+        if r.status != 200 {
+            return Err(format!("{path}: HTTP {}", r.status));
+        }
+        serde_json::from_str(&r.body).map_err(|_| format!("{path}: non-JSON body"))
     }
 
     fn rest_get(&self, path: &str) -> Result<Value, String> {
@@ -1038,6 +1093,18 @@ impl Client {
     pub fn note_with_audio(&self, user_id: &str) -> Result<Option<(String, Option<String>)>, String> {
         let v = self.call(NOTE, &json!({ "user_id": user_id }))?;
         Ok(parse_note(&v).map(|text| (text, parse_note_audio(&v))))
+    }
+
+    /// Post a text note (replaces your current one), shared with followers you follow back.
+    pub fn create_note(&self, text: &str) -> Result<(), String> {
+        self.rest_post("/api/v1/notes/create_note/", format!("note_style=0&audience=0&text={}", url_component(text))).map(drop)
+    }
+
+    /// Delete your current note (`my_pk`: your user id), if you have one.
+    pub fn delete_my_note(&self, my_pk: &str) -> Result<(), String> {
+        let v = self.call(NOTE, &json!({ "user_id": my_pk }))?;
+        let id = v["data"]["xdt_get_inbox_tray_items"]["inbox_tray_items"].as_array().into_iter().flatten().map(|i| s(&i["note_dict"]["id"])).find(|id| !id.is_empty()).ok_or("no note to delete")?;
+        self.rest_post("/api/v1/notes/delete_note/", format!("id={}", url_component(&id))).map(drop)
     }
 
     /// The notes tray: (author, note, music preview), in Instagram's order.
@@ -1270,6 +1337,35 @@ pub fn parse_profile(v: &Value) -> Option<Profile> {
 
 /// The first list of people anywhere under `data` (likers and follow lists hang off root fields
 /// whose names vary): an array of user dicts, or of `{node: user}` / `{user: user}` wrappers.
+/// The first http(s) URL anywhere in `v` (`uri`, `url`, or an image candidates list).
+fn first_url(v: &Value) -> Option<String> {
+    match v {
+        Value::String(u) if u.starts_with("http") => Some(u.clone()),
+        Value::Array(a) => a.iter().find_map(first_url),
+        Value::Object(o) => o.values().find_map(first_url),
+        _ => None,
+    }
+}
+
+/// The first list of posts anywhere under `v`: items that are media (`code` + `pk`/`id`) or wrap one
+/// (`media`, `node`, `node.media`). The reposts grid's root and wrapper names change between versions.
+fn media_list(v: &Value) -> Vec<Post> {
+    let unwrap = |i: &Value| -> Value {
+        for m in [&i["media"], &i["node"]["media"], &i["node"]] {
+            if m["code"].is_string() {
+                return m.clone();
+            }
+        }
+        i.clone()
+    };
+    match v {
+        Value::Array(a) if a.iter().any(|i| unwrap(i)["code"].is_string()) => a.iter().filter_map(|i| parse_post(&unwrap(i))).collect(),
+        Value::Array(a) => a.iter().map(media_list).find(|p| !p.is_empty()).unwrap_or_default(),
+        Value::Object(o) => o.values().map(media_list).find(|p| !p.is_empty()).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 /// `{users: [...], next_max_id}` from the friendships endpoints; no `next_max_id` means the end.
 pub fn parse_follow_page(v: &Value) -> Page<UserRef> {
     let next = match &v["next_max_id"] {
@@ -1451,8 +1547,8 @@ pub fn parse_tray(v: &Value) -> Vec<TrayReel> {
 }
 
 pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
-    // Inbox: `get_slide_mailbox_for_iris_subscription`; requests folder: `get_slide_mailbox`.
-    let root = if v["data"]["get_slide_mailbox_for_iris_subscription"].is_object() { &v["data"]["get_slide_mailbox_for_iris_subscription"] } else { &v["data"]["get_slide_mailbox"] };
+    // Inbox: `get_slide_mailbox_for_iris_subscription`; older pages: `fetch__SlideMailbox`; requests folder: `get_slide_mailbox`.
+    let root = ["get_slide_mailbox_for_iris_subscription", "fetch__SlideMailbox", "get_slide_mailbox"].iter().map(|k| &v["data"][*k]).find(|r| r.is_object()).unwrap_or(&Value::Null);
     let conn = &root["threads_by_folder"];
     let items = edges(conn)
         .filter_map(|n| {
@@ -1478,6 +1574,7 @@ pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
                 last_message,
                 is_group: t["is_group"].as_bool().unwrap_or(false),
                 pinned: t["is_pin"].as_bool().unwrap_or(false),
+                image_url: ["thread_image", "image", "group_image", "thread_picture"].iter().find_map(|k| first_url(&t[*k])).unwrap_or_default(),
                 seen_by_others_ms: {
                     receipts
                         .iter()
@@ -1489,7 +1586,9 @@ pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
             })
         })
         .collect();
-    Page { items, next_cursor: cursor(conn) }
+    // Older pages are fetched on the mailbox node, so the cursor carries its id.
+    let mailbox = s(&root["id"]);
+    Page { items, next_cursor: cursor(conn).map(|c| if mailbox.is_empty() { c } else { format!("{mailbox}|{c}") }) }
 }
 
 /// Each inbox thread's `thread_id` (what mark-as-read takes), keyed by `InboxThread::id`.
@@ -1710,6 +1809,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inbox_cursor_carries_mailbox_id() {
+        let v: Value = serde_json::from_str(r#"{"data":{"fetch__SlideMailbox":{"id":"mb1","threads_by_folder":{"edges":[{"node":{"id":"fb1","as_ig_direct_thread":{"thread_key":"k"}}}],"page_info":{"has_next_page":true,"end_cursor":"c2"}}}}}"#).unwrap();
+        let p = parse_inbox(&v);
+        assert_eq!((p.items.len(), p.next_cursor.as_deref()), (1, Some("mb1|c2")));
+    }
+
+    #[test]
+    fn media_list_finds_nested_reposts() {
+        let v: Value = serde_json::from_str(r#"{"x":{"timeline":{"items":[{"node":{"media":{"id":"1_2","code":"C"}}},{"media":{"id":"3_4","code":"D"}}]}}}"#).unwrap();
+        let p = media_list(&v);
+        assert_eq!(p.iter().map(|p| p.code.as_str()).collect::<Vec<_>>(), ["C", "D"]);
+        assert!(media_list(&serde_json::json!({"users": [{"username": "a"}]})).is_empty());
+    }
+
+    #[test]
     fn feed_keeps_media_and_skips_ads() {
         let v = json!({"data":{"xdt_api__v1__feed__timeline__connection":{
             "edges":[
@@ -1779,7 +1893,7 @@ mod tests {
             "edges":[{"node":{"id":"fb1","as_ig_direct_thread":{"thread_key":"k1","thread_title":"T","users":[{"username":"a"}],"last_activity_timestamp_ms":"1700","marked_as_unread":true,"is_muted":false,"viewer":{"interop_messaging_user_fbid":"v9"}}}}],
             "page_info":{"has_next_page":false,"end_cursor":"z"}}}}});
         let p = parse_inbox(&inbox);
-        assert_eq!(p.items[0], InboxThread { id: "fb1".into(), thread_key: "k1".into(), title: "T".into(), usernames: vec!["a".into()], avatar_urls: vec![String::new()], user_ids: vec![String::new()], last_activity_ms: 1700, unread: true, muted: false, viewer_fbid: "v9".into(), last_message: None, is_group: false, pinned: false, seen_by_others_ms: 0 });
+        assert_eq!(p.items[0], InboxThread { id: "fb1".into(), thread_key: "k1".into(), title: "T".into(), usernames: vec!["a".into()], avatar_urls: vec![String::new()], user_ids: vec![String::new()], last_activity_ms: 1700, unread: true, muted: false, viewer_fbid: "v9".into(), last_message: None, is_group: false, pinned: false, seen_by_others_ms: 0, image_url: String::new() });
         assert_eq!(p.next_cursor, None);
         let msgs = json!({"data":{"x":{"slide_messages":{"edges":[{"node":{"message_id":"m1","sender_fbid":"s","text_body":"yo","timestamp_ms":"9"}}]}}}});
         assert_eq!(parse_messages(&msgs), vec![DirectMessage { id: "m1".into(), sender_fbid: "s".into(), text: Some("yo".into()), timestamp_ms: 9, ..Default::default() }]);

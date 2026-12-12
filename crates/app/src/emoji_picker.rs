@@ -51,6 +51,14 @@ pub fn init(cx: &mut App) {
             }
         })
         .expect("spawn emoji thread");
+    // `ui::emoji_text` (captions, bios…) asks for emoji it has no image for; each is rendered once.
+    let asked = std::sync::Mutex::new(HashSet::new());
+    let request = tx.clone();
+    let _ = ui::assets::EMOJI_REQUEST.set(Box::new(move |e| {
+        if asked.lock().unwrap().insert(e) {
+            let _ = request.send(e);
+        }
+    }));
     cx.default_global::<EmojiCache>().worker = Some(tx);
     cx.spawn(async move |cx| loop {
         let batch = std::future::poll_fn(|c| {
@@ -72,6 +80,11 @@ pub fn init(cx: &mut App) {
                 if let Some(img) = (!px.is_empty()).then(|| ui::assets::bgra_to_render_image(SIDE, SIDE, px)).flatten() {
                     cache.images.insert(e, img);
                 }
+            }
+            let cache = cx.default_global::<EmojiCache>().images.clone();
+            let shared = cx.default_global::<ui::assets::EmojiImages>();
+            for (e, img) in cache {
+                shared.0.entry(e).or_insert(img);
             }
             cx.refresh_windows();
         });

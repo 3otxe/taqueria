@@ -206,6 +206,7 @@ impl InstagramDataSource {
             note: None,
             note_audio: None,
             pinned: t.pinned,
+            icon: (t.is_group && !t.image_url.is_empty()).then(|| crate::images::url_seed(&t.image_url)),
         }
     }
 
@@ -626,6 +627,31 @@ impl DataSource for InstagramDataSource {
                 (Vec::new(), None)
             }
         }
+    }
+
+    fn post_note(&self, text: &str) -> Result<(), String> {
+        self.client.create_note(text)
+    }
+
+    fn delete_note(&self) -> Result<(), String> {
+        self.client.delete_my_note(&self.user_pk_of(0)?)
+    }
+
+    fn follow_requests(&self) -> Vec<u64> {
+        match self.client.follow_requests() {
+            Ok(list) => {
+                let mut reg = self.reg.lock().unwrap();
+                list.iter().map(|u| reg.user_ref(u)).collect()
+            }
+            Err(e) => {
+                eprintln!("[live] follow requests: {e}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn answer_follow_request(&self, user: u64, approve: bool) -> Result<(), String> {
+        self.client.answer_follow_request(&self.user_pk_of(user)?, approve)
     }
 
     fn search_users(&self, query: &str) -> Vec<u64> {

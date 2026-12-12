@@ -203,6 +203,8 @@ fn main() {
             KeyBinding::new("f12", shell::ToggleFrameOverlay, None),
             KeyBinding::new("ctrl-shift-l", shell::ToggleTheme, None),
             KeyBinding::new("escape", shell::Dismiss, None),
+            // Registered after gpui-base's ctrl-v → Paste, so it wins in the DM composer's text box.
+            KeyBinding::new("ctrl-v", messages::PasteMedia, Some("Composer > Input")),
             // Only while no text input has focus, so typing "/" or "n" in the composer still works.
             KeyBinding::new("/", shell::OpenSearch, Some("Lumen && !Input")),
             KeyBinding::new("n", shell::OpenNotifications, Some("Lumen && !Input")),

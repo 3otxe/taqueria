@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use mock::Post;
 use motion::{Animated, Spring};
-use ui::{IconButton, Type, TypeExt, emoji_text, icon, radius, skeleton, theme};
+use ui::{IconButton, Type, TypeExt, icon, radius, skeleton, theme};
 
 use crate::{
     data::{CommentData, Data, user},
@@ -542,7 +542,7 @@ impl Render for PostView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(div().type_style(Type::Body).text_color(t.text).child(emoji_text(format!("{} {}", u.username, p.caption)).bold_prefix(u.username.len())))
+                        .child(crate::widgets::selectable(ElementId::NamedInteger("post-caption".into(), p.id), format!("{} {}", u.username, p.caption), u.username.len(), t.text, Type::Body, cx))
                         .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(mock::relative_time(p.posted_at))),
                 )
         });

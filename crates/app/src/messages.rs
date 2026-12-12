@@ -246,6 +246,10 @@ impl MessagesView {
     }
 }
 
+// Ctrl+V in the composer (bound in main.rs over the text box's own Paste, which runs before any key
+// listener): attach a copied image or files, else paste the text.
+gpui_kit::actions!(messages, [PasteMedia]);
+
 pub struct MessagesView {
     threads: Option<Vec<Thread>>,
     /// Your music note's 30 s preview (your note itself is `my_note`).
@@ -1008,20 +1012,21 @@ impl MessagesView {
         self.note_anim.snap(0.0);
         self.note_anim.set_spring(Spring::SMOOTH);
         self.note_anim.animate_to(1.0);
-        if id != 0 {
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Send message"));
-            let sub = cx.subscribe_in(&input, window, move |this, input, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    let text = input.read(cx).value().trim().to_string();
-                    if !text.is_empty() {
-                        this.reply_to_note(id, text, window, cx);
-                    }
+        // Theirs: a reply box. Yours: the box for a new note (Instagram caps notes at 60 characters).
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(if id == 0 { "Share a thought..." } else { "Send message" }));
+        let sub = cx.subscribe_in(&input, window, move |this, input, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                let text = input.read(cx).value().trim().to_string();
+                if id == 0 {
+                    this.post_note(text, cx);
+                } else if !text.is_empty() {
+                    this.reply_to_note(id, text, window, cx);
                 }
-            });
-            self._subs.push(sub);
-            input.update(cx, |i, cx| i.focus(window, cx));
-            self.note_reply = Some(input);
-        }
+            }
+        });
+        self._subs.push(sub);
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.note_reply = Some(input);
         // Yours too (id 0): a music note plays its song.
         if let Some(url) = self.note_of(id).and_then(|n| n.2) {
             crate::media::toggle_audio(cx, &format!("note-{id}"), &url);
@@ -1053,11 +1058,57 @@ impl MessagesView {
         self.threads.iter().flatten().find(|t| t.id == id).map(|t| (t.user, t.note.clone(), t.note_audio.clone()))
     }
 
+    /// Share `text` as your note (shown at once; put back with a toast if Instagram refuses).
+    fn post_note(&mut self, text: String, cx: &mut Context<Self>) {
+        let text: String = text.trim().chars().take(60).collect();
+        if text.is_empty() {
+            return;
+        }
+        let before = self.my_note.replace(text.clone());
+        self.my_note_audio = None;
+        self.close_note(cx);
+        let data = cx.global::<Data>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_spawn(async move { data.post_note(&text) }).await;
+            this.update(cx, |v, cx| match res {
+                Ok(()) => crate::shell::toast(cx, "Note shared", "", 0),
+                Err(e) => {
+                    eprintln!("[action] note: {e}");
+                    v.my_note = before;
+                    crate::shell::toast(cx, "Couldn't share your note", "Try again in a moment.", 3);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn delete_note(&mut self, cx: &mut Context<Self>) {
+        let (before, audio) = (self.my_note.take(), self.my_note_audio.take());
+        self.close_note(cx);
+        let data = cx.global::<Data>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_spawn(async move { data.delete_note() }).await;
+            this.update(cx, |v, cx| match res {
+                Ok(()) => crate::shell::toast(cx, "Note deleted", "", 0),
+                Err(e) => {
+                    eprintln!("[action] delete note: {e}");
+                    (v.my_note, v.my_note_audio) = (before, audio);
+                    crate::shell::toast(cx, "Couldn't delete your note", "Try again in a moment.", 3);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Reply to someone's note: it goes to your chat with them (a new one if there's none yet).
     fn reply_to_note(&mut self, id: u64, text: String, _: &mut Window, cx: &mut Context<Self>) {
         let Some((user, ..)) = self.note_of(id) else { return };
         let thread = self.threads.iter().flatten().find(|t| t.id == id || (t.user == user && t.members.len() == 1 && t.title.is_none())).cloned().unwrap_or_else(|| Thread {
-            id: draft_id(user), user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false,
+            id: draft_id(user), user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None,
         });
         self.close_note(cx);
         let data = cx.global::<Data>().0.clone();
@@ -1139,6 +1190,9 @@ impl MessagesView {
                 .items_center()
                 .gap_3()
                 .when(note.is_some(), |d| d.child(div().type_style(Type::Caption).text_color(t.text_secondary).child("Shared with followers you follow back")))
+                .when_some(self.note_reply.clone(), |d, input| {
+                    d.child(div().w_full().h(px(44.)).px_4().rounded(radius::FULL).border_1().border_color(t.border_subtle).flex().items_center().type_style(Type::Body).child(Input::new(&input)))
+                })
                 .child(
                     Pressable::new("note-new")
                         .radius(radius::LG)
@@ -1148,7 +1202,10 @@ impl MessagesView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_click(|_, _, cx| crate::shell::toast(cx, "Leaving notes isn't available in taqueria yet", "Use the Instagram app for now.", 2))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let text = this.note_reply.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+                            this.post_note(text, cx);
+                        }))
                         .child(div().type_style(Type::BodyStrong).text_color(t.on_accent_fill).child(if note.is_some() { "Leave a new note" } else { "Share a note" })),
                 )
                 .when(note.is_some(), |d| {
@@ -1158,7 +1215,7 @@ impl MessagesView {
                             .cursor_pointer()
                             .type_style(Type::BodyStrong)
                             .text_color(t.accent)
-                            .on_click(|_, _, cx| crate::shell::toast(cx, "Deleting notes isn't available in taqueria yet", "Use the Instagram app for now.", 2))
+                            .on_click(cx.listener(|this, _, _, cx| this.delete_note(cx)))
                             .child("Delete note"),
                     )
                 })
@@ -2275,7 +2332,7 @@ impl MessagesView {
                     None => {
                         let id = draft_id(user);
                         if !v.threads.iter().flatten().any(|t| t.id == id) {
-                            let draft = Thread { id, user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false };
+                            let draft = Thread { id, user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None };
                             let list = v.threads.get_or_insert_with(Vec::new);
                             list.insert(0, draft);
                             v.inbox.splice(0..0, 1);
@@ -2304,7 +2361,8 @@ impl MessagesView {
         let open = self.pane.as_ref().filter(|p| p.thread.id == thread.id);
         let (selected, typing) = (open.is_some(), open.is_some_and(|p| p.typing));
         let u = user(cx, thread.user).clone();
-        let avatar = presence(user_avatar(&u, 56., window, cx), 56., thread.active_ago == Some(0), t.surface1, &t);
+        let face = if thread.members.len() <= 1 { story_face(("inbox-story", thread.id), thread.user, 56., t.surface1, |s, cx| user_avatar(&u, s, window, cx).into_any_element(), cx) } else { group_face(&thread, 56., t.surface1, window, cx) };
+        let avatar = presence(face, 56., thread.active_ago == Some(0), t.surface1, &t);
         let id = thread.id;
         // Instagram's snippet priority; the "· 19m" stamp only follows real message snippets.
         let (snippet, stamp) = match thread.active_ago {
@@ -3083,7 +3141,7 @@ impl MessagesView {
             .gap_3()
             .border_b_1()
             .border_color(t.border_subtle)
-            .child(if group { user_avatar(&u, 44., window, cx).into_any_element() } else { crate::widgets::profile_link("thread-header-avatar", u.id, presence(user_avatar(&u, 44., window, cx), 44., active == Some(0), t.bg_app, &t)).into_any_element() })
+            .child(if group { group_face(&p.thread, 44., t.bg_app, window, cx).into_any_element() } else { presence(story_face(("header-story", u.id), u.id, 44., t.bg_app, |s, cx| crate::widgets::profile_link("thread-header-avatar", u.id, user_avatar(&u, s, window, cx)).into_any_element(), cx), 44., active == Some(0), t.bg_app, &t).into_any_element() })
             .child(
                 div()
                     .flex_1()
@@ -3688,11 +3746,12 @@ impl MessagesView {
             .children(self.attachment_tray(window, cx))
             .children(editing_bar)
             .children(reply)
-            // Ctrl+V with an image or files: attach instead of pasting text.
-            .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
-                let k = &e.keystroke;
-                if k.key == "v" && (k.modifiers.control || k.modifiers.platform) && !k.modifiers.shift && this.paste_media(cx) {
-                    cx.stop_propagation();
+            .key_context("Composer")
+            .on_action(cx.listener(|this, _: &PasteMedia, window, cx| {
+                if !this.paste_media(cx)
+                    && let Some(text) = cx.read_from_clipboard().and_then(|c| c.text())
+                {
+                    this.composer.update(cx, |c, cx| c.replace(text, window, cx));
                 }
             }))
             .when(self.recording.is_none(), |d| d.child(
@@ -3751,6 +3810,45 @@ fn active_label(minutes: i64) -> String {
 }
 
 /// Avatar with Instagram's green "active now" dot, ringed in the surface colour behind it.
+/// With a story in the tray: the gradient ring, and clicking the face plays it (not the row's click).
+/// A group's face, like Instagram: its custom photo, else two members' faces overlapping
+/// (back one top-left, front one bottom-right with a `bg` cut-out ring).
+fn group_face(thread: &Thread, side: f32, bg: gpui_kit::Hsla, window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::Div {
+    if let Some(seed) = thread.icon {
+        return div().size(px(side)).child(crate::widgets::photo(ElementId::NamedInteger("group-icon".into(), thread.id), seed, side, side).radius(radius::FULL));
+    }
+    let first = thread.members.first().copied().unwrap_or(thread.user);
+    let (a, b) = (user(cx, first).clone(), user(cx, thread.members.get(1).copied().unwrap_or(first)).clone());
+    let small = (side * 0.72).round();
+    div()
+        .relative()
+        .size(px(side))
+        .flex_shrink_0()
+        .child(div().absolute().top_0().left_0().child(user_avatar(&b, small, window, cx)))
+        .child(div().absolute().bottom(px(-2.)).right(px(-2.)).p(px(2.)).rounded(radius::FULL).bg(bg).child(user_avatar(&a, small, window, cx)))
+}
+
+/// `side` is the whole footprint: with a ring the face shrinks so ringed and plain rows line up.
+fn story_face(id: (&'static str, u64), user: u64, side: f32, bg: gpui_kit::Hsla, avatar: impl FnOnce(f32, &mut gpui_kit::App) -> AnyElement, cx: &mut gpui_kit::App) -> gpui_kit::Div {
+    let Some((tray, ix)) = crate::feed::story_of(cx, user) else { return div().child(avatar(side, cx)) };
+    // Ring + gap take ~5 px a side at these sizes (see `ui::story_ring`).
+    let inner = side - 10.;
+    let face = avatar(inner, cx);
+    let seen = tray[ix].seen || crate::data::overrides(cx).seen_stories.contains(&user);
+    div().child(
+        div()
+            .id(ElementId::NamedInteger(id.0.into(), id.1))
+            .cursor_pointer()
+            .on_click(move |e, _, cx| {
+                cx.stop_propagation();
+                let p = e.position();
+                let origin = gpui_kit::Bounds::new(gpui_kit::point(p.x - px(side / 2.), p.y - px(side / 2.)), gpui_kit::size(px(side), px(side)));
+                crate::shell::open_story(cx, crate::feed::OpenStory { stories: tray.clone(), index: ix, origin, origins: vec![] });
+            })
+            .child(ui::story_ring_on(face, inner, seen, bg, cx)),
+    )
+}
+
 fn presence(avatar: gpui_kit::Div, side: f32, active: bool, ring: gpui_kit::Hsla, t: &ui::Theme) -> gpui_kit::Div {
     let dot = side * 0.21;
     div().relative().flex_shrink_0().size(px(side)).child(avatar).when(active, |d| {
@@ -4150,7 +4248,7 @@ mod tests {
 
     #[test]
     fn only_newly_arrived_incoming_messages_notify() {
-        let t = |id: u64, last_at: i64, unread: bool, preview: &str| Thread { id, user: 0, members: vec![0], title: None, last_from_me: preview.starts_with("You: "), seen_at: None, preview: preview.into(), last_at, unread, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false };
+        let t = |id: u64, last_at: i64, unread: bool, preview: &str| Thread { id, user: 0, members: vec![0], title: None, last_from_me: preview.starts_with("You: "), seen_at: None, preview: preview.into(), last_at, unread, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None };
         let old = vec![t(1, 10, true, "hey"), t(2, 10, false, "ok"), t(3, 10, false, "x")];
         let new = vec![t(1, 10, true, "hey"), t(2, 20, true, "new!"), t(3, 20, false, "You: mine"), t(4, 5, true, "first")];
         let ids: Vec<u64> = new_incoming(&old, &new).iter().map(|t| t.id).collect();

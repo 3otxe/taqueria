@@ -378,6 +378,11 @@ pub fn avatar(image: Option<Arc<RenderImage>>, initials: &str, side: f32, tint: 
 /// GPUI gradients have 2 stops, so the 4-stop sweep is stacked layers: yellow→orange, then pink and
 /// lavender fading in from transparent at their stop positions (bottom-left → top-right).
 pub fn story_ring(child: impl IntoElement, side: f32, seen: bool, cx: &App) -> Div {
+    story_ring_on(child, side, seen, theme(cx).bg_app, cx)
+}
+
+/// `story_ring` whose gap matches `bg` (the surface it sits on, e.g. the DM list).
+pub fn story_ring_on(child: impl IntoElement, side: f32, seen: bool, bg: gpui_kit::Hsla, cx: &App) -> Div {
     let t = theme(cx);
     let gap = if side <= 42. { 2. } else if side <= 56. { 2.5 } else if side <= 64. { 3. } else { 3.5 };
     let a = side / 2. + gap;
@@ -395,7 +400,7 @@ pub fn story_ring(child: impl IntoElement, side: f32, seen: bool, cx: &App) -> D
                 .child(layer().bg(linear_gradient(45., stop(2, 0.35, 0.), stop(2, 0.58, 1.))))
                 .child(layer().bg(linear_gradient(45., stop(3, 0.58, 0.), stop(3, 0.80, 1.))))
         })
-        .child(layer().m(px(stroke)).bg(t.bg_app).flex().items_center().justify_center().child(child))
+        .child(layer().m(px(stroke)).bg(bg).flex().items_center().justify_center().child(child))
 }
 
 /// Static skeleton block (no shimmer loop: idle CPU stays ~0).

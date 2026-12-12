@@ -224,7 +224,9 @@ pub fn toggle_audio(cx: &mut App, key: &str, url: &str) {
     stop(cx);
     match Player::audio(url, false) {
         Ok(player) => {
-            apply_sound(cx, &player);
+            // Notes and voice messages are something you asked to hear: the video mute doesn't apply.
+            player.set_volume(1.0);
+            player.set_muted(false);
             let tick = cx.spawn(async move |cx| {
                 loop {
                     cx.background_executor().timer(AUDIO_TICK).await;

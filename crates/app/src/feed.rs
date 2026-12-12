@@ -35,6 +35,18 @@ const TRAY_PAGE: f32 = 4. * TRAY_PITCH;
 /// Story avatars start this far below the top of the 124 px tray.
 const TRAY_TOP: f32 = 8.;
 
+/// The story tray, shared so other screens (DMs) can ring an avatar and open its story.
+#[derive(Default)]
+pub struct StoryTray(pub std::sync::Arc<Vec<Story>>);
+impl gpui_kit::Global for StoryTray {}
+
+/// `user`'s story in the tray: (tray, index), to open the viewer there.
+pub fn story_of(cx: &App, user: u64) -> Option<(std::sync::Arc<Vec<Story>>, usize)> {
+    let tray = cx.try_global::<StoryTray>()?.0.clone();
+    let ix = tray.iter().position(|s| s.user == user)?;
+    Some((tray, ix))
+}
+
 #[derive(Clone)]
 pub struct OpenStory {
     pub stories: std::sync::Arc<Vec<Story>>,
@@ -172,6 +184,7 @@ impl FeedView {
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
                 v.stories = std::sync::Arc::new(stories);
+                cx.set_global(StoryTray(v.stories.clone()));
                 v.stories_loaded = true;
                 // The tray row changes height (placeholder to tray, or to the thin gap when empty).
                 if v.loaded {
@@ -328,6 +341,7 @@ impl FeedView {
                     v.list.reset(posts.len() + 2);
                     v.posts = posts;
                     v.stories = std::sync::Arc::new(stories);
+                    cx.set_global(StoryTray(v.stories.clone()));
                     v.suggested = suggested;
                     v.list.remeasure();
                 }
@@ -688,7 +702,8 @@ impl FeedView {
                             cx.notify();
                         }))
                     })
-                    .child(caption_text),
+                    // Full captions are selectable; a clipped one is a click target ("more").
+                    .child(if clip.is_some() { caption_text.into_any_element() } else { crate::widgets::selectable(ElementId::NamedInteger("caption-text".into(), p.id), caption.clone(), u.username.len(), t.text, Type::Body, cx) }),
             )
             .when(p.id % 5 == 2, |d| d.child(semi(Type::Caption, t.text_secondary).mt_1().child("See translation")))
             .into_any_element()
@@ -954,6 +969,8 @@ impl Render for FeedView {
                 d.child(
                     div()
                         .id("feed-top")
+                        // Over the posts: without this the click also lands on the photo below it.
+                        .occlude()
                         .absolute()
                         .top(px(16. - 8. * (1. - top_p)))
                         .left(px(col_mid - 20.))

@@ -560,6 +560,11 @@ fn emoji_words(text: &str, bold: usize, color: gpui_kit::Hsla, size: f32, line: 
                 flush(&mut cur, cur_bold, &mut items);
                 items.push(crate::emoji_picker::emoji_image(c, size * 1.25, cx));
             }
+            // Bios and captions keep their line breaks: a full-width zero-height item forces the wrap.
+            '\n' => {
+                flush(&mut cur, cur_bold, &mut items);
+                items.push(div().w_full().into_any_element());
+            }
             // Break after spaces so long lines wrap at words.
             ' ' => {
                 cur.push(' ');
@@ -641,30 +646,43 @@ impl Sheet {
             }
             SheetKind::Options(_) => None,
             SheetKind::Share(_) => Some(cx.spawn(async move |this, cx| {
-                // Every chat, not just the first page (Instagram's sheet lists them all); capped for huge inboxes.
-                let (threads, err) = cx
-                    .background_spawn(async move {
-                        net::health::track(|| {
-                            let (mut all, mut next) = data.threads_page();
-                            while let Some(c) = next.filter(|_| all.len() < 300) {
-                                let (more, n) = data.more_threads(&c);
-                                if more.is_empty() {
-                                    break;
-                                }
-                                all.extend(more);
-                                next = n;
-                            }
-                            all
-                        })
+                // First page at once, then the rest appended in the background. Instagram's pages overlap,
+                // so dedupe by chat and stop once a page brings nothing new.
+                let d = data.clone();
+                let ((first, mut next), err) = cx.background_spawn(async move { net::health::track(|| d.threads_page()) }).await;
+                let ok = this
+                    .update(cx, |s, cx| {
+                        crate::data::refresh_users(cx);
+                        s.error = err.filter(|_| first.is_empty());
+                        s.share_threads = Some(first);
+                        cx.notify();
                     })
-                    .await;
-                this.update(cx, |s, cx| {
-                    crate::data::refresh_users(cx);
-                    s.error = err.filter(|_| threads.is_empty());
-                    s.share_threads = Some(threads);
-                    cx.notify();
-                })
-                .ok();
+                    .is_ok();
+                let mut pages = 0;
+                while ok && pages < 10 {
+                    let Some(c) = next.take() else { break };
+                    pages += 1;
+                    let d = data.clone();
+                    let (more, n) = cx.background_spawn(async move { d.more_threads(&c) }).await;
+                    let added = this
+                        .update(cx, |s, cx| {
+                            crate::data::refresh_users(cx);
+                            let list = s.share_threads.get_or_insert_with(Vec::new);
+                            let before = list.len();
+                            for t in more {
+                                if !list.iter().any(|o| o.id == t.id) {
+                                    list.push(t);
+                                }
+                            }
+                            cx.notify();
+                            list.len() > before
+                        })
+                        .unwrap_or(false);
+                    if !added {
+                        break;
+                    }
+                    next = n;
+                }
             })),
         }
     }
@@ -826,7 +844,8 @@ impl Sheet {
     }
 
     fn send_share(&mut self, post: &mock::Post, cx: &mut Context<Self>) {
-        let threads: Vec<mock::Thread> = self.share_threads.iter().flatten().filter(|t| self.share_pick.contains(&t.id)).cloned().collect();
+        // One send per picked chat, even if the list ever holds a chat twice (pages overlap).
+        let threads: Vec<mock::Thread> = self.share_pick.iter().filter_map(|id| self.share_threads.iter().flatten().find(|t| t.id == *id)).cloned().collect();
         let (data, post) = (cx.global::<crate::data::Data>().0.clone(), post.clone());
         let note = self.share_inputs.as_ref().map(|(_, n)| n.read(cx).value().trim().to_string()).unwrap_or_default();
         self.close(cx);

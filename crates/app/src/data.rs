@@ -31,6 +31,21 @@ pub trait DataSource: Send + Sync + 'static {
     fn is_live(&self) -> bool {
         false
     }
+    /// Post your note (replacing the current one) / delete it.
+    fn post_note(&self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn delete_note(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// People asking to follow you.
+    fn follow_requests(&self) -> Vec<u64> {
+        Vec::new()
+    }
+    /// Confirm or delete a follow request.
+    fn answer_follow_request(&self, _user: u64, _approve: bool) -> Result<(), String> {
+        Ok(())
+    }
     /// Notifications, newest first. Mock mode builds its own in the panel.
     fn activity(&self) -> Vec<ActivityItem> {
         Vec::new()

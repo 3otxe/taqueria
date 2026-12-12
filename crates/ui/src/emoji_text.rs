@@ -122,7 +122,12 @@ impl Element for EmojiText {
             .iter()
             .filter_map(|(ix, ch)| {
                 let pos = layout.position_for_index(*ix)?;
-                let img = images.get(*ch)?.clone();
+                let Some(img) = images.get(*ch).cloned() else {
+                    if let Some(request) = crate::assets::EMOJI_REQUEST.get() {
+                        request(*ch);
+                    }
+                    return None;
+                };
                 let origin = point(pos.x + (em - side) / 2., pos.y + (line_height - side) / 2.);
                 Some((Bounds::new(origin, size(side, side)), img))
             })

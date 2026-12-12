@@ -60,6 +60,8 @@ pub struct Thread {
     pub unread_count: u32,
     /// The other person's note (inbox notes tray).
     pub note: Option<String>,
+    /// A group's custom photo (image seed), if it has one.
+    pub icon: Option<u64>,
     /// A music note's 30 s preview.
     pub note_audio: Option<String>,
     /// Pinned to the top of the chat list.
@@ -188,6 +190,7 @@ pub fn threads() -> Vec<Thread> {
                 note: (id < 40 && x.chance(0.3)).then(|| sentence(&mut x, 1, 5)),
                 note_audio: None,
                 pinned: false,
+                icon: None,
             }
         })
         .collect()

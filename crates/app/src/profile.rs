@@ -638,35 +638,33 @@ impl RenderOnce for Profile {
                 .child(big_button("profile-message", "Message", false).on_click(move |_, _, cx| message(me, cx)))
         };
 
+        // Instagram's "<name> wants to follow you" bar over a requester's profile.
+        let request = (!own && crate::panels::wants_to_follow(cx, me)).then(|| {
+            div()
+                .w_full()
+                .mb(px(24.))
+                .pb(px(16.))
+                .border_b_1()
+                .border_color(t.border_subtle)
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_3()
+                .child(div().flex().flex_row().items_center().gap_2().type_style(Type::Body).text_color(t.text).child(icon("user", 18., t.text)).child(format!("{} wants to follow you", u.username)))
+                .child(crate::panels::request_buttons(me, cx))
+        });
         let header = div()
             .w(px(HEADER_W.min(grid_w)))
             .flex()
             .flex_col()
+            .children(request)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(48.))
-                    .child(
-                        // Room above the avatar for your own "Note..." bubble.
-                        div().relative().flex_shrink_0().pt(px(24.)).child(avatar).when(own, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .left(px(12.))
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(14.))
-                                    .bg(t.surface3)
-                                    .shadow(t.e2())
-                                    .type_style(Type::Caption)
-                                    .text_color(t.text_tertiary)
-                                    .child("Note..."),
-                            )
-                        }),
-                    )
+                    .child(div().flex_shrink_0().child(avatar))
                     .child(
                         div()
                             .flex_1()
@@ -701,7 +699,7 @@ impl RenderOnce for Profile {
                                     .flex_col()
                                     .type_style(Type::Body)
                                     .when(u.name != u.username, |d| d.child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(u.name.clone())))
-                                    .when(!bio.is_empty(), |d| d.child(div().text_color(t.text).child(ui::emoji_text(bio_text))))
+                                    .when(!bio.is_empty(), |d| d.child(crate::widgets::selectable(ElementId::NamedInteger("profile-bio".into(), self.user), bio_text, 0, t.text, Type::Body, cx)))
                                     .when(long_bio && !bio_open, |d| {
                                         d.child(
                                             div()
