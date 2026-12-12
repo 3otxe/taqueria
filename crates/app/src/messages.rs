@@ -241,6 +241,11 @@ impl MessagesView {
         self.threads.iter().flatten().take(n).map(|t| t.user).collect()
     }
 
+    /// The chat open in the pane, if any.
+    pub fn open_thread_id(&self) -> Option<u64> {
+        self.pane.as_ref().map(|p| p.thread.id)
+    }
+
     pub fn unread_threads(&self) -> u32 {
         self.threads.iter().flatten().filter(|t| t.unread).count() as u32
     }
@@ -781,6 +786,8 @@ impl MessagesView {
         let (tag, reply) = match a {
             net::toast::Action::Open { tag } => (tag, None),
             net::toast::Action::Reply { tag, text } => (tag, Some(text)),
+            // Call toasts come from `crate::call`'s own notifier.
+            net::toast::Action::Call { .. } => return,
         };
         let Some(thread) = tag.parse::<u64>().ok().and_then(|id| self.threads.iter().flatten().find(|t| t.id == id).cloned()) else { return };
         let Some(text) = reply else {
@@ -2657,6 +2664,32 @@ impl MessagesView {
                         .child(div().type_style(Type::Caption).text_color(t.text_secondary).child("Open it in the Instagram app on your phone.")),
                 )
                 .into_any_element(),
+            // Call-log row as Instagram's card: "Audio call started · 2:24 PM", round icon on the left.
+            MessageBody::Call { video, ended, missed } => {
+                let kind = if *video { "Video call" } else { "Audio call" };
+                let title = if *missed { format!("Missed {}", kind.to_lowercase()) } else { format!("{kind} {}", if *ended { "ended" } else { "started" }) };
+                div()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded_tl(tl)
+                    .rounded_tr(tr)
+                    .rounded_bl(bl)
+                    .rounded_br(br)
+                    .bg(t.surface2)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(div().size(px(36.)).rounded(radius::FULL).bg(t.surface4).flex().items_center().justify_center().child(ui::icon(if *video { "video" } else { "phone" }, 18., if *missed { t.danger } else { t.text })))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(div().type_style(Type::BodyStrong).text_color(if *missed { t.danger } else { t.text }).child(title))
+                            .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(mock::time_break_label(m.sent_at))),
+                    )
+                    .into_any_element()
+            }
             MessageBody::Share { seed, aspect, title, text, avatar, reel, media_id } => {
                 let w = 220f32;
                 let h = (w / aspect.ratio()).clamp(120., 390.);
@@ -3151,6 +3184,10 @@ impl MessagesView {
                     .child(div().type_style(Type::Headline).text_color(t.text).truncate().child(thread_name(cx, &p.thread)))
                     .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(subtitle)),
             )
+            .when(crate::data::is_live(cx) && !is_draft(p.thread.id), |d| {
+                let thread = p.thread.clone();
+                d.child(IconButton::new("call-start", "phone").side(24.).color(t.text).tooltip("Start voice call").on_click(move |_, _, cx| crate::call::start(cx, &thread)))
+            })
             .child(IconButton::new("info", "info").side(24.).color(t.text).tooltip("Conversation information").on_click(cx.listener(|this, _, _, cx| {
                 this.details = !this.details;
                 cx.notify();
@@ -3226,7 +3263,9 @@ impl MessagesView {
                 .into_any_element()
         };
         let search = self.search_bar(window, cx);
-        div().size_full().flex().flex_col().child(header).children(search).child(body).into_any_element()
+        let pane_w = ui::zoom::viewport(window).width - crate::shell::SIDEBAR_W - self.inbox_w - if self.details { 300. } else { 0. };
+        let call = crate::call::panel(p.thread.id, pane_w, window, cx);
+        div().size_full().flex().flex_col().child(header).children(call).children(search).child(body).into_any_element()
     }
 
     /// Instagram's inbox header: account name, compose, a search pill, then "Messages · Requests".
@@ -4164,7 +4203,12 @@ impl Render for MessagesView {
             .flex()
             .flex_row()
             .when(self.split_drag.is_some(), |d| d.cursor_col_resize())
+            .when(crate::call::resizing(cx), |d| d.cursor_row_resize())
             .on_mouse_move(cx.listener(move |this, e: &gpui_kit::MouseMoveEvent, _, cx| {
+                // The call panel's height handle drags here too, so the drag survives leaving the panel.
+                if crate::call::resizing(cx) {
+                    crate::call::resize_to(e.position.y.as_f32() / zoom, e.pressed_button == Some(MouseButton::Left), cx);
+                }
                 if let Some((x0, w0)) = this.split_drag {
                     if e.pressed_button != Some(MouseButton::Left) {
                         this.split_drag = None;
@@ -4178,6 +4222,7 @@ impl Render for MessagesView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
+                    crate::call::resize_to(0., false, cx);
                     if this.split_drag.take().is_some() {
                         crate::settings::save_inbox_w(this.inbox_w);
                         cx.notify();

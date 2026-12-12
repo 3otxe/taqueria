@@ -241,6 +241,11 @@ impl InstagramDataSource {
                 let aspect = |w: u32, h: u32| if w > 0 && h > 0 { mock::Aspect::Exact(w as f32 / h as f32) } else { mock::Aspect::Square };
                 let body = match (&m.media, m.audio_ms, &m.text) {
                     _ if m.view_once.is_some() => MessageBody::ViewOnce { replayable: m.view_once == Some(true) },
+                    // "You started a video chat", "Audio call ended", "Missed audio call"…
+                    _ if m.call.is_some() => {
+                        let t = m.call.as_deref().unwrap_or_default().to_lowercase();
+                        MessageBody::Call { video: t.contains("video"), ended: t.contains("ended"), missed: t.contains("missed") }
+                    }
                     _ if m.share.is_some() => {
                         let x = m.share.clone().unwrap_or_default();
                         MessageBody::Share {
@@ -627,6 +632,24 @@ impl DataSource for InstagramDataSource {
                 (Vec::new(), None)
             }
         }
+    }
+
+    fn call_start(&self, thread: &Thread, video: bool) -> Result<(), String> {
+        let (fbid, _) = self.thread_ids(thread.id).ok_or("chat not loaded from Instagram")?;
+        self.client.net().call_start(&fbid, video);
+        Ok(())
+    }
+
+    fn call_cmd(&self, cmd: &str) {
+        self.client.net().call_cmd(cmd);
+    }
+
+    fn call_close(&self) {
+        self.client.net().call_close();
+    }
+
+    fn call_answer(&self, join: bool) {
+        self.client.net().call_answer(join);
     }
 
     fn post_note(&self, text: &str) -> Result<(), String> {

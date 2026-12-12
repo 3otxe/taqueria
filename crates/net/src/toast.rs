@@ -33,10 +33,22 @@ pub enum Action {
     Open { tag: String },
     /// Text typed into the Reply box and sent.
     Reply { tag: String, text: String },
+    /// Join (`true`) or Decline on an incoming-call notification.
+    Call { join: bool },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Plain,
+    Reply,
+    /// Windows' incoming-call toast: stays up, rings in a loop, Join / Decline.
+    Call,
 }
 
 enum Cmd {
-    Show { tag: String, title: String, body: String, reply: bool },
+    Show { tag: String, title: String, body: String, kind: Kind },
+    /// Take a notification down (a ring that ended).
+    Hide { tag: String },
 }
 
 /// Handle to the notification thread. Cheap to clone.
@@ -63,10 +75,24 @@ impl Toasts {
                 };
                 // Activated only fires while the ToastNotification object is alive; keep recent ones.
                 let mut alive: Vec<ToastNotification> = Vec::new();
-                while let Ok(Cmd::Show { tag, title, body, reply }) = rx.recv() {
+                while let Ok(cmd) = rx.recv() {
+                    let (tag, title, body, kind) = match cmd {
+                        Cmd::Show { tag, title, body, kind } => (tag, title, body, kind),
+                        Cmd::Hide { tag } => {
+                            let tag = HSTRING::from(tag.chars().take(64).collect::<String>());
+                            alive.retain(|t| {
+                                let same = t.Tag().is_ok_and(|x| x == tag);
+                                if same {
+                                    let _ = notifier.Hide(t);
+                                }
+                                !same
+                            });
+                            continue;
+                        }
+                    };
                     let shown = (|| -> windows_core::Result<ToastNotification> {
                         let doc = XmlDocument::new()?;
-                        doc.LoadXml(&HSTRING::from(toast_xml(&title, &body, reply)))?;
+                        doc.LoadXml(&HSTRING::from(toast_xml(&title, &body, kind)))?;
                         let toast = ToastNotification::CreateToastNotification(&doc)?;
                         // Same conversation: replace the previous notification instead of stacking.
                         toast.SetTag(&HSTRING::from(tag.chars().take(64).collect::<String>()))?;
@@ -97,12 +123,22 @@ impl Toasts {
 
     /// Show (or replace, per `tag`) a message notification with a Reply box.
     pub fn show(&self, tag: &str, title: &str, body: &str) {
-        let _ = self.tx.send(Cmd::Show { tag: tag.into(), title: title.into(), body: body.into(), reply: true });
+        let _ = self.tx.send(Cmd::Show { tag: tag.into(), title: title.into(), body: body.into(), kind: Kind::Reply });
     }
 
     /// A notification without a Reply box (likes, follows, comments).
     pub fn show_plain(&self, tag: &str, title: &str, body: &str) {
-        let _ = self.tx.send(Cmd::Show { tag: tag.into(), title: title.into(), body: body.into(), reply: false });
+        let _ = self.tx.send(Cmd::Show { tag: tag.into(), title: title.into(), body: body.into(), kind: Kind::Plain });
+    }
+
+    /// Ringing notification for an incoming call (tag "call"); `hide_call` takes it down.
+    pub fn show_call(&self, caller: &str, video: bool) {
+        let body = if video { "Incoming video call" } else { "Incoming audio call" };
+        let _ = self.tx.send(Cmd::Show { tag: "call".into(), title: caller.into(), body: body.into(), kind: Kind::Call });
+    }
+
+    pub fn hide_call(&self) {
+        let _ = self.tx.send(Cmd::Hide { tag: "call".into() });
     }
 }
 
@@ -112,7 +148,11 @@ fn activation(a: &ToastActivatedEventArgs, tag: &str) -> Action {
         Ok(v.cast::<IPropertyValue>()?.GetString()?.to_string())
     })()
     .unwrap_or_default();
-    let is_reply = a.Arguments().map(|s| s == "reply").unwrap_or(false);
+    let args = a.Arguments().map(|s| s.to_string()).unwrap_or_default();
+    if args == "call-join" || args == "call-decline" {
+        return Action::Call { join: args == "call-join" };
+    }
+    let is_reply = args == "reply";
     if is_reply && !reply.trim().is_empty() { Action::Reply { tag: tag.into(), text: reply.trim().into() } } else { Action::Open { tag: tag.into() } }
 }
 
@@ -133,14 +173,23 @@ fn register_aumid() {
 }
 
 /// Toast XML; the sender name and message text come from other people, so they're escaped.
-fn toast_xml(title: &str, body: &str, reply: bool) -> String {
-    let actions = if reply {
-        r#"<actions><input id="reply" type="text" placeHolderContent="Reply…"/><action content="Send" arguments="reply" hint-inputId="reply" activationType="foreground"/></actions>"#
-    } else {
-        ""
+fn toast_xml(title: &str, body: &str, kind: Kind) -> String {
+    let (scenario, actions, audio) = match kind {
+        Kind::Reply => (
+            "",
+            r#"<actions><input id="reply" type="text" placeHolderContent="Reply…"/><action content="Send" arguments="reply" hint-inputId="reply" activationType="foreground"/></actions>"#,
+            r#"<audio src="ms-winsoundevent:Notification.IM"/>"#,
+        ),
+        Kind::Plain => ("", "", r#"<audio src="ms-winsoundevent:Notification.IM"/>"#),
+        // Windows' own call toast and looping ringtone: no ringtone file, nothing kept in memory.
+        Kind::Call => (
+            r#" scenario="incomingCall""#,
+            r#"<actions><action content="Decline" arguments="call-decline" activationType="foreground"/><action content="Join" arguments="call-join" activationType="foreground"/></actions>"#,
+            r#"<audio src="ms-winsoundevent:Notification.Looping.Call" loop="true"/>"#,
+        ),
     };
     format!(
-        r#"<toast launch="open"><visual><binding template="ToastGeneric"><text hint-maxLines="1">{}</text><text>{}</text></binding></visual>{actions}<audio src="ms-winsoundevent:Notification.IM"/></toast>"#,
+        r#"<toast launch="open"{scenario}><visual><binding template="ToastGeneric"><text hint-maxLines="1">{}</text><text>{}</text></binding></visual>{actions}{audio}</toast>"#,
         escape(title),
         escape(body)
     )
@@ -169,8 +218,8 @@ mod tests {
 
     #[test]
     fn xml_escapes_untrusted_text() {
-        assert!(!toast_xml("a", "b", false).contains("<input"));
-        let x = toast_xml("a<b>", "x\"&'</text><action/>\u{1}", true);
+        assert!(!toast_xml("a", "b", Kind::Plain).contains("<input"));
+        let x = toast_xml("a<b>", "x\"&'</text><action/>\u{1}", Kind::Reply);
         assert!(x.contains("a&lt;b&gt;"));
         assert!(x.contains("x&quot;&amp;&apos;&lt;/text&gt;&lt;action/&gt;</text>"));
         assert_eq!(x.matches("<action ").count(), 1);

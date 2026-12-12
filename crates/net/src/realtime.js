@@ -54,4 +54,37 @@
   Hooked.prototype = Native.prototype;
   Object.assign(Hooked, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
   window.WebSocket = Hooked;
+
+  // Incoming calls: Instagram's ring dialog (buttons "Join Call" / "Decline Call", phase-0 capture).
+  // taqueria shows its own ring card and answers through these buttons.
+  const button = (label) => document.querySelector(`[aria-label="${label}"]`);
+  let ringing = false;
+  setInterval(() => {
+    const join = button("Join Call");
+    if (join && !ringing) {
+      ringing = true;
+      const dialog = join.closest('[role="dialog"],[role="alertdialog"]') || join.parentElement;
+      const caller = ((dialog && dialog.innerText) || "").split("\n").map((l) => l.trim()).find((l) => l) || "";
+      // The dialog says what kind of call it is ("…video call…" / "…audio call…").
+      const video = /video/i.test((dialog && dialog.innerText) || "");
+      post({ type: "call", ringing: caller.slice(0, 80), video });
+    } else if (!join && ringing) {
+      ringing = false;
+      post({ type: "call", ringEnded: true });
+    }
+  }, 500);
+  window.__lumenAnswer = (yes) => {
+    const b = button(yes ? "Join Call" : "Decline Call");
+    // The label sits on an <svg>; a bubbling click reaches Instagram's handler on its button.
+    if (b) (b.closest('[role="button"],button') || b).dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  };
+  // Joining opens the call in a new tab: hand its URL to taqueria's hidden call webview instead.
+  const nativeOpen = window.open;
+  window.open = function (url, ...rest) {
+    if (/\/call\//.test(String(url))) {
+      post({ type: "call", open: String(url) });
+      return window;
+    }
+    return nativeOpen.call(window, url, ...rest);
+  };
 })();

@@ -19,8 +19,9 @@ const BUCKET: u32 = 32;
 const BUDGET_BYTES: usize = 32 * 1024 * 1024;
 /// At most this many generations in flight; extra requests wait for the next frame's ask.
 const MAX_IN_FLIGHT: usize = 6;
-/// Encoded (JPEG/WebP) bytes kept in memory in front of the disk cache: several hundred photos.
-const BLOB_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+/// Encoded (JPEG/WebP) bytes kept in memory in front of the disk cache (fast to re-read). Part of
+/// the 250 MB whole-app budget.
+const BLOB_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 /// The disk cache is trimmed back to 3/4 of this, oldest use first, when the app starts.
 const DISK_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 

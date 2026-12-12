@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
+mod call;
 mod ctxmenu;
 mod data;
 mod edit_profile;
@@ -64,6 +65,9 @@ fn start_live() -> live::InstagramDataSource {
     let net = net::Net::start(settings::profile_dir(net::Net::default_profile_dir(), &settings::account()), |event| {
         if event == net::Event::Realtime {
             return net::watch::poke_all();
+        }
+        if let net::Event::Call(e) = event {
+            return crate::call::push(e);
         }
         eprintln!("[net] {event:?}");
         if let net::Event::LoggedIn { .. } = event {
@@ -189,6 +193,7 @@ fn main() {
         images::init(cx);
         media::init(cx);
         emoji_picker::init(cx);
+        call::init(cx);
         // gpui-base read Windows "Animation effects" into App::reduce_motion during init.
         motion::set_reduced_motion(cx.reduce_motion());
 

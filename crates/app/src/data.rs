@@ -31,6 +31,16 @@ pub trait DataSource: Send + Sync + 'static {
     fn is_live(&self) -> bool {
         false
     }
+    /// Calls (live only; mock mode has none). Start rings the other side.
+    fn call_start(&self, _thread: &Thread, _video: bool) -> Result<(), String> {
+        Err("Calls need your Instagram account".into())
+    }
+    /// "mute", "unmute", "deafen", "undeafen" or "end".
+    fn call_cmd(&self, _cmd: &str) {}
+    /// Close the call page once the call is over (frees its memory).
+    fn call_close(&self) {}
+    /// Join or decline the incoming call.
+    fn call_answer(&self, _join: bool) {}
     /// Post your note (replacing the current one) / delete it.
     fn post_note(&self, _text: &str) -> Result<(), String> {
         Ok(())

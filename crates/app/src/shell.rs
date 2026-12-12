@@ -1659,6 +1659,13 @@ impl Render for AppView {
             .children(self.accounts_dialog(window, cx).map(|el| trapped("accounts", el, window, cx)))
             .when_some(self.palette.clone(), |d, p| d.child(trapped("palette", p, window, cx)))
             .children(self.shortcuts_dialog(cx).map(|el| trapped("shortcuts", el, window, cx)))
+            // A call stays reachable everywhere: the strip unless its chat's panel is on screen.
+            .children({
+                let call_thread = cx.try_global::<crate::call::Call>().and_then(|c| c.thread);
+                let panel_shown = self.section == Section::Messages && call_thread.is_some() && self.messages.read(cx).open_thread_id() == call_thread;
+                (!panel_shown).then(|| crate::call::strip(window, cx)).flatten().map(|s| div().absolute().bottom(px(16.)).left(px(SIDEBAR_W + 16.)).child(s))
+            })
+            .children(crate::call::ring_card(window, cx))
             .child(self.ctx_menu.clone())
     }
 }

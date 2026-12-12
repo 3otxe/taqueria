@@ -13,10 +13,26 @@ use windows::{
     core::{Interface, PCWSTR, PWSTR, w},
 };
 
-use crate::{Command, Event, Response, fetch_script};
+use crate::{CallEvent, Command, Event, Response, fetch_script};
 
 pub const BRIDGE_JS: &str = include_str!("bridge.js");
 const REALTIME_JS: &str = include_str!("realtime.js");
+/// Calls research probe, added to both webviews only when `LUMEN_CALL_PROBE=1`.
+const PROBE_JS: &str = include_str!("call_probe.js");
+/// Drives Instagram's call page in the hidden call webview.
+const CALL_JS: &str = include_str!("call.js");
+
+fn probe_on() -> bool {
+    std::env::var("LUMEN_CALL_PROBE").is_ok_and(|v| v == "1")
+}
+
+/// Adds the probe script to `wv` (no-op unless probing).
+unsafe fn add_probe(wv: &ICoreWebView2) {
+    if probe_on() {
+        let js = CoTaskMemPWSTR::from(PROBE_JS);
+        let _ = unsafe { wv.AddScriptToExecuteOnDocumentCreated(*js.as_ref().as_pcwstr(), &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())))) };
+    }
+}
 /// Instagram's own web app runs here, hidden, only so its chat socket pushes "new activity" to Lumen.
 const REALTIME_URL: &str = "https://www.instagram.com/direct/inbox/";
 const IDLE_URL: &str = "https://www.instagram.com/robots.txt";
@@ -26,7 +42,7 @@ const LOGIN_SIZE: (i32, i32) = (460, 720);
 /// GPU work and the network service run inside the browser process, one renderer, no Translate.
 /// SmartScreen stays on: the login window is a real page and keeps Edge's phishing protection.
 /// The realtime page is never on screen: keep its timers (socket keepalives) from being throttled.
-const BROWSER_ARGS: &str = "--disable-gpu --disable-gpu-compositing --in-process-gpu --renderer-process-limit=1 --enable-features=NetworkServiceInProcess2 --disable-features=msEdgeTranslate,IntensiveWakeUpThrottling --disable-background-timer-throttling --disable-renderer-backgrounding";
+const BROWSER_ARGS: &str = "--disable-gpu --disable-gpu-compositing --in-process-gpu --renderer-process-limit=1 --enable-features=NetworkServiceInProcess2 --disable-features=msEdgeTranslate,IntensiveWakeUpThrottling,BackgroundVideoTrackOptimization,BackgroundVideoPauseOptimization --disable-background-timer-throttling --disable-renderer-backgrounding --autoplay-policy=no-user-gesture-required";
 
 type Reply = Sender<Result<Response, String>>;
 type OnEvent = Box<dyn Fn(Event) + Send>;
@@ -37,6 +53,8 @@ struct Host {
     /// The hidden realtime page (its own never-shown window, so it can't cover the login window).
     realtime: Option<ICoreWebView2Controller>,
     realtime_started: bool,
+    /// Instagram's call page while a call is up (hidden, lean; closed on hang-up) and its window.
+    call: Option<(ICoreWebView2Controller, HWND)>,
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
     on_event: OnEvent,
@@ -149,6 +167,7 @@ fn create(profile_dir: &std::path::Path) -> Result<Host, String> {
             Box::new(|code, _id| code),
         )
         .map_err(|e| format!("bridge script: {e:?}"))?;
+        add_probe(&webview);
 
         let mut token = 0;
         webview
@@ -198,6 +217,7 @@ fn create(profile_dir: &std::path::Path) -> Result<Host, String> {
             env: env_keep,
             realtime: None,
             realtime_started: false,
+            call: None,
             controller,
             webview,
             on_event: Box::new(|_| {}),
@@ -292,8 +312,51 @@ fn handle(cmd: Command) -> bool {
             }
         }
         Command::ShowLogin => show_login(h),
+        Command::CallOpen { url, start } => open_call(h, url, start),
+        Command::CallCmd(cmd) => {
+            if let Some((c, _)) = &h.call {
+                run_js(c, &format!("window.__lumenCall&&window.__lumenCall.cmd({})", serde_json::Value::from(cmd)));
+            }
+        }
+        Command::CallClose => close_call(h),
+        Command::CallAnswer(join) => {
+            if let Some(c) = &h.realtime {
+                run_js(c, &format!("window.__lumenAnswer&&window.__lumenAnswer({join})"));
+            }
+        }
+        Command::DebugOpen(url) => {
+            h.ready = false;
+            // LUMEN_PROBE_LEAN=1: hidden, low memory target, no images/fonts/CSS (what a call webview would use).
+            let lean = std::env::var("LUMEN_PROBE_LEAN").is_ok_and(|v| v == "1");
+            slim(h, lean);
+            unsafe {
+                if lean {
+                    for ctx in [COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET] {
+                        let _ = h.webview.AddWebResourceRequestedFilter(w!("*"), ctx);
+                    }
+                    let env = h.env.clone();
+                    let mut blk = 0;
+                    let _ = h.webview.add_WebResourceRequested(
+                        &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                            if let (Some(a), Ok(r)) = (args, env.CreateWebResourceResponse(None::<&IStream>, 403, w!("Blocked"), w!(""))) {
+                                let _ = a.SetResponse(&r);
+                            }
+                            Ok(())
+                        })),
+                        &mut blk,
+                    );
+                } else {
+                    let _ = SetWindowPos(h.hwnd, None, 80, 80, 1100, 800, SWP_NOZORDER);
+                    let _ = ShowWindow(h.hwnd, SW_SHOWNORMAL);
+                    let _ = h.controller.SetIsVisible(true);
+                }
+            }
+            fit(h);
+            navigate(h, &url);
+        }
         Command::Shutdown => {
             fail_all(h, "shutting down");
+            close_call(h);
             unsafe {
                 if let Some(rt) = h.realtime.take() {
                     let _ = rt.Close();
@@ -332,6 +395,7 @@ fn on_message(json: &str) {
     let Ok(msg) = serde_json::from_str::<serde_json::Value>(json) else { return };
     let user = msg["user"].as_str().map(str::to_owned);
     with_host(|h| match msg["type"].as_str() {
+        Some("probe") => (h.on_event)(Event::Probe(msg["text"].as_str().unwrap_or_default().to_owned())),
         Some("ready") if !h.logging_in => {
             h.ready = true;
             slim(h, true);
@@ -355,6 +419,153 @@ fn on_message(json: &str) {
 
 /// Open the hidden realtime page once a session exists. Non-blocking: the controller arrives later
 /// on this thread's message loop (a blocking wait here would drop bridge replies meanwhile).
+/// A `{type:"call", …}` message from call.js or realtime.js.
+fn call_event(v: &serde_json::Value) -> Option<CallEvent> {
+    if let Some(caller) = v["ringing"].as_str() {
+        return Some(CallEvent::Ringing { caller: caller.to_owned(), video: v["video"].as_bool() == Some(true) });
+    }
+    // Frame-rate diagnostics from call.js (per second: frames from the track, frames sent, ms per JPEG).
+    if v["fps"].is_object() {
+        let f = &v["fps"];
+        eprintln!("[call] page fps  me got {} sent {} ({} ms, {})  them got {} sent {} ({} ms, {})", f["me"]["got"], f["me"]["sent"], f["me"]["ms"], f["me"]["size"], f["them"]["got"], f["them"]["sent"], f["them"]["ms"], f["them"]["size"]);
+        return None;
+    }
+    if v["ringEnded"].as_bool() == Some(true) {
+        return Some(CallEvent::RingEnded);
+    }
+    if let Some(s) = v["state"].as_str() {
+        return Some(CallEvent::State(s.to_owned()));
+    }
+    if let Some(m) = v["muted"].as_bool() {
+        return Some(CallEvent::Muted(m));
+    }
+    if let Some(f) = v["frame"].as_str() {
+        return crate::base64_decode(f).map(|jpeg| CallEvent::Frame { me: v["me"].as_bool() == Some(true), jpeg });
+    }
+    if let Some(on) = v["video"].as_bool() {
+        return Some(CallEvent::Video(on));
+    }
+    let c = &v["camera"];
+    if c.is_object() {
+        return Some(CallEvent::Camera { available: c["available"].as_bool() == Some(true), on: c["on"].as_bool() == Some(true) });
+    }
+    let s = &v["speaking"];
+    s.is_object().then(|| CallEvent::Speaking { me: s["me"].as_bool() == Some(true), them: s["them"].as_bool() == Some(true) })
+}
+
+fn run_js(c: &ICoreWebView2Controller, js: &str) {
+    let js = CoTaskMemPWSTR::from(js);
+    unsafe {
+        if let Ok(wv) = c.CoreWebView2() {
+            let _ = wv.ExecuteScript(*js.as_ref().as_pcwstr(), &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))));
+        }
+    }
+}
+
+/// Instagram's call page in its own never-shown window: hidden, lean (no images/fonts/CSS, low
+/// memory target), mic and camera allowed for instagram.com only. One call at a time.
+fn open_call(h: &mut Host, url: String, start: bool) {
+    close_call(h);
+    let hwnd = match unsafe { create_window() } {
+        Ok(w) => w,
+        Err(e) => return eprintln!("[net] call window: {e}"),
+    };
+    let env = h.env.clone();
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |code, controller| {
+        let Some(c) = controller.filter(|_| code.is_ok()) else {
+            eprintln!("[net] call: no controller ({code:?})");
+            return Ok(());
+        };
+        if let Err(e) = unsafe { setup_call(&c, &env, &url, start) } {
+            eprintln!("[net] call: {e}");
+        }
+        with_host(|h| h.call = Some((c, hwnd)));
+        Ok(())
+    }));
+    if let Err(e) = unsafe { h.env.CreateCoreWebView2Controller(hwnd, &handler) } {
+        eprintln!("[net] call: {e}");
+    }
+}
+
+fn close_call(h: &mut Host) {
+    if let Some((c, hwnd)) = h.call.take() {
+        unsafe {
+            let _ = c.Close();
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}
+
+unsafe fn setup_call(c: &ICoreWebView2Controller, env: &ICoreWebView2Environment, url: &str, start: bool) -> windows::core::Result<()> {
+    unsafe {
+        c.SetIsVisible(false)?;
+        let wv = c.CoreWebView2()?;
+        if let Ok(w19) = wv.cast::<ICoreWebView2_19>() {
+            let _ = w19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+        }
+        // Never painted: refuse what only matters on screen (phase 0: 247 MB → 119 MB). Media is WebRTC, not affected.
+        for ctx in [COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET] {
+            wv.AddWebResourceRequestedFilter(w!("*"), ctx)?;
+        }
+        let env = env.clone();
+        let mut token = 0;
+        wv.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                if let (Some(a), Ok(r)) = (args, env.CreateWebResourceResponse(None::<&IStream>, 403, w!("Blocked"), w!(""))) {
+                    let _ = a.SetResponse(&r);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        wv.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(|_, args| {
+                let Some(a) = args else { return Ok(()) };
+                let mut uri = PWSTR::null();
+                let _ = a.Uri(&mut uri);
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                let _ = a.PermissionKind(&mut kind);
+                let ours = CoTaskMemPWSTR::from(uri).to_string().starts_with("https://www.instagram.com/");
+                let media = kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA;
+                let _ = a.SetState(if ours && media { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DENY });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        wv.add_WebMessageReceived(
+            &WebMessageReceivedEventHandler::create(Box::new(|_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut raw = PWSTR::null();
+                if args.WebMessageAsJson(&mut raw).is_ok() {
+                    let v: serde_json::Value = serde_json::from_str(&CoTaskMemPWSTR::from(raw).to_string()).unwrap_or_default();
+                    if v["type"] == "call"
+                        && let Some(e) = call_event(&v)
+                    {
+                        with_host(|h| (h.on_event)(Event::Call(e)));
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        // First load only rings; a reload of the same call page must not ring again.
+        let flag = if start { "if(!sessionStorage.getItem('lumen-started')){sessionStorage.setItem('lumen-started','1');window.__lumenStart=true}" } else { "" };
+        let script = format!("{flag}\n{CALL_JS}");
+        let nav = wv.clone();
+        let url = url.to_owned();
+        let js = CoTaskMemPWSTR::from(script.as_str());
+        wv.AddScriptToExecuteOnDocumentCreated(
+            *js.as_ref().as_pcwstr(),
+            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, _| {
+                let url = CoTaskMemPWSTR::from(url.as_str());
+                let _ = nav.Navigate(*url.as_ref().as_pcwstr());
+                Ok(())
+            })),
+        )?;
+        Ok(())
+    }
+}
+
 fn start_realtime(h: &mut Host) {
     if std::mem::replace(&mut h.realtime_started, true) {
         return;
@@ -430,6 +641,21 @@ unsafe fn setup_realtime(c: &ICoreWebView2Controller, env: &ICoreWebView2Environ
                     let kind = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["type"].as_str().map(str::to_owned));
                     match kind.as_deref() {
                         Some("rt") => with_host(|h| (h.on_event)(Event::Realtime)),
+                        Some("call") => {
+                            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+                            eprintln!("[net] call from inbox page: {}", if v["ringing"].is_string() { "ringing" } else if v["ringEnded"].is_boolean() { "ring ended" } else { "open" });
+                            // Joining from the ring dialog: open its call page in our hidden call webview.
+                            if let Some(url) = v["open"].as_str().filter(|u| u.starts_with("https://www.instagram.com/call/")) {
+                                let url = url.to_owned();
+                                with_host(|h| open_call(h, url, true));
+                            } else if let Some(e) = call_event(&v) {
+                                with_host(|h| (h.on_event)(Event::Call(e)));
+                            }
+                        }
+                        Some("probe") => {
+                            let text = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["text"].as_str().map(str::to_owned)).unwrap_or_default();
+                            with_host(|h| (h.on_event)(Event::Probe(format!("[inbox] {text}"))));
+                        }
                         Some("rt-open") => {
                             eprintln!("[net] realtime socket open");
                             crate::watch::set_socket(true);
@@ -445,6 +671,7 @@ unsafe fn setup_realtime(c: &ICoreWebView2Controller, env: &ICoreWebView2Environ
             })),
             &mut token,
         )?;
+        add_probe(&wv);
         // Navigate once the hook is registered, so it's in place before Instagram's code runs.
         let nav = wv.clone();
         let js = CoTaskMemPWSTR::from(REALTIME_JS);

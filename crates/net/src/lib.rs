@@ -71,11 +71,74 @@ pub enum Event {
     Failed(String),
     /// Instagram's chat socket (in the hidden realtime page) just carried something: check DMs now.
     Realtime,
+    /// A line from the calls probe (`LUMEN_CALL_PROBE=1` only; see `call_probe.js`).
+    Probe(String),
+    /// Something happened in a call (see `CallEvent`).
+    Call(CallEvent),
+}
+
+/// Calls run Instagram's own call page in a hidden webview.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallEvent {
+    /// Someone is calling you (Instagram's ring dialog appeared); `caller` is its text.
+    Ringing { caller: String, video: bool },
+    /// The ring dialog went away (answered elsewhere, declined, or the caller hung up).
+    RingEnded,
+    /// The call page's phase: "precall", "connecting", "connected", "reconnecting", "failed", "ended".
+    State(String),
+    /// Your microphone is muted on Instagram's side.
+    Muted(bool),
+    /// Voice activity, about 4 times a second while it changes.
+    Speaking { me: bool, them: bool },
+    /// Your camera: whether Instagram lets you turn it on in this call, and whether it's on.
+    Camera { available: bool, on: bool },
+    /// The other person's video appeared (`true`) or stopped.
+    Video(bool),
+    /// A JPEG video frame, small: theirs (`me: false`, ≤480 px) or your self view (≤200 px).
+    Frame { me: bool, jpeg: Vec<u8> },
+}
+
+/// Standard base64 (call frames come from the page as base64 JPEG). `None` on bad input.
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let s = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    for chunk in s.chunks(4) {
+        let v: Vec<u8> = chunk.iter().map(|&c| val(c)).collect::<Option<_>>()?;
+        let n = v.iter().enumerate().fold(0u32, |n, (i, &x)| n | (x as u32) << (18 - 6 * i));
+        out.extend_from_slice(&n.to_be_bytes()[1..v.len()]);
+    }
+    Some(out)
+}
+
+#[test]
+fn base64_round_trip() {
+    assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
+    assert_eq!(base64_decode("aGk="), Some(b"hi".to_vec()));
+    assert_eq!(base64_decode("YWJj"), Some(b"abc".to_vec()));
+    assert_eq!(base64_decode("a$=="), None);
 }
 
 pub(crate) enum Command {
     Request { method: Method, path: String, body: Option<String>, headers: Vec<(String, String)>, reply: Sender<Result<Response, String>> },
     ShowLogin,
+    /// Probe only: show the window on `url` (the bridge page is gone until restart).
+    DebugOpen(String),
+    /// Open Instagram's call page (hidden, lean) on `url`; `start`: press its Start/Join button.
+    CallOpen { url: String, start: bool },
+    /// Run `window.__lumenCall.cmd(<cmd>)` in the call page.
+    CallCmd(String),
+    /// Close the call webview (after the call ended).
+    CallClose,
+    /// Answer (`true`) or decline the ring dialog on the realtime page.
+    CallAnswer(bool),
     Shutdown,
 }
 
@@ -127,6 +190,36 @@ impl Net {
     /// Show Instagram's own login page in a small window; it hides itself once a session exists.
     pub fn show_login(&self) {
         self.send(Command::ShowLogin);
+    }
+
+    /// Call the chat whose fbid (`InboxThread::id`) is `thread_fbid`. Rings the other side.
+    pub fn call_start(&self, thread_fbid: &str, video: bool) {
+        if thread_fbid.bytes().all(|b| b.is_ascii_digit()) && !thread_fbid.is_empty() {
+            let url = format!("https://www.instagram.com/call/?has_video={video}&ig_thread_id={thread_fbid}");
+            self.send(Command::CallOpen { url, start: true });
+        }
+    }
+
+    /// "mute", "unmute", "deafen", "undeafen", "camera-on", "camera-off" or "end".
+    pub fn call_cmd(&self, cmd: &str) {
+        if matches!(cmd, "mute" | "unmute" | "deafen" | "undeafen" | "end" | "camera-on" | "camera-off") {
+            self.send(Command::CallCmd(cmd.to_owned()));
+        }
+    }
+
+    pub fn call_close(&self) {
+        self.send(Command::CallClose);
+    }
+
+    /// Join (`true`) or decline the incoming call.
+    pub fn call_answer(&self, join: bool) {
+        self.send(Command::CallAnswer(join));
+    }
+
+    /// Development probe: show the webview window on `url`. Breaks API requests until restart.
+    #[doc(hidden)]
+    pub fn debug_open(&self, url: &str) {
+        self.send(Command::DebugOpen(url.to_owned()));
     }
 
     pub fn shutdown(&self) {

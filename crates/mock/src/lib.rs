@@ -85,6 +85,8 @@ pub enum MessageBody {
     Share { seed: Option<u64>, aspect: Aspect, title: String, text: String, avatar: Option<u64>, reel: bool, media_id: String },
     /// View-once (or view-twice) photo or video; Instagram web can't open these.
     ViewOnce { replayable: bool },
+    /// A call-log row: audio or video, started or ended, or missed.
+    Call { video: bool, ended: bool, missed: bool },
 }
 
 #[derive(Clone, Debug)]

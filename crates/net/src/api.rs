@@ -251,6 +251,8 @@ pub struct DirectMessage {
     pub reply: Option<(String, String, String)>,
     /// "Reacted ❤ to your message" log entries; Instagram doesn't show them as bubbles.
     pub log: bool,
+    /// A call-log row (`IG_VIDEO_CALL_XMAT`): Instagram's own wording, e.g. "Audio call ended".
+    pub call: Option<String>,
 }
 
 /// A GIF or sticker search result.
@@ -612,7 +614,7 @@ impl Client {
     pub fn inbox_raw_after(&self, after: Option<&str>) -> Result<Value, String> {
         let t = self.tokens()?;
         if let Some((mailbox, cursor)) = after.and_then(|a| a.split_once('|')) {
-            let mut vars = json!({ "id": mailbox, "cursor": cursor, "count": 20, "folder": null, "newer_than_timestamp_ms": null });
+            let mut vars = json!({ "id": mailbox, "cursor": cursor, "count": 20, "folder": "INBOX", "newer_than_timestamp_ms": null });
             inbox_flags(&mut vars, &t);
             vars.as_object_mut().map(|o| o.remove("__relay_internal__pv__IGDIsProfessionalAccountGKrelayprovider"));
             return self.call(INBOX_PAGE, &vars);
@@ -1588,7 +1590,10 @@ pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
         .collect();
     // Older pages are fetched on the mailbox node, so the cursor carries its id.
     let mailbox = s(&root["id"]);
-    Page { items, next_cursor: cursor(conn).map(|c| if mailbox.is_empty() { c } else { format!("{mailbox}|{c}") }) }
+    // The first page says `has_next_page: false` even when older chats exist; its `end_cursor` still
+    // pages on. Callers stop when a page brings nothing new.
+    let next = conn["page_info"]["end_cursor"].as_str().filter(|c| !c.is_empty()).map(str::to_owned);
+    Page { items, next_cursor: next.map(|c| if mailbox.is_empty() { c } else { format!("{mailbox}|{c}") }) }
 }
 
 /// Each inbox thread's `thread_id` (what mark-as-read takes), keyed by `InboxThread::id`.
@@ -1790,6 +1795,7 @@ fn direct_message(n: &Value) -> Option<DirectMessage> {
             (s(&r["sender_fbid"]), s(&r["sender"]["name"]), text.to_owned())
         }),
         log: c["is_reaction_action_log"].as_bool().unwrap_or(false) || s(&n["content_type"]).ends_with("_LOG_XMAT"),
+        call: (s(&n["content_type"]) == "IG_VIDEO_CALL_XMAT").then(|| c["text_fragments"].as_array().into_iter().flatten().filter_map(|f| f["plaintext"].as_str()).collect::<String>()),
     })
 }
 

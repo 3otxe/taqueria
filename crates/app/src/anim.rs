@@ -12,7 +12,7 @@ use gpui_kit::{App, Global, RenderImage};
 const MAX_FRAMES: usize = 150;
 const IN_FLIGHT: usize = 2;
 /// Decoded animations kept (RGBA bytes, all frames); the least recently used go past this.
-const BUDGET_BYTES: usize = 192 * 1024 * 1024;
+const BUDGET_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Default)]
 struct Anims {
