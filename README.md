@@ -199,4 +199,4 @@ It doesn't host or store anyone's content. It shows what your own account can al
 
 ## License
 
-All rights reserved for now. A license will come before the first public release.
+MIT, see [LICENSE.md](LICENSE.md).
