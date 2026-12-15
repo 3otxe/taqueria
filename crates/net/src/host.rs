@@ -42,7 +42,10 @@ const LOGIN_SIZE: (i32, i32) = (460, 720);
 /// GPU work and the network service run inside the browser process, one renderer, no Translate.
 /// SmartScreen stays on: the login window is a real page and keeps Edge's phishing protection.
 /// The realtime page is never on screen: keep its timers (socket keepalives) from being throttled.
-const BROWSER_ARGS: &str = "--disable-gpu --disable-gpu-compositing --in-process-gpu --renderer-process-limit=1 --enable-features=NetworkServiceInProcess2 --disable-features=msEdgeTranslate,IntensiveWakeUpThrottling,BackgroundVideoTrackOptimization,BackgroundVideoPauseOptimization --disable-background-timer-throttling --disable-renderer-backgrounding --autoplay-policy=no-user-gesture-required";
+/// `creen` auto-picks the whole screen for a call's screen share (no picker can show on a hidden
+/// page): it matches "Entire screen" and "Screen 1" by substring.
+/// shortcut: English screen names only, capture natively (Windows.Graphics.Capture) if other languages need it.
+const BROWSER_ARGS: &str = "--disable-gpu --disable-gpu-compositing --in-process-gpu --renderer-process-limit=1 --enable-features=NetworkServiceInProcess2 --disable-features=msEdgeTranslate,IntensiveWakeUpThrottling,BackgroundVideoTrackOptimization,BackgroundVideoPauseOptimization --disable-background-timer-throttling --disable-renderer-backgrounding --autoplay-policy=no-user-gesture-required --auto-select-desktop-capture-source=creen";
 
 type Reply = Sender<Result<Response, String>>;
 type OnEvent = Box<dyn Fn(Event) + Send>;
@@ -439,18 +442,29 @@ fn call_event(v: &serde_json::Value) -> Option<CallEvent> {
     if let Some(m) = v["muted"].as_bool() {
         return Some(CallEvent::Muted(m));
     }
+    let peer = || v["peer"].as_str().unwrap_or_default().to_owned();
     if let Some(f) = v["frame"].as_str() {
-        return crate::base64_decode(f).map(|jpeg| CallEvent::Frame { me: v["me"].as_bool() == Some(true), jpeg });
+        return crate::base64_decode(f).map(|jpeg| CallEvent::Frame { me: v["me"].as_bool() == Some(true), peer: peer(), jpeg });
     }
     if let Some(on) = v["video"].as_bool() {
-        return Some(CallEvent::Video(on));
+        return Some(CallEvent::Video { peer: peer(), on });
+    }
+    if let Some(list) = v["devices"].as_array() {
+        let s = |d: &serde_json::Value, k: &str| d[k].as_str().unwrap_or_default().to_owned();
+        return Some(CallEvent::Devices(list.iter().map(|d| (s(d, "kind"), s(d, "id"), s(d, "label"))).collect()));
+    }
+    if let Some(on) = v["sharing"].as_bool() {
+        return Some(CallEvent::Sharing { on, error: v["shareError"].as_str().map(str::to_owned) });
+    }
+    if let Some(list) = v["peers"].as_array() {
+        return Some(CallEvent::Peers(list.iter().filter_map(|p| Some((p["id"].as_str()?.to_owned(), p["name"].as_str().unwrap_or_default().to_owned()))).collect()));
     }
     let c = &v["camera"];
     if c.is_object() {
         return Some(CallEvent::Camera { available: c["available"].as_bool() == Some(true), on: c["on"].as_bool() == Some(true) });
     }
     let s = &v["speaking"];
-    s.is_object().then(|| CallEvent::Speaking { me: s["me"].as_bool() == Some(true), them: s["them"].as_bool() == Some(true) })
+    s.is_object().then(|| CallEvent::Speaking { me: s["me"].as_bool() == Some(true), peers: s["peers"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_owned)).collect() })
 }
 
 fn run_js(c: &ICoreWebView2Controller, js: &str) {
@@ -550,7 +564,10 @@ unsafe fn setup_call(c: &ICoreWebView2Controller, env: &ICoreWebView2Environment
         )?;
         // First load only rings; a reload of the same call page must not ring again.
         let flag = if start { "if(!sessionStorage.getItem('lumen-started')){sessionStorage.setItem('lumen-started','1');window.__lumenStart=true}" } else { "" };
-        let script = format!("{flag}\n{CALL_JS}");
+        // Saved devices go in before Instagram asks for the mic and camera.
+        let devices = crate::CALL_DEVICES.lock().unwrap().clone();
+        let devices = if devices.is_empty() { String::new() } else { format!("window.__lumenDevices={devices};") };
+        let script = format!("{flag}\n{devices}\n{CALL_JS}");
         let nav = wv.clone();
         let url = url.to_owned();
         let js = CoTaskMemPWSTR::from(script.as_str());

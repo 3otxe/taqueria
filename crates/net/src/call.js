@@ -48,17 +48,41 @@
     };
   };
   let mine = null;
-  const theirs = [];
+  // Everyone else, by their media stream id (one per person on Instagram's calls): voice level,
+  // video on, and a name once the page shows one. A 1:1 call is a list of one.
+  const peers = new Map();
+  const peer = (id) => {
+    if (!peers.has(id)) peers.set(id, { level: null, video: false, name: "", tracks: 0 });
+    return peers.get(id);
+  };
+  let roster = "";
+  const sendRoster = () => {
+    const list = [...peers].map(([id, p]) => ({ id, name: p.name }));
+    const key = JSON.stringify(list);
+    if (key !== roster) {
+      roster = key;
+      post({ peers: list });
+    }
+  };
   // Our own camera/mic streams, to tell our self view apart from the other person's video.
   const local = [];
 
+  // Your saved mic / camera / speaker (device ids), set by taqueria before the page loads.
+  const pref = Object.assign({ mic: "", cam: "", speaker: "" }, window.__lumenDevices || {});
+  const CAM = { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24, max: 24 } };
+  // Tracks we put in place of Instagram's (a switched device, a shared screen): Instagram's mute
+  // and camera buttons act on its own tracks, so these follow its state instead (in the tick).
+  let micTrack = null;
+  let camTrack = null;
   const md = navigator.mediaDevices;
+  let gum = null;
   if (md && md.getUserMedia) {
-    const gum = md.getUserMedia.bind(md);
+    gum = md.getUserMedia.bind(md);
     md.getUserMedia = async (c) => {
       // Memory budget: Instagram asks for 1280×720@30; capture and encode 640×360@24
       // instead. The renderer's camera and encoder buffers shrink about 4×.
-      if (c && c.video) c = { ...c, video: { ...(typeof c.video === "object" ? c.video : {}), width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24, max: 24 } } };
+      if (c && c.video) c = { ...c, video: { ...(typeof c.video === "object" ? c.video : {}), ...CAM, ...(pref.cam ? { deviceId: { ideal: pref.cam } } : {}) } };
+      if (c && c.audio && pref.mic) c = { ...c, audio: { ...(typeof c.audio === "object" ? c.audio : {}), deviceId: { ideal: pref.mic } } };
       const s = await gum(c);
       local.push(s);
       const cam = s.getVideoTracks()[0];
@@ -67,7 +91,72 @@
       if (t) mine = level(t);
       return s;
     };
+    const listDevices = () =>
+      md.enumerateDevices().then((all) => post({ devices: all.filter((d) => d.deviceId && d.label && d.deviceId !== "communications").map((d) => ({ kind: d.kind, id: d.deviceId, label: d.label })) })).catch(() => {});
+    md.addEventListener("devicechange", listDevices);
+    window.__lumenListDevices = listDevices;
   }
+  const senders = (kind) => pcs.flatMap((pc) => pc.getSenders()).filter((s) => s.track && s.track.kind === kind);
+  // Switch mic or camera mid-call: a new track from that device in place of the current one.
+  const setDevice = async (kind, id) => {
+    if (kind === "audiooutput") return void (pref.speaker = id);
+    const audio = kind === "audioinput";
+    if (audio) pref.mic = id;
+    else pref.cam = id;
+    const out = senders(audio ? "audio" : "video");
+    // Camera off (or a screen being shared): it's used the next time the camera turns on.
+    if (!out.length || !gum || (!audio && share)) return;
+    const s = await gum(audio ? { audio: { deviceId: { exact: id } } } : { video: { ...CAM, deviceId: { exact: id } } }).catch(() => null);
+    const t = s && (audio ? s.getAudioTracks()[0] : s.getVideoTracks()[0]);
+    if (!t) return;
+    for (const sd of out) {
+      const old = sd.track;
+      await sd.replaceTrack(t);
+      if (old && old !== t) old.stop();
+    }
+    if (audio) {
+      micTrack = t;
+      mine = level(t);
+    } else {
+      camTrack = t;
+      pump(t, true);
+    }
+  };
+
+  // Screen share (video calls): the screen goes out in place of your camera. WebView2 picks the
+  // screen itself (taqueria's browser arguments), so no picker opens on this hidden page.
+  let share = null;
+  let camWasOff = false;
+  const startShare = async () => {
+    if (share || !md || !md.getDisplayMedia) return;
+    camWasOff = !find("Turn off video");
+    if (camWasOff) click("Turn on video");
+    // Instagram needs a moment to put the camera on the call before there's a sender to swap.
+    for (let i = 0; i < 30 && !senders("video").length; i++) await new Promise((r) => setTimeout(r, 100));
+    const out = senders("video");
+    if (!out.length) return post({ sharing: false, shareError: "Turn on video first" });
+    const s = await md.getDisplayMedia({ video: { width: { max: 1280 }, height: { max: 720 }, frameRate: { max: 15 } }, audio: false }).catch((e) => (post({ sharing: false, shareError: String(e && e.name) }), null));
+    const t = s && s.getVideoTracks()[0];
+    if (!t) return;
+    const before = out.map((sd) => [sd, sd.track]);
+    for (const [sd] of before) await sd.replaceTrack(t);
+    share = { track: t, before };
+    t.addEventListener("ended", stopShare);
+    pump(t, true);
+    post({ sharing: true });
+  };
+  const stopShare = async () => {
+    if (!share) return;
+    const { track, before } = share;
+    share = null;
+    for (const [sd, old] of before) await sd.replaceTrack(old && old.readyState === "live" ? old : null).catch(() => {});
+    track.stop();
+    const back = before.map(([, old]) => old).find((o) => o && o.readyState === "live");
+    if (back) pump(back, true);
+    if (camWasOff) click("Turn off video");
+    post({ sharing: false });
+  };
+  const pcs = [];
   const PC = window.RTCPeerConnection;
   if (PC) {
     const Hooked = function (...a) {
@@ -79,9 +168,18 @@
         else if (s === "failed") setState("failed");
       });
       pc.addEventListener("track", (e) => {
-        if (e.track.kind === "audio") theirs.push(level(e.track));
-        else if (e.track.kind === "video") pump(e.track, false);
+        const id = (e.streams && e.streams[0] && e.streams[0].id) || e.track.id;
+        const p = peer(id);
+        p.tracks++;
+        e.track.addEventListener("ended", () => {
+          if (--p.tracks <= 0) peers.delete(id);
+          sendRoster();
+        });
+        if (e.track.kind === "audio") p.level = level(e.track);
+        else if (e.track.kind === "video") pump(e.track, false, id);
+        sendRoster();
       });
+      pcs.push(pc);
       return pc;
     };
     Hooked.prototype = PC.prototype;
@@ -92,7 +190,6 @@
   // frames arrive at the camera's own rate even though this page is hidden and never paints, so
   // nothing depends on <video> elements. Theirs ≤480 px, your self view ≤320 px, both ≤25 fps.
   // One encode in flight per side; frames that arrive meanwhile are dropped.
-  const busy = { me: false, them: false };
   // Frame-rate diagnostics, logged by taqueria every 3 s while video flows: frames the track gave us,
   // frames sent, and average JPEG encode time per side.
   const stat = { me: { got: 0, sent: 0, ms: 0 }, them: { got: 0, sent: 0, ms: 0 } };
@@ -102,19 +199,17 @@
     stat.me = { got: 0, sent: 0, ms: 0, size: stat.me.size };
     stat.them = { got: 0, sent: 0, ms: 0, size: stat.them.size };
   }, 3000);
-  let videoOn = false;
-  const pump = async (track, me) => {
+  const pump = async (track, me, id) => {
     if (!window.MediaStreamTrackProcessor) return;
-    // ≤25 fps cap (40 ms): webcams give 15–30, phones about 15; measured 2–6 ms per encode.
-    const [max, gap] = me ? [320, 38] : [480, 38];
     const side = me ? "me" : "them";
+    const p = me ? null : peer(id);
+    const set = (on) => {
+      if (p && on !== p.video) {
+        p.video = on;
+        post({ video: on, peer: id });
+      }
+    };
     if (!me) {
-      const set = (on) => {
-        if (on !== videoOn) {
-          videoOn = on;
-          post({ video: on });
-        }
-      };
       track.addEventListener("mute", () => set(false));
       track.addEventListener("unmute", () => set(true));
       track.addEventListener("ended", () => set(false));
@@ -122,20 +217,23 @@
     const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
     let last = 0;
     let canvas = null;
+    let busy = false;
     for (;;) {
       const { value: f, done } = await reader.read().catch(() => ({ done: true }));
       if (done) break;
       const now = performance.now();
       stat[side].got++;
-      if (busy[side] || now - last < gap) {
+      // ≤25 fps (40 ms) and ≤480 px for one person; with more on video each gets ≤320 px at ≤15 fps,
+      // so the total stays inside taqueria's memory budget. Measured 2–6 ms per encode.
+      const many = [...peers.values()].filter((q) => q.video).length > 1;
+      const [max, gap] = me ? [320, 38] : many ? [320, 66] : [480, 38];
+      if (busy || now - last < gap) {
         f.close();
         continue;
       }
       last = now;
-      if (!me && !videoOn) {
-        videoOn = true;
-        post({ video: true });
-      }
+      busy = true;
+      set(true);
       // Phones send landscape frames tagged "rotate 90°" (a <video> applies it; a raw frame doesn't).
       const rot = ((f.rotation || 0) % 360 + 360) % 360;
       const turned = rot === 90 || rot === 270;
@@ -159,19 +257,21 @@
       } else g.drawImage(f, 0, 0, w, h);
       f.close();
       const url = canvas.toDataURL("image/jpeg", 0.75);
-      post({ frame: url.slice(url.indexOf(",") + 1), me });
+      busy = false;
+      post({ frame: url.slice(url.indexOf(",") + 1), me, peer: id || "" });
       stat[side].sent++;
       stat[side].ms += performance.now() - t0;
     }
   };
 
   let muted = null;
+  let listed = false;
   let camera = { available: null, on: null };
   // Joining a video call turns the camera on: keep turning it off until Instagram shows it off
   // (a single click can land before its button works). Only you turn it back on.
   let cameraHeld = !window.__lumenWantCamera;
-  let speaking = { me: false, them: false };
-  let hold = { me: 0, them: 0 };
+  let speaking = "";
+  const hold = new Map();
   setInterval(() => {
     if (start && (click("Start call") || click("Join call") || click("Join"))) {
       start = false;
@@ -180,6 +280,14 @@
       setState("precall");
     }
     if (find("How was the quality of your call?")) setState("ended");
+    if (state === "connected" && !listed && window.__lumenListDevices) {
+      listed = true;
+      window.__lumenListDevices();
+    }
+    // Our own tracks follow Instagram's mute and camera buttons; the speaker follows your choice.
+    if (micTrack && muted !== null) micTrack.enabled = !muted;
+    if (camTrack && camera.on !== null) camTrack.enabled = !!camera.on;
+    if (pref.speaker) for (const m of document.querySelectorAll("audio,video")) if (m.setSinkId && m.sinkId !== pref.speaker) m.setSinkId(pref.speaker).catch(() => {});
     const off = find("Turn off video");
     const on = find("Turn on video");
     if (cameraHeld) click("Turn off video") || click("Turn off camera");
@@ -196,16 +304,28 @@
         post({ muted: m });
       }
     }
-    const now = { me: !!mine && !muted && mine() > 0.02, them: theirs.some((f) => f() > 0.02) };
-    for (const k of ["me", "them"]) {
-      if (now[k]) hold[k] = 3;
-      else if (hold[k] > 0) hold[k]--;
+    // Voice activity per person (and you, "me"), with a 3-tick hold so rings don't flicker.
+    const loud = [["me", !!mine && !muted && mine() > 0.02], ...[...peers].map(([id, p]) => [id, !!p.level && p.level() > 0.02])];
+    for (const [k, on] of loud) hold.set(k, on ? 3 : Math.max(0, (hold.get(k) || 0) - 1));
+    const talking = loud.map(([k]) => k).filter((k) => hold.get(k) > 0);
+    const key = talking.join(",");
+    if (key !== speaking) {
+      speaking = key;
+      post({ speaking: { me: talking.includes("me"), peers: talking.filter((k) => k !== "me") } });
     }
-    const next = { me: hold.me > 0, them: hold.them > 0 };
-    if (next.me !== speaking.me || next.them !== speaking.them) {
-      speaking = next;
-      post({ speaking: next });
+    // Names: Instagram labels each person's tile; find the text next to their <video> / <audio>.
+    let named = false;
+    for (const m of document.querySelectorAll("video,audio")) {
+      const sid = m.srcObject && m.srcObject.id;
+      const p = sid && peers.get(sid);
+      if (!p || p.name) continue;
+      for (let e = m.parentElement, up = 0; e && up < 6 && !p.name; e = e.parentElement, up++) {
+        const line = (e.innerText || "").split("\n").map((l) => l.trim()).find((l) => l && l.length <= 40 && !/^\d+:\d+$/.test(l));
+        if (line) p.name = line;
+      }
+      named = named || !!p.name;
     }
+    if (named) sendRoster();
   }, 250);
 
   const deafen = (on) => document.querySelectorAll("audio,video").forEach((m) => (m.muted = on));
@@ -222,6 +342,12 @@
         click("Turn on video");
       }
       else if (c === "camera-off") click("Turn off video");
+      else if (c === "share-on") startShare();
+      else if (c === "share-off") stopShare();
+      else if (c.startsWith("device:")) {
+        const [, kind, ...id] = c.split(":");
+        setDevice(kind, id.join(":"));
+      }
       else if (c === "end") {
         click("End call");
         setState("ended");

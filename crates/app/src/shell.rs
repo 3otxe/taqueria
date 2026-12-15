@@ -395,6 +395,8 @@ pub struct AppView {
     update_ready: Option<(String, std::path::PathBuf)>,
     /// The "update ready" popup is up; Later hides it and leaves the title-bar pill.
     update_prompt: bool,
+    /// Settings is waiting for the push-to-talk key.
+    ptt_capture: bool,
     _update: Option<gpui_kit::Task<()>>,
     /// The Suggested page's people; `None` while loading.
     suggested: Option<Vec<crate::data::Suggestion>>,
@@ -478,6 +480,7 @@ impl AppView {
             suggested: None,
             update_ready: None,
             update_prompt: false,
+            ptt_capture: false,
             _update: None,
             profile_user: 0,
             collection: None,
@@ -1781,7 +1784,7 @@ impl AppView {
         let t = theme(cx).clone();
         let look = *cx.global::<ui::Appearance>();
         let mode = t.mode;
-        let row = |id: &'static str, label: &'static str, hint: &'static str| {
+        let row = |id: &'static str, label: &'static str, hint: &str| {
             ui::Pressable::new(id)
                 .radius(radius::LG)
                 .fill(t.surface2)
@@ -1791,7 +1794,7 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .child(div().type_style(Type::BodyStrong).text_color(t.text).child(label))
-                .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(hint))
+                .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(hint.to_owned()))
         };
         div()
             .id("settings-page")
@@ -1883,6 +1886,65 @@ impl AppView {
                     cx.notify();
                 }))
             })
+            .child(div().type_style(Type::Micro).text_color(t.text_tertiary).mt_4().child("VOICE"))
+            .child({
+                let key = crate::settings::ptt_key();
+                let hint = if self.ptt_capture {
+                    "Press any key or mouse button… (Esc cancels)".to_owned()
+                } else if key == 0 {
+                    "Off: your mic follows the mute button. Click to pick a key.".to_owned()
+                } else {
+                    format!("Hold {} to talk; you're muted otherwise. Click to change.", net::hotkey::key_name(key))
+                };
+                let ptt_row = row("set-ptt", "Push to talk", &hint).on_click(cx.listener(|this, _, _, cx| {
+                    if this.ptt_capture {
+                        return;
+                    }
+                    this.ptt_capture = true;
+                    cx.notify();
+                    cx.spawn(async move |this, cx| {
+                        let key = cx.background_spawn(async { net::hotkey::capture() }).await;
+                        this.update(cx, |this, cx| {
+                            this.ptt_capture = false;
+                            if let Some(k) = key {
+                                crate::settings::set_ptt_key(k);
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }));
+                div().w(px(420.)).flex().flex_col().gap_1().child(ptt_row).when(key != 0 && !self.ptt_capture, |d| {
+                    d.child(
+                        div().px_4().flex().justify_end().child(
+                            ui::Pressable::new("set-ptt-off")
+                                .radius(radius::FULL)
+                                .px(px(10.))
+                                .h(px(24.))
+                                .flex()
+                                .items_center()
+                                .child(div().type_style(Type::Caption).text_color(t.text_secondary).child("Turn off push to talk"))
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    crate::settings::set_ptt_key(0);
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                })
+            })
+            .child(
+                div()
+                    .w(px(420.))
+                    .px_4()
+                    .py_3()
+                    .rounded(radius::LG)
+                    .bg(t.surface2)
+                    .flex()
+                    .flex_col()
+                    .child(div().type_style(Type::BodyStrong).text_color(t.text).child("In-game shortcuts"))
+                    .child(div().type_style(Type::Callout).text_color(t.text_secondary).child("During a call, Ctrl+Shift+M mutes and Ctrl+Shift+D deafens, even while a game has focus.")),
+            )
             .child({
                 let dir = crate::settings::cache_dir();
                 let custom = dir != crate::settings::default_cache_dir();

@@ -104,6 +104,33 @@ pub fn calm_feed() -> bool {
     read()["calm_feed"].as_bool().unwrap_or(false)
 }
 
+/// Your call devices: browser device ids for "mic", "cam", "speaker" (missing: Windows' default).
+pub fn call_devices() -> serde_json::Value {
+    let d = read()["call_devices"].clone();
+    if d.is_object() { d } else { serde_json::json!({}) }
+}
+
+pub fn set_call_device(which: &str, id: &str) {
+    let mut v = read();
+    let mut d = call_devices();
+    d[which] = id.into();
+    *net::CALL_DEVICES.lock().unwrap() = d.to_string();
+    v["call_devices"] = d;
+    write(&v);
+}
+
+/// Push-to-talk key (Windows virtual-key code); 0 is off.
+pub fn ptt_key() -> u32 {
+    read()["ptt_key"].as_u64().unwrap_or(0) as u32
+}
+
+pub fn set_ptt_key(vk: u32) {
+    let mut v = read();
+    v["ptt_key"] = vk.into();
+    write(&v);
+    net::hotkey::PTT_KEY.store(vk, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Quiet while a fullscreen game runs (default on).
 pub fn game_mode() -> bool {
     read()["game_mode"].as_bool().unwrap_or(true)

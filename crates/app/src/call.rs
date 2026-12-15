@@ -55,16 +55,14 @@ pub struct Call {
     pub muted: bool,
     pub deafened: bool,
     pub me_speaking: bool,
-    pub them_speaking: bool,
     /// Your camera can be turned on in this call (video calls) / is on.
     pub camera_available: bool,
     pub camera_on: bool,
-    /// The other person's video is on; its newest frame, and your self view's.
-    pub video_on: bool,
-    frame_them: Option<Arc<RenderImage>>,
+    /// Everyone else in the call (one in a 1:1), and your self view's newest frame.
+    peers: Vec<Peer>,
     frame_me: Option<Arc<RenderImage>>,
-    /// A frame is being decoded (newer ones are dropped meanwhile).
-    decoding: [bool; 2],
+    /// Your self-view frame is being decoded (newer ones are dropped meanwhile).
+    me_decoding: bool,
     /// The incoming call is a video call (Instagram's ring dialog says so).
     pub incoming_video: bool,
     /// Panel layout: the focused tile (0 you, 1 them), hide tiles without video, and the panel's
@@ -78,9 +76,55 @@ pub struct Call {
     shown_since: Option<Instant>,
     since: Option<Instant>,
     toasts: Option<net::toast::Toasts>,
+    /// Mics, cameras and speakers the call page can use: (kind, id, label).
+    devices: Vec<(String, String, String)>,
+    /// Your screen is going out in place of your camera.
+    pub sharing: bool,
+    /// The always-on-top pop-out window, while it's open.
+    popout: Option<gpui_kit::AnyWindowHandle>,
     _tick: Option<Task<()>>,
 }
 impl Global for Call {}
+
+/// Someone else in the call, by their media stream id.
+#[derive(Default)]
+struct Peer {
+    id: String,
+    /// As Instagram's call page labels them (empty until it does).
+    name: String,
+    /// Their taqueria user, when the name matches someone in the chat.
+    user: Option<u64>,
+    video: bool,
+    speaking: bool,
+    frame: Option<Arc<RenderImage>>,
+    decoding: bool,
+}
+
+impl Call {
+    fn peer(&mut self, id: &str) -> &mut Peer {
+        let i = self.peers.iter().position(|p| p.id == id).unwrap_or_else(|| {
+            self.peers.push(Peer { id: id.to_owned(), ..Default::default() });
+            self.peers.len() - 1
+        });
+        &mut self.peers[i]
+    }
+
+    fn any_speaking(&self) -> bool {
+        self.peers.iter().any(|p| p.speaking)
+    }
+
+    fn any_video(&self) -> bool {
+        self.peers.iter().any(|p| p.video)
+    }
+
+    /// Who a peer is and what to call them: in a 1:1 it's the person you called.
+    fn who(&self, p: &Peer) -> (Option<u64>, String) {
+        let one = self.peers.len() <= 1;
+        let user = p.user.or(if one { self.user } else { None });
+        let name = if !p.name.is_empty() { p.name.clone() } else if one { self.name.clone() } else { "Participant".into() };
+        (user, name)
+    }
+}
 
 enum Msg {
     Net(CallEvent),
@@ -88,6 +132,8 @@ enum Msg {
     Toast(bool),
     /// Sicnorp from the Windows notification.
     Ignore,
+    /// Ctrl+Shift+M / D or push-to-talk, from anywhere (a game included).
+    Hotkey(net::hotkey::Hotkey),
 }
 
 /// Events arrive on the WebView2 and toast threads; the app drains them on its own.
@@ -115,6 +161,9 @@ pub fn init(cx: &mut App) {
         }
     }));
     cx.set_global(Call { toasts, ..Default::default() });
+    net::hotkey::PTT_KEY.store(crate::settings::ptt_key(), std::sync::atomic::Ordering::Relaxed);
+    *net::CALL_DEVICES.lock().unwrap() = crate::settings::call_devices().to_string();
+    net::hotkey::start(|h| enqueue(Msg::Hotkey(h)));
     cx.spawn(async move |cx| {
         loop {
             let batch = std::future::poll_fn(|c| {
@@ -133,6 +182,7 @@ pub fn init(cx: &mut App) {
                         Msg::Net(e) => apply(e, cx),
                         Msg::Toast(join) => answer(cx, join),
                         Msg::Ignore => ignore(cx),
+                        Msg::Hotkey(h) => hotkey(h, cx),
                     }
                 }
                 cx.refresh_windows();
@@ -183,27 +233,65 @@ fn apply(e: CallEvent, cx: &mut App) {
             _ => {}
         },
         CallEvent::Muted(m) => c.muted = m,
-        CallEvent::Speaking { me, them } => (c.me_speaking, c.them_speaking) = (me, them),
+        CallEvent::Speaking { me, peers } => {
+            c.me_speaking = me;
+            for id in &peers {
+                c.peer(id);
+            }
+            for p in &mut c.peers {
+                p.speaking = peers.contains(&p.id);
+            }
+        }
+        CallEvent::Peers(list) => {
+            let gone: Vec<Arc<RenderImage>> = c.peers.iter_mut().filter(|p| !list.iter().any(|(id, _)| *id == p.id)).filter_map(|p| p.frame.take()).collect();
+            c.peers.retain(|p| list.iter().any(|(id, _)| *id == p.id));
+            // Names to people in the chat: display name or username, as Instagram shows either.
+            let members: Vec<(u64, String, String)> = cx.global::<crate::data::Users>().0.iter().filter(|u| u.id != 0).map(|u| (u.id, u.name.to_lowercase(), u.username.to_lowercase())).collect();
+            let c = cx.global_mut::<Call>();
+            for (id, name) in list {
+                let n = name.to_lowercase();
+                let p = c.peer(&id);
+                if !name.is_empty() && p.name != name {
+                    p.user = members.iter().find(|(_, a, b)| *a == n || *b == n).map(|m| m.0);
+                    p.name = name;
+                }
+            }
+            for f in gone {
+                cx.drop_image(f, None);
+            }
+        }
         CallEvent::Camera { available, on } => (c.camera_available, c.camera_on) = (available, on),
-        CallEvent::Video(on) => {
-            c.video_on = on;
-            if !on && let Some(old) = c.frame_them.take() {
+        CallEvent::Video { peer, on } => {
+            let p = c.peer(&peer);
+            p.video = on;
+            if !on && let Some(old) = p.frame.take() {
                 cx.drop_image(old, None);
             }
         }
-        CallEvent::Frame { me, jpeg } => decode_frame(me, jpeg, cx),
+        CallEvent::Frame { me, peer, jpeg } => decode_frame(me, peer, jpeg, cx),
+        CallEvent::Devices(list) => c.devices = list,
+        CallEvent::Sharing { on, error } => {
+            c.sharing = on;
+            if let Some(e) = error {
+                crate::shell::toast(cx, "Couldn't share your screen", e, 3);
+            }
+        }
     }
 }
 
 /// Decode a call video frame off the UI thread and swap it in. Runs outside render, so dropping the
 /// previous frame reaches every window's atlas (no leak).
-fn decode_frame(me: bool, jpeg: Vec<u8>, cx: &mut App) {
+fn decode_frame(me: bool, peer: String, jpeg: Vec<u8>, cx: &mut App) {
     let i = me as usize;
     let c = cx.global_mut::<Call>();
-    if c.decoding[i] || c.phase == Phase::Idle {
+    if c.phase == Phase::Idle {
         return;
     }
-    c.decoding[i] = true;
+    let busy = if me { &mut c.me_decoding } else { &mut c.peer(&peer).decoding };
+    if *busy {
+        return;
+    }
+    *busy = true;
     cx.spawn(async move |cx| {
         let img = cx
             .background_executor()
@@ -211,8 +299,13 @@ fn decode_frame(me: bool, jpeg: Vec<u8>, cx: &mut App) {
             .await;
         cx.update(|cx| {
             let c = cx.global_mut::<Call>();
-            c.decoding[i] = false;
-            let Some(img) = img.filter(|_| c.phase != Phase::Idle && (me || c.video_on)) else { return };
+            if me {
+                c.me_decoding = false;
+            } else if let Some(p) = c.peers.iter_mut().find(|p| p.id == peer) {
+                p.decoding = false;
+            }
+            let live = c.phase != Phase::Idle && (me || c.peers.iter().any(|p| p.id == peer && p.video));
+            let Some(img) = img.filter(|_| live) else { return };
             c.shown[i] += 1;
             let since = *c.shown_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= Duration::from_secs(3) {
@@ -220,7 +313,7 @@ fn decode_frame(me: bool, jpeg: Vec<u8>, cx: &mut App) {
                 eprintln!("[call] shown fps  me {:.1}  them {:.1}", c.shown[1] as f32 / s, c.shown[0] as f32 / s);
                 (c.shown, c.shown_since) = ([0, 0], Some(Instant::now()));
             }
-            let slot = if me { &mut c.frame_me } else { &mut c.frame_them };
+            let slot = if me { &mut c.frame_me } else { &mut c.peer(&peer).frame };
             if let Some(old) = slot.replace(img) {
                 cx.drop_image(old, None);
             }
@@ -233,7 +326,8 @@ fn decode_frame(me: bool, jpeg: Vec<u8>, cx: &mut App) {
 /// Free a finished call's frames (outside render).
 fn drop_frames(cx: &mut App) {
     let c = cx.global_mut::<Call>();
-    for f in [c.frame_them.take(), c.frame_me.take()].into_iter().flatten() {
+    let frames: Vec<_> = c.peers.iter_mut().filter_map(|p| p.frame.take()).chain(c.frame_me.take()).collect();
+    for f in frames {
         cx.drop_image(f, None);
     }
 }
@@ -276,8 +370,130 @@ pub fn open(cx: &mut App) {
     }
 }
 
-/// Redraw once a second for the call timer.
+/// Pick the call's mic, camera or speaker; ✓ marks the one in use (saved for the next call too).
+fn devices_menu(at: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut App) {
+    let saved = crate::settings::call_devices();
+    let mut items = Vec::new();
+    for (kind, which, title) in [("audioinput", "mic", "Microphone"), ("videoinput", "cam", "Camera"), ("audiooutput", "speaker", "Speaker")] {
+        let list: Vec<_> = cx.global::<Call>().devices.iter().filter(|d| d.0 == kind).cloned().collect();
+        let current = saved[which].as_str().unwrap_or("default").to_owned();
+        for (i, (_, id, label)) in list.into_iter().enumerate() {
+            let mark = if id == current || (current == "default" && i == 0) { "✓ " } else { "    " };
+            items.push(crate::ctxmenu::item(format!("{title}: {mark}{label}"), move |cx| {
+                crate::settings::set_call_device(which, &id);
+                cx.global::<Data>().0.clone().call_cmd(&format!("device:{kind}:{id}"));
+            }));
+        }
+    }
+    crate::shell::context_menu(cx, at, items);
+}
+
+/// The call in its own small always-on-top window (bottom right), to keep beside a game.
+pub fn pop_out(cx: &mut App) {
+    if cx.global::<Call>().popout.is_some() {
+        return;
+    }
+    let size = gpui_kit::size(px(420.), px(300.));
+    let origin = cx.primary_display().map(|d| {
+        let b = d.bounds();
+        gpui_kit::point(b.origin.x + b.size.width - size.width - px(24.), b.origin.y + b.size.height - size.height - px(72.))
+    });
+    let options = gpui_kit::WindowOptions {
+        window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(origin.unwrap_or_default(), size))),
+        kind: gpui_kit::WindowKind::PopUp,
+        titlebar: Some(gpui_kit::TitlebarOptions { title: Some("taqueria call".into()), appears_transparent: true, traffic_light_position: None }),
+        ..Default::default()
+    };
+    let opened = cx.open_window(options, |window, cx| {
+        // Closed by Alt+F4: the call goes back into the app.
+        window.on_window_should_close(cx, |_, cx| {
+            cx.global_mut::<Call>().popout = None;
+            cx.refresh_windows();
+            true
+        });
+        gpui_kit::AppContext::new(cx, |_| Popout)
+    });
+    match opened {
+        Ok(w) => cx.global_mut::<Call>().popout = Some(w.into()),
+        Err(e) => eprintln!("[call] pop out: {e}"),
+    }
+    cx.refresh_windows();
+}
+
+/// Close the pop-out; the call shows in the app again.
+pub fn pop_in(cx: &mut App) {
+    if let Some(w) = cx.global_mut::<Call>().popout.take() {
+        let _ = w.update(cx, |_, window, _| window.remove_window());
+    }
+    cx.refresh_windows();
+}
+
+/// The call is popped out and `window` isn't the pop-out: show it there only.
+fn elsewhere(c: &Call, window: &Window) -> bool {
+    c.popout.is_some_and(|p| p != window.window_handle())
+}
+
+struct Popout;
+
+impl gpui_kit::Render for Popout {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+        let t = theme(cx).clone();
+        let w = f32::from(ui::zoom::viewport(window).width);
+        let c = cx.global::<Call>();
+        let (name, thread) = (c.name.clone(), c.thread);
+        let body = match thread {
+            Some(id) => panel(id, w, window, cx),
+            None => strip(window, cx),
+        };
+        div()
+            .size_full()
+            .bg(t.bg_app)
+            .border_1()
+            .border_color(t.border_subtle)
+            .flex()
+            .flex_col()
+            .child(
+                // Drag bar: the window has no frame of its own.
+                div()
+                    .id("popout-bar")
+                    .h(px(32.))
+                    .px_2()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(div().flex_1().h_full().flex().items_center().window_control_area(gpui_kit::WindowControlArea::Drag).type_style(Type::Caption).text_color(t.text_secondary).child(name))
+                    .child(IconButton::new("popout-back", "maximize-2").side(14.).tooltip("Back to taqueria").on_click(|_, _, cx| {
+                        pop_in(cx);
+                        net::tray::show_main_window();
+                        open(cx);
+                    })),
+            )
+            .child(div().flex_1().min_h_0().flex().items_center().justify_center().children(body))
+    }
+}
+
+fn hotkey(h: net::hotkey::Hotkey, cx: &mut App) {
+    let c = cx.global::<Call>();
+    if c.phase != Phase::Connected {
+        return;
+    }
+    match h {
+        net::hotkey::Hotkey::Mute => toggle_mute(cx),
+        net::hotkey::Hotkey::Deafen => toggle_deafen(cx),
+        // Deafened stays muted whatever the key does.
+        net::hotkey::Hotkey::Talk(down) if !c.deafened && c.muted == down => toggle_mute(cx),
+        net::hotkey::Hotkey::Talk(_) => {}
+    }
+}
+
+/// Redraw once a second for the call timer. Also arms the in-game hotkeys; with push-to-talk on,
+/// you start muted until you hold the key.
 fn start_tick(cx: &mut App) {
+    net::hotkey::set_active(true);
+    let c = cx.global::<Call>();
+    if net::hotkey::PTT_KEY.load(std::sync::atomic::Ordering::Relaxed) != 0 && !c.muted {
+        toggle_mute(cx);
+    }
     let task = cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -286,6 +502,7 @@ fn start_tick(cx: &mut App) {
                 cx.global::<Call>().phase == Phase::Connected
             });
             if !on {
+                net::hotkey::set_active(false);
                 break;
             }
         }
@@ -299,6 +516,8 @@ fn end(cx: &mut App) {
         return;
     }
     cx.global_mut::<Call>().phase = Phase::Ended;
+    net::hotkey::set_active(false);
+    pop_in(cx);
     let data = cx.global::<Data>().0.clone();
     cx.spawn(async move |cx| {
         cx.background_executor().timer(ENDED_FOR).await;
@@ -473,6 +692,23 @@ fn controls(cx: &App) -> gpui_kit::Div {
                 )
             })
         })
+        // Screen share swaps out your camera, so like the camera it's for video calls.
+        .when(live && c.camera_available, |d| {
+            let on = c.sharing;
+            d.child(
+                IconButton::new("call-share", if on { "monitor-x" } else { "monitor-up" })
+                    .color(if on { t.success } else { t.text })
+                    .fill(if on { t.surface4 } else { t.surface3 })
+                    .tooltip(if on { "Stop sharing your screen" } else { "Share your screen" })
+                    .on_click(move |_, _, cx| cx.global::<Data>().0.clone().call_cmd(if on { "share-off" } else { "share-on" })),
+            )
+        })
+        .when(live && !c.devices.is_empty(), |d| {
+            d.child(IconButton::new("call-devices", "settings").color(t.text).fill(t.surface3).tooltip("Mic, camera and speaker").on_click(|e, _, cx| devices_menu(e.position(), cx)))
+        })
+        .when(live && c.popout.is_none(), |d| {
+            d.child(IconButton::new("call-popout", "picture-in-picture-2").color(t.text).fill(t.surface3).tooltip("Pop out (stays on top)").on_click(|_, _, cx| pop_out(cx)))
+        })
         .when(c.phase != Phase::Ended, |d| {
             d.child(IconButton::new("call-hangup", "phone").color(gpui_kit::white()).fill(t.danger).tooltip("Hang up").on_click(|_, _, cx| hang_up(cx)))
         })
@@ -490,7 +726,7 @@ fn aspect(frame: &Option<Arc<RenderImage>>) -> f32 {
 /// portrait tile, shown whole) so the picture fills it exactly and the rounded corners sit on the
 /// video's real edges. No video: avatar on a tinted 16:9 tile. Green ring while speaking; name and a
 /// muted badge bottom-left.
-fn tile(id: &'static str, who: Option<u64>, label: String, frame: Option<Arc<RenderImage>>, speaking: bool, muted: bool, h: f32, window: &mut Window, cx: &mut App) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn tile(id: gpui_kit::ElementId, who: Option<u64>, label: String, frame: Option<Arc<RenderImage>>, speaking: bool, muted: bool, h: f32, window: &mut Window, cx: &mut App) -> gpui_kit::Stateful<gpui_kit::Div> {
     let t = theme(cx).clone();
     let w = (h * aspect(&frame)).round();
     let body = match frame {
@@ -529,26 +765,37 @@ fn tile(id: &'static str, who: Option<u64>, label: String, frame: Option<Arc<Ren
 /// tile); right-click for "Show non-video participants". Drag the bottom edge to resize.
 pub fn panel(thread: u64, pane_w: f32, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let c = cx.try_global::<Call>()?;
-    if c.phase == Phase::Idle || c.thread != Some(thread) {
+    if c.phase == Phase::Idle || c.thread != Some(thread) || elsewhere(c, window) {
         return None;
     }
     let t = theme(cx).clone();
     let me = user(cx, 0).username.to_string();
-    let (them, name, line) = (c.user, c.name.clone(), status(c));
+    let line = status(c);
     let mine = c.frame_me.clone().filter(|_| c.camera_on);
-    let theirs = c.frame_them.clone().filter(|_| c.video_on);
-    let (me_on, them_on, muted) = (c.me_speaking, c.them_speaking, c.muted);
+    let (me_on, muted) = (c.me_speaking, c.muted);
+    // Everyone else: (who, label, frame, speaking). Before anyone joins, the person you're calling.
+    let others: Vec<(Option<u64>, String, Option<Arc<RenderImage>>, bool)> = if c.peers.is_empty() {
+        vec![(c.user, c.name.clone(), None, false)]
+    } else {
+        c.peers.iter().map(|p| {
+            let (who, label) = c.who(p);
+            (who, label, p.frame.clone().filter(|_| p.video), p.speaking)
+        }).collect()
+    };
     let ringing = c.phase == Phase::Outgoing;
     let (focus, hide, panel_h) = (c.focus, c.hide_nonvideo, if c.panel_h > 0. { c.panel_h } else { PANEL_H });
     // Room for tiles: the panel minus status line, controls and padding.
     let tile_h = (panel_h - 104.).max(90.);
     let avail = pane_w - 48.;
-    let any_video = mine.is_some() || theirs.is_some();
+    let any_video = mine.is_some() || others.iter().any(|o| o.2.is_some());
+    // Faces shrink as a group grows, so up to 8 fit the pane.
+    let side = (((avail - 24. * others.len() as f32) / (others.len() + 1) as f32).min(72.)).max(40.);
     let body = if !any_video {
-        div().flex().flex_row().items_center().gap(px(24.)).child(face(Some(0), 72., me_on, window, cx)).child(face(them, 72., them_on, window, cx).when(ringing, |d| d.opacity(0.7))).into_any_element()
+        let row = div().flex().flex_row().items_center().gap(px(24.)).child(face(Some(0), side, me_on, window, cx));
+        others.into_iter().fold(row, |row, (who, _, _, speaking)| row.child(face(who, side, speaking, window, cx).when(ringing, |d| d.opacity(0.7)))).into_any_element()
     } else {
-        // (index, who, label, frame, speaking, muted)
-        let people = [(0usize, Some(0u64), me, mine, me_on, muted), (1, them, name, theirs, them_on, false)];
+        // (index, who, label, frame, speaking, muted): 0 is you, then everyone else.
+        let people = std::iter::once((0usize, Some(0u64), me, mine, me_on, muted)).chain(others.into_iter().enumerate().map(|(i, (who, label, frame, speaking))| (i + 1, who, label, frame, speaking, false)));
         // Focused: just that person, as large as the panel allows. Else everyone shown (minus
         // non-video tiles when hidden), one shared height so the row fits the pane.
         let shown: Vec<_> = people.into_iter().filter(|p| match focus {
@@ -560,12 +807,11 @@ pub fn panel(thread: u64, pane_w: f32, window: &mut Window, cx: &mut App) -> Opt
         let h = tile_h.min((avail - gaps) / total.max(0.1)).max(60.);
         let row = div().flex().flex_row().items_center().gap(px(12.));
         let row = shown.into_iter().fold(row, |row, (i, who, label, frame, speaking, muted)| {
-            let id = if i == 0 { "call-tile-me" } else { "call-tile-them" };
             row.child(
-                tile(id, who, label, frame, speaking, muted, h, window, cx)
+                tile(gpui_kit::ElementId::NamedInteger("call-tile".into(), i as u64), who, label, frame, speaking, muted, h, window, cx)
                     .cursor_pointer()
                     .on_click(move |_, _, cx| toggle_focus(cx, i))
-                    .when(i == 1 && ringing, |d| d.opacity(0.6)),
+                    .when(i > 0 && ringing, |d| d.opacity(0.6)),
             )
         });
         row.into_any_element()
@@ -629,13 +875,13 @@ pub fn panel(thread: u64, pane_w: f32, window: &mut Window, cx: &mut App) -> Opt
 /// Compact call strip while you're elsewhere in the app (Discord's "Voice Connected").
 pub fn strip(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let c = cx.try_global::<Call>()?;
-    if matches!(c.phase, Phase::Idle | Phase::Incoming) {
+    if matches!(c.phase, Phase::Idle | Phase::Incoming) || elsewhere(c, window) {
         return None;
     }
     let t = theme(cx).clone();
-    let (them, them_on, name, line, thread) = (c.user, c.them_speaking, c.name.clone(), status(c), c.thread);
+    let (them, them_on, name, line, thread) = (c.user, c.any_speaking(), c.name.clone(), status(c), c.thread);
     let ignored = c.phase == Phase::Ignored;
-    let label = if ignored { "Sicnorped" } else if c.video_on || c.camera_on { "Video connected" } else { "Voice connected" };
+    let label = if ignored { "Sicnorped" } else if c.any_video() || c.camera_on { "Video connected" } else { "Voice connected" };
     // Sicnorped: still ringing on their side, so Join / Decline instead of call controls.
     let small = |id: &'static str, label: &'static str, fill: gpui_kit::Hsla, join: bool| {
         Pressable::new(id).radius(radius::MD).fill(fill).h(px(32.)).px(px(12.)).flex().items_center().justify_center().on_click(move |_, _, cx| answer(cx, join)).child(div().type_style(Type::CalloutStrong).text_color(gpui_kit::white()).child(label))

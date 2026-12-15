@@ -17,6 +17,7 @@ pub mod cdn;
 pub mod docids;
 pub mod emoji;
 pub mod health;
+pub mod hotkey;
 pub mod media;
 mod host;
 pub mod session;
@@ -91,15 +92,25 @@ pub enum CallEvent {
     State(String),
     /// Your microphone is muted on Instagram's side.
     Muted(bool),
-    /// Voice activity, about 4 times a second while it changes.
-    Speaking { me: bool, them: bool },
+    /// Who's talking, when it changes: you, and the others by stream id.
+    Speaking { me: bool, peers: Vec<String> },
+    /// Everyone else in the call: (stream id, name if the page shows one).
+    Peers(Vec<(String, String)>),
     /// Your camera: whether Instagram lets you turn it on in this call, and whether it's on.
     Camera { available: bool, on: bool },
-    /// The other person's video appeared (`true`) or stopped.
-    Video(bool),
-    /// A JPEG video frame, small: theirs (`me: false`, ≤480 px) or your self view (≤200 px).
-    Frame { me: bool, jpeg: Vec<u8> },
+    /// Someone's video appeared (`true`) or stopped.
+    Video { peer: String, on: bool },
+    /// A small JPEG video frame: someone's (`peer`) or your self view (`me`).
+    Frame { me: bool, peer: String, jpeg: Vec<u8> },
+    /// Mics, cameras and speakers the call can use: (kind, id, label); kind is the browser's
+    /// "audioinput" / "videoinput" / "audiooutput".
+    Devices(Vec<(String, String, String)>),
+    /// Your screen share started or stopped; `error` says why it couldn't start.
+    Sharing { on: bool, error: Option<String> },
 }
+
+/// Your saved call devices as JSON (`{"mic":…,"cam":…,"speaker":…}`), handed to the next call page.
+pub static CALL_DEVICES: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 /// Standard base64 (call frames come from the page as base64 JPEG). `None` on bad input.
 pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
