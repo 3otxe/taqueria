@@ -336,34 +336,44 @@ impl InstagramDataSource {
         self.me();
         match self.client.inbox_raw_after(after) {
             Ok(v) => {
-                let page = api::parse_inbox(&v);
-                let next = page.next_cursor;
-                let inbox = page.items;
-                let mut threads: Vec<Thread> = inbox.iter().map(|t| self.thread_from(t)).collect();
-                // 1:1 partners' notes, refetched at most every 5 minutes each.
-                let partners: Vec<String> = inbox.iter().filter(|t| !t.is_group).filter_map(|t| t.user_ids.first().cloned()).filter(|id| !id.is_empty()).collect();
-                let notes = self.notes(&partners);
-                for (t, raw) in threads.iter_mut().zip(&inbox) {
-                    if !raw.is_group
-                        && let Some((text, audio)) = raw.user_ids.first().and_then(|id| notes.get(id).cloned().flatten())
-                    {
-                        t.note = Some(text);
-                        t.note_audio = audio;
-                    }
+                if after.is_none() {
+                    save_cache("inbox", &v);
                 }
-                let mut reg = self.reg.lock().unwrap();
-                for (fbid, tid) in api::parse_thread_ids(&v) {
-                    if let Some(x) = reg.threads.get_mut(&hash(&fbid)) {
-                        x.thread_id = tid;
-                    }
-                }
-                (threads, next)
+                self.threads_from_raw(&v, true)
             }
             Err(e) => {
                 eprintln!("[live] inbox: {e}");
                 (Vec::new(), None)
             }
         }
+    }
+
+    /// Threads of a raw inbox page; `notes` fetches the 1:1 partners' notes (network).
+    fn threads_from_raw(&self, v: &serde_json::Value, notes: bool) -> (Vec<Thread>, Option<String>) {
+        let page = api::parse_inbox(v);
+        let next = page.next_cursor;
+        let inbox = page.items;
+        let mut threads: Vec<Thread> = inbox.iter().map(|t| self.thread_from(t)).collect();
+        if notes {
+            // 1:1 partners' notes, refetched at most every 5 minutes each.
+            let partners: Vec<String> = inbox.iter().filter(|t| !t.is_group).filter_map(|t| t.user_ids.first().cloned()).filter(|id| !id.is_empty()).collect();
+            let notes = self.notes(&partners);
+            for (t, raw) in threads.iter_mut().zip(&inbox) {
+                if !raw.is_group
+                    && let Some((text, audio)) = raw.user_ids.first().and_then(|id| notes.get(id).cloned().flatten())
+                {
+                    t.note = Some(text);
+                    t.note_audio = audio;
+                }
+            }
+        }
+        let mut reg = self.reg.lock().unwrap();
+        for (fbid, tid) in api::parse_thread_ids(v) {
+            if let Some(x) = reg.threads.get_mut(&hash(&fbid)) {
+                x.thread_id = tid;
+            }
+        }
+        (threads, next)
     }
 
     fn people(&self, what: &str, r: Result<Vec<api::UserRef>, String>) -> Vec<u64> {
@@ -409,10 +419,19 @@ impl InstagramDataSource {
     }
 
     fn feed_page(&self, cursor: Option<&str>) -> Result<Vec<Post>, String> {
-        let page = self.client.feed(cursor)?;
+        let raw = self.client.feed_raw(cursor)?;
+        if cursor.is_none() {
+            save_cache("feed", &raw);
+        }
+        let page = api::parse_feed(&raw);
         self.reg.lock().unwrap().feed_cursor = page.next_cursor.clone();
         let posts: Vec<Post> = page.items.iter().filter_map(|p| self.post(p)).collect();
         let mut reg = self.reg.lock().unwrap();
+        if cursor.is_none() {
+            // A fresh first page replaces whatever was shown (the cached page too), so nothing in it is a repeat.
+            reg.feed_seen.clear();
+            reg.feed_recs = None;
+        }
         Ok(posts.into_iter().filter(|p| reg.feed_seen.insert(p.id)).collect())
     }
 
@@ -637,6 +656,22 @@ impl DataSource for InstagramDataSource {
             eprintln!("[live] feed: {e}");
             Vec::new()
         })
+    }
+
+    fn cached_feed(&self) -> Vec<Post> {
+        let Some(raw) = load_cache("feed") else { return Vec::new() };
+        let page = api::parse_feed(&raw);
+        let mut reg = self.reg.lock().unwrap();
+        // Paging from the cached page's cursor works until the real first page replaces it.
+        reg.feed_cursor = page.next_cursor.clone();
+        drop(reg);
+        let posts: Vec<Post> = page.items.iter().filter_map(|p| self.post(p)).collect();
+        let mut reg = self.reg.lock().unwrap();
+        posts.into_iter().filter(|p| reg.feed_seen.insert(p.id)).collect()
+    }
+
+    fn cached_threads(&self) -> Vec<Thread> {
+        load_cache("inbox").map(|v| self.threads_from_raw(&v, false).0).unwrap_or_default()
     }
 
     fn feed_more(&self) -> Vec<Post> {
@@ -1138,5 +1173,34 @@ mod tests {
         let b = r.user("bob", "", "");
         assert_eq!((a, b, r.user("alice", "", "")), (0, 1, 0));
         assert_eq!(r.users[1].name, "bob");
+    }
+}
+
+/// `<cache>\<account>-<what>.json`: the last first page of the feed / inbox, so they show
+/// instantly at launch. Per account, removed when you log out of it.
+fn cache_path(account: &str, what: &str) -> Option<std::path::PathBuf> {
+    Some(crate::settings::cache_dir().join(format!("{account}-{what}.json")))
+}
+
+fn save_cache(what: &str, v: &serde_json::Value) {
+    let Some(p) = cache_path(&crate::settings::account(), what) else { return };
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    // Write then rename, so a crash mid-write never leaves a half file to parse next launch.
+    let tmp = p.with_extension("tmp");
+    if serde_json::to_vec(v).ok().is_some_and(|b| std::fs::write(&tmp, b).is_ok()) {
+        let _ = std::fs::rename(&tmp, &p);
+    }
+}
+
+fn load_cache(what: &str) -> Option<serde_json::Value> {
+    serde_json::from_slice(&std::fs::read(cache_path(&crate::settings::account(), what)?).ok()?).ok()
+}
+
+/// Forget an account's cached feed and inbox (logging out).
+pub fn drop_cache(account: &str) {
+    for what in ["feed", "inbox"] {
+        if let Some(p) = cache_path(account, what) {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }

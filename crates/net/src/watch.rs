@@ -60,7 +60,8 @@ impl Default for Timing {
 
 impl Timing {
     fn inbox(&self, focused: bool, socket: bool) -> Duration {
-        let base = if focused { self.inbox_every } else { self.background_every };
+        // Game mode: the socket still pokes on new messages; the fallback poll backs off.
+        let base = if focused { self.inbox_every } else if crate::taskbar::game_running() { self.background_every * 3 } else { self.background_every };
         if socket { base.max(self.socket_every) } else { base }
     }
 

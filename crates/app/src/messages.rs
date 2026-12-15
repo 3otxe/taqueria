@@ -584,7 +584,27 @@ impl MessagesView {
             l.watch.set_focused(window.is_window_active());
         }
         let load = cx.spawn(async move |this, cx| {
-            let ((threads, next), my_note, tray) = cx.background_spawn(async move { (data.threads_page(), data.my_note(), data.notes_tray()) }).await;
+            let fresh = cx.background_spawn({
+                let data = data.clone();
+                async move { (data.threads_page(), data.my_note(), data.notes_tray()) }
+            });
+            // Last launch's inbox from disk, until the real one lands.
+            let cached = cx.background_spawn(async move { data.cached_threads() }).await;
+            if !cached.is_empty() {
+                this.update(cx, |v, cx| {
+                    if v.threads.is_some() {
+                        return;
+                    }
+                    crate::data::refresh_users(cx);
+                    let mut threads = cached;
+                    pin_sort(&mut threads);
+                    v.inbox.reset(threads.len());
+                    v.threads = Some(threads);
+                    cx.notify();
+                })
+                .ok();
+            }
+            let ((threads, next), my_note, tray) = fresh.await;
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
                 v.my_note = my_note;
@@ -878,8 +898,12 @@ impl MessagesView {
                 let name = thread_name(cx, t);
                 if self.focused {
                     crate::shell::toast(cx, name, t.preview.clone(), 2);
-                } else if let Some(l) = &self.live {
-                    l.toasts.show(&t.id.to_string(), &name, &t.preview);
+                } else {
+                    net::taskbar::flash();
+                    // Game mode: the badge and flash only, no pop-up over the game.
+                    if let Some(l) = self.live.as_ref().filter(|_| !net::taskbar::game_running()) {
+                        l.toasts.show(&t.id.to_string(), &name, &t.preview);
+                    }
                 }
             }
         }
@@ -2378,7 +2402,7 @@ impl MessagesView {
         cx.notify();
     }
 
-    fn open_new_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_new_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search..."));
         input.update(cx, |i, cx| i.focus(window, cx));
         let sub = cx.subscribe(&input, |this, input, ev: &InputEvent, cx| {
@@ -3384,7 +3408,8 @@ impl MessagesView {
                 .flex_1()
                 .min_h_0()
                 .relative()
-                .child(list(list_state, cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx))).size_full())
+                .child(list(list_state.clone(), cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx))).size_full())
+                .child(gpui_kit::base::Scrollbar::vertical(&list_state))
                 .children(pill_el)
                 .children(down_el)
                 .into_any_element()
@@ -4258,7 +4283,12 @@ impl Render for MessagesView {
                     })
                     .into_any_element()
             }
-            Some(_) => list(inbox_list, cx.processor(|this, ix, window, cx| this.render_inbox_row(ix, window, cx))).size_full().into_any_element(),
+            Some(_) => div()
+                .relative()
+                .size_full()
+                .child(list(inbox_list.clone(), cx.processor(|this, ix, window, cx| this.render_inbox_row(ix, window, cx))).size_full())
+                .child(gpui_kit::base::Scrollbar::vertical(&inbox_list))
+                .into_any_element(),
         };
 
         let pane: AnyElement = if self.pane.is_some() {

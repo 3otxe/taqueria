@@ -27,6 +27,8 @@ use windows_core::{HSTRING, PCWSTR, w};
 pub enum TrayEvent {
     Open,
     Quit,
+    /// A jump list task: 1-based index into `taskbar::JUMPS`.
+    Go(usize),
 }
 
 const CALLBACK: u32 = WM_APP + 1;
@@ -76,6 +78,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         };
         if event == WM_LBUTTONUP {
             send(TrayEvent::Open);
+            // A second launch from the jump list passes its target along.
+            if (1..=crate::taskbar::JUMPS.len()).contains(&wparam.0) {
+                send(TrayEvent::Go(wparam.0));
+            }
         } else if event == WM_RBUTTONUP {
             unsafe {
                 if let Ok(menu) = CreatePopupMenu() {
@@ -102,7 +108,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 /// The main window: this process's top-level window titled [`crate::APP_NAME`].
-fn main_window() -> Option<HWND> {
+pub(crate) fn main_window() -> Option<HWND> {
     struct Find {
         pid: u32,
         found: Option<HWND>,
@@ -148,7 +154,7 @@ pub fn claim_single_instance(wait: bool, quiet: bool) -> bool {
             let mut pid = 0u32;
             GetWindowThreadProcessId(tray, Some(&mut pid));
             let _ = AllowSetForegroundWindow(pid);
-            let _ = PostMessageW(Some(tray), CALLBACK, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
+            let _ = PostMessageW(Some(tray), CALLBACK, WPARAM(crate::taskbar::go_arg()), LPARAM(WM_LBUTTONUP as isize));
         }
         false
     }

@@ -30,6 +30,14 @@ pub trait DataSource: Send + Sync + 'static {
         (Vec::new(), None)
     }
     fn feed(&self) -> Vec<Post>;
+    /// The first feed page as saved at the last launch, shown while the real one loads.
+    fn cached_feed(&self) -> Vec<Post> {
+        Vec::new()
+    }
+    /// The first inbox page as saved at the last launch.
+    fn cached_threads(&self) -> Vec<Thread> {
+        Vec::new()
+    }
     fn stories(&self) -> Vec<Story>;
     /// Calls. Start rings the other side.
     fn call_start(&self, _thread: &Thread, _video: bool) -> Result<(), String> {

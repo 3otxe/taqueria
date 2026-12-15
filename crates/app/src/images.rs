@@ -172,15 +172,23 @@ fn blobs() -> &'static Mutex<Blobs> {
     BLOBS.get_or_init(|| Mutex::new(Blobs { budget: BLOB_BUDGET_BYTES, ..Default::default() }))
 }
 
-/// `%LOCALAPPDATA%\Lumen\cache\images`, created on first use; None if it can't be created.
-fn disk_dir() -> Option<&'static PathBuf> {
-    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let dir = base.join("Lumen").join("cache").join("images");
-        std::fs::create_dir_all(&dir).ok().map(|_| dir)
-    })
-    .as_ref()
+static DISK_DIR: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
+
+/// `<cache>\images` (see `settings::cache_dir`), created on first use; None if it can't be created.
+fn disk_dir() -> Option<PathBuf> {
+    DISK_DIR
+        .lock()
+        .unwrap()
+        .get_or_insert_with(|| {
+            let dir = crate::settings::cache_dir().join("images");
+            std::fs::create_dir_all(&dir).ok().map(|_| dir)
+        })
+        .clone()
+}
+
+/// The cache moved: look it up again on the next read or write.
+pub fn reset_disk_dir() {
+    *DISK_DIR.lock().unwrap() = None;
 }
 
 /// Encoded bytes of a CDN image: memory, then disk, then the network (which fills both).

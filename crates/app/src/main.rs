@@ -97,6 +97,12 @@ fn save_bounds(window: &gpui_kit::Window) {
 
 /// Tray icon: Open brings the window back, Quit exits.
 fn start_tray(cx: &mut gpui_kit::App) {
+    net::taskbar::GAME_MODE.store(settings::game_mode(), std::sync::atomic::Ordering::Relaxed);
+    std::thread::spawn(|| {
+        if let Err(e) = net::taskbar::set_jump_list() {
+            eprintln!("[jump list] {e}");
+        }
+    });
     use std::sync::{Arc, Mutex};
     #[derive(Default)]
     struct Mail {
@@ -126,6 +132,7 @@ fn start_tray(cx: &mut gpui_kit::App) {
         for e in events {
             match e {
                 net::tray::TrayEvent::Open => net::tray::show_main_window(),
+                net::tray::TrayEvent::Go(target) => cx.update(|cx| shell::jump(cx, target)),
                 net::tray::TrayEvent::Quit => cx.update(|cx| {
                     for w in cx.windows() {
                         let _ = w.update(cx, |_, window, _| save_bounds(window));

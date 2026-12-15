@@ -86,7 +86,8 @@ fn with_alpha(c: Hsla, a: f32) -> Hsla {
 
 /// Keyboard focus: tab stop + 2px accent ring, 2px off the edge, only for keyboard focus (focus-visible).
 /// Enter/Space fire `on_click` (GPUI synthesizes the click for focusable elements).
-fn focusable<E: InteractiveElement + StatefulInteractiveElement>(el: E, id: &ElementId, window: &mut Window, cx: &mut App) -> E {
+/// A Tab stop with the accent focus ring (keyboard focus only); Enter / Space click it.
+pub fn focusable<E: InteractiveElement + StatefulInteractiveElement>(el: E, id: &ElementId, window: &mut Window, cx: &mut App) -> E {
     let fh = window.use_keyed_state((id.clone(), "focus"), cx, |_, cx| cx.focus_handle()).read(cx).clone();
     let t = theme(cx);
     let ring = |spread: f32, color: Hsla| BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(spread), inset: false };
@@ -181,6 +182,12 @@ pub fn media_button(id: impl Into<ElementId>, icon: impl Into<SharedString>) -> 
 
 // ---------------------------------------------------------------------------------------------
 
+/// Clickable surfaces are buttons to screen readers (Narrator), named by `label`.
+fn accessible(el: gpui_kit::Stateful<Div>, button: bool, label: Option<SharedString>) -> gpui_kit::Stateful<Div> {
+    use gpui_kit::StatefulInteractiveElement as _;
+    el.when(button, |el| el.role(gpui_kit::Role::Button)).when_some(label, |el, l| el.aria_label(l))
+}
+
 /// A row/card/button surface with hover tint and spring press.
 #[derive(IntoElement)]
 pub struct Pressable {
@@ -192,12 +199,13 @@ pub struct Pressable {
     on_click: Option<ClickHandler>,
     tooltip: Option<SharedString>,
     shortcut: Option<SharedString>,
+    label: Option<SharedString>,
     children: Vec<AnyElement>,
 }
 
 impl Pressable {
     pub fn new(id: impl Into<ElementId>) -> Self {
-        Self { id: id.into(), base: div(), radius: radius::MD, fill: None, selected: false, on_click: None, tooltip: None, shortcut: None, children: Vec::new() }
+        Self { id: id.into(), base: div(), radius: radius::MD, fill: None, selected: false, on_click: None, tooltip: None, shortcut: None, label: None, children: Vec::new() }
     }
     pub fn radius(mut self, r: Pixels) -> Self {
         self.radius = r;
@@ -224,6 +232,11 @@ impl Pressable {
     /// Key hint shown after the tooltip label, e.g. "Ctrl+K". Needs `.tooltip`.
     pub fn shortcut(mut self, keys: impl Into<SharedString>) -> Self {
         self.shortcut = Some(keys.into());
+        self
+    }
+    /// Name read by screen readers when there's no tooltip to take it from.
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
         self
     }
 }
@@ -260,7 +273,7 @@ impl RenderOnce for Pressable {
                 .child(div().size_full().rounded(r).bg(tint)),
         );
         let on_click = self.on_click.clone();
-        let el = focusable(press_handlers(el, &state, true), &self.id, window, cx);
+        let el = accessible(focusable(press_handlers(el, &state, true), &self.id, window, cx), on_click.is_some(), self.label.or(self.tooltip.clone()));
         with_tip(el, self.tooltip, self.shortcut)
             .when_some(on_click, |el, f| el.cursor_pointer().on_click(move |e, w, cx| f(e, w, cx)))
             .children(self.children)
@@ -286,11 +299,12 @@ pub struct IconButton {
     on_click: Option<ClickHandler>,
     tooltip: Option<SharedString>,
     shortcut: Option<SharedString>,
+    label: Option<SharedString>,
 }
 
 impl IconButton {
     pub fn new(id: impl Into<ElementId>, icon: impl Into<SharedString>) -> Self {
-        Self { id: id.into(), icon: icon.into(), side: 20., color: None, fill: None, selected: false, on_click: None, tooltip: None, shortcut: None }
+        Self { id: id.into(), icon: icon.into(), side: 20., color: None, fill: None, selected: false, on_click: None, tooltip: None, shortcut: None, label: None }
     }
     pub fn side(mut self, s: f32) -> Self {
         self.side = s;
@@ -323,6 +337,11 @@ impl IconButton {
         self.shortcut = Some(keys.into());
         self
     }
+    /// Name read by screen readers when there's no tooltip to take it from.
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
 }
 
 impl RenderOnce for IconButton {
@@ -350,7 +369,7 @@ impl RenderOnce for IconButton {
                     .with_transformation(Transformation::scale(size(scale, scale))),
             );
         let on_click = self.on_click.clone();
-        let el = focusable(press_handlers(el, &state, true), &self.id, window, cx);
+        let el = accessible(focusable(press_handlers(el, &state, true), &self.id, window, cx), on_click.is_some(), self.label.or(self.tooltip.clone()));
         with_tip(el, self.tooltip, self.shortcut).when_some(on_click, |el, f| el.cursor_pointer().on_click(move |e, w, cx| f(e, w, cx)))
     }
 }

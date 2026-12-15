@@ -1,4 +1,5 @@
-//! First-run walkthrough: welcome, sign in, your accounts (add more, pick the default), done.
+//! First-run walkthrough: welcome, sign in, your accounts (add more, pick the default), where the
+//! cache goes, done.
 //! Replayable from More. Everything moves once and rests: staggered "confident pop" entrances,
 //! a glow field that glides to a new arrangement per step, one jelly pop when you're signed in.
 
@@ -18,7 +19,7 @@ const POP: Spring = Spring::new(0.44, 0.71);
 /// The glow field's slow glide between steps.
 const GLIDE: Spring = Spring::new(1.3, 0.95);
 const STAGGER_MS: u64 = 55;
-const STEPS: u8 = 4;
+const STEPS: u8 = 5;
 const WORD: &str = "taqueria";
 /// Its own warm palette, whatever your accent: salsa, amber, lime. Cream for the main button.
 const SALSA: u32 = 0xe8553d;
@@ -32,6 +33,7 @@ const SPOTS: [[(f32, f32, f32); 3]; STEPS as usize] = [
     [(0.18, 0.22, 0.62), (0.86, 0.30, 0.48), (0.55, 0.95, 0.55)],
     [(0.30, 0.10, 0.50), (0.92, 0.70, 0.60), (0.08, 0.85, 0.42)],
     [(0.75, 0.12, 0.55), (0.12, 0.50, 0.50), (0.70, 0.92, 0.50)],
+    [(0.15, 0.75, 0.60), (0.85, 0.15, 0.50), (0.60, 0.55, 0.40)],
     [(0.50, 0.40, 0.70), (0.10, 0.10, 0.40), (0.92, 0.90, 0.45)],
 ];
 
@@ -60,6 +62,12 @@ fn signed_in(cx: &gpui_kit::App) -> Option<mock::User> {
 }
 
 fn go(step: Option<u8>, this: &mut AppView, cx: &mut Context<AppView>) {
+    // When the next step's button lands under the cursor, the same click reaches it too: one step per 350 ms.
+    thread_local!(static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
+    if LAST.with(|l| l.get().is_some_and(|t| t.elapsed() < Duration::from_millis(350))) {
+        return;
+    }
+    LAST.with(|l| l.set(Some(Instant::now())));
     crate::settings::set_onboard_step(step);
     this.onboard = step;
     cx.notify();
@@ -216,6 +224,30 @@ pub fn view(step: u8, window: &mut Window, cx: &mut Context<AppView>) -> AnyElem
             ));
             parts.push(list.into_any_element());
             parts.push(primary("ob-next2", "Continue").on_click(cx.listener(|this, _, _, cx| go(Some(3), this, cx))).into_any_element());
+        }
+        3 => {
+            parts.push(div().size(px(96.)).rounded(radius::FULL).bg(t.surface3).flex().items_center().justify_center().child(icon("hard-drive", 36., t.text)).into_any_element());
+            parts.push(title("Where should the cache live?").into_any_element());
+            parts.push(body("taqueria keeps images and your last feed on disk so it opens instantly. Put it on whichever drive has room.".into()).into_any_element());
+            let dir = crate::settings::cache_dir();
+            parts.push(
+                Pressable::new("ob-cache")
+                    .radius(radius::XL)
+                    .fill(t.surface2.opacity(0.85))
+                    .w(px(360.))
+                    .h(px(56.))
+                    .px(px(14.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(icon("folder", 20., gpui_kit::rgb(AMBER).into()))
+                    .child(div().flex_1().min_w_0().truncate().type_style(Type::Callout).text_color(t.text).child(dir.display().to_string()))
+                    .child(div().type_style(Type::Caption).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("Change"))
+                    .on_click(|_, _, cx| crate::shell::move_cache(true, cx))
+                    .into_any_element(),
+            );
+            parts.push(primary("ob-next3", "Continue").on_click(cx.listener(|this, _, _, cx| go(Some(4), this, cx))).into_any_element());
         }
         _ => {
             let pop = staged("ob3-pop".into(), 60, Spring::JELLY, window, cx);

@@ -168,7 +168,26 @@ impl FeedView {
                 let data = data.clone();
                 async move { data.stories() }
             });
-            let suggested = cx.background_spawn(async move { data.suggested(5) });
+            let suggested = cx.background_spawn({
+                let data = data.clone();
+                async move { data.suggested(5) }
+            });
+            // Last launch's first page from disk, until the real one lands.
+            let cached = cx.background_spawn(async move { data.cached_feed() }).await;
+            if !cached.is_empty() {
+                this.update(cx, |v, cx| {
+                    if v.loaded {
+                        return;
+                    }
+                    crate::data::refresh_users(cx);
+                    v.list.reset(cached.len() + 2);
+                    v.posts = cached;
+                    v.loaded = true;
+                    v.appear.animate_to(1.0);
+                    cx.notify();
+                })
+                .ok();
+            }
             let posts = posts.await;
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
@@ -951,7 +970,15 @@ impl Render for FeedView {
                         .flex()
                         .flex_row()
                         .opacity(a)
-                        .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_item(ix, window, cx))).flex_1().h_full())
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .h_full()
+                                .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_item(ix, window, cx))).size_full())
+                                // Overlay scrollbar: shows while scrolling, then fades.
+                                .child(gpui_kit::base::Scrollbar::vertical(&self.list)),
+                        )
                         .when(wide, |d| d.child(self.rail(rail_x, window, cx))),
                 )
             })

@@ -136,6 +136,24 @@ pub fn open_profile(cx: &mut gpui_kit::App, user: u64) {
     }); });
 }
 
+/// Go where a jump list task points (1-based `net::taskbar::JUMPS`): Home, Messages,
+/// Notifications, or a new message.
+pub fn jump(cx: &mut gpui_kit::App, target: usize) {
+    let Some((app, window)) = cx.try_global::<Navigator>().map(|n| (n.app.clone(), n.window)) else { return };
+    cx.defer(move |cx| { let _ = window.update(cx, |_, window, cx| {
+        let _ = app.update(cx, |a, cx| match target {
+            1 => a.select(Section::Home, cx),
+            2 => a.select(Section::Messages, cx),
+            3 => a.set_panel(Some(Panel::Notifications), window, cx),
+            4 => {
+                a.select(Section::Messages, cx);
+                a.messages.update(cx, |m, cx| m.open_new_message(window, cx));
+            }
+            _ => {}
+        });
+    }); });
+}
+
 /// Open `@name`'s profile from a mention: a known user at once, else Instagram's search for the exact name.
 pub fn open_username(cx: &mut gpui_kit::App, name: &str) {
     let name = name.to_lowercase();
@@ -200,6 +218,31 @@ pub fn toast(cx: &mut gpui_kit::App, title: impl Into<SharedString>, body: impl 
     cx.defer(move |cx| {
         let _ = app.update(cx, |a, cx| a.toasts.update(cx, |t, cx| t.push(title, body, kind, cx)));
     });
+}
+
+/// Move the disk cache: a folder picker (`pick`), else back to the default; the move runs in the
+/// background and ends with a toast.
+pub fn move_cache(pick: bool, cx: &mut gpui_kit::App) {
+    let picked = pick.then(|| cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Keep the cache here".into()) }));
+    cx.spawn(async move |cx| {
+        let dir = match picked {
+            Some(p) => {
+                let Ok(Ok(Some(mut paths))) = p.await else { return };
+                let Some(dir) = paths.pop() else { return };
+                Some(dir)
+            }
+            None => None,
+        };
+        let r = cx.background_executor().spawn(async move { crate::settings::move_cache(dir) }).await;
+        cx.update(|cx| {
+            match r {
+                Ok(p) => toast(cx, "Cache moved", p.display().to_string(), 1),
+                Err(e) => toast(cx, "Couldn't move the cache", e, 3),
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
 }
 
 /// Pop a right-click menu open at `pos` from anywhere (see `ctxmenu`).
@@ -340,6 +383,8 @@ pub struct AppView {
     collection_err: Option<String>,
     /// A downloaded, verified update: its version and installer. Shown as a title-bar pill.
     update_ready: Option<(String, std::path::PathBuf)>,
+    /// The "update ready" popup is up; Later hides it and leaves the title-bar pill.
+    update_prompt: bool,
     _update: Option<gpui_kit::Task<()>>,
     /// The Suggested page's people; `None` while loading.
     suggested: Option<Vec<crate::data::Suggestion>>,
@@ -400,6 +445,11 @@ impl AppView {
         window.focus(&focus, cx);
         let app = cx.entity().downgrade();
         cx.set_global(Navigator { app, window: window.window_handle() });
+        // Started from the jump list: go there once this view exists (`jump` defers).
+        match net::taskbar::go_arg() {
+            0 => {}
+            go => jump(cx, go),
+        }
         Self {
             section: Section::Home,
             media_view: None,
@@ -417,6 +467,7 @@ impl AppView {
             collection_err: None,
             suggested: None,
             update_ready: None,
+            update_prompt: false,
             _update: None,
             profile_user: 0,
             collection: None,
@@ -642,7 +693,7 @@ impl AppView {
                     if !fresh.is_empty() {
                         cx.update(|cx| {
                             crate::data::refresh_users(cx);
-                            if away {
+                            if away && !net::taskbar::game_running() {
                                 for a in fresh.iter().take(3) {
                                     let name = crate::data::user(cx, a.user).username.to_string();
                                     let line = if a.text.starts_with(&name) { a.text.clone() } else { format!("{name} {}", a.text) };
@@ -677,6 +728,7 @@ impl AppView {
                     Ok(Some(ready)) => {
                         let _ = this.update(cx, |v, cx| {
                             v.update_ready = Some(ready);
+                            v.update_prompt = true;
                             cx.notify();
                         });
                         return;
@@ -694,6 +746,8 @@ impl AppView {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
                 let ok = this.update(cx, |v, cx| {
+                    // Taskbar badge: only a change does any work.
+                    net::taskbar::set_badge(v.messages.read(cx).unread_threads());
                     let h = net::health::state();
                     // The sign-in step moves on by itself once Instagram's login lands.
                     if h != v.health || v.onboard == Some(1) {
@@ -1155,6 +1209,62 @@ impl AppView {
     }
 
     /// Keyboard shortcuts dialog: the bindings registered in main.rs.
+    /// "Update ready" popup: shown once the new version is downloaded and verified.
+    fn update_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (version, setup) = self.update_ready.clone().filter(|_| self.update_prompt)?;
+        let t = theme(cx).clone();
+        let p = crate::widgets::enter("update-dialog", Spring::SMOOTH, window, cx);
+        let button = |id: &'static str, label: &'static str, fill: gpui_kit::Hsla, text: gpui_kit::Hsla| {
+            Pressable::new(id).radius(radius::MD).fill(fill).h(px(36.)).px(px(16.)).flex().items_center().justify_center().child(div().type_style(Type::BodyStrong).text_color(text).child(label))
+        };
+        Some(
+            div()
+                .id("update-layer")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.update_prompt = false;
+                    cx.notify();
+                }))
+                .child(div().absolute().inset_0().bg(t.scrim).opacity(0.5 * p.clamp(0., 1.)))
+                .child(
+                    div()
+                        .id("update-card")
+                        .absolute()
+                        .top(px(140. - 12. * (1. - p)))
+                        .left(gpui_kit::relative(0.5))
+                        .ml(px(-200.))
+                        .w(px(400.))
+                        .opacity(p.clamp(0., 1.))
+                        .p(px(24.))
+                        .rounded(radius::XL)
+                        .bg(t.surface3)
+                        .shadow(t.e3())
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(div().type_style(Type::Headline).text_color(t.text).child(format!("taqueria {version} is ready")))
+                        .child(div().type_style(Type::Body).text_color(t.text_secondary).child("It's downloaded and verified. Restart to install it; your sign-ins and settings stay."))
+                        .child(
+                            div()
+                                .mt(px(12.))
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(button("update-later", "Later", t.surface2, t.text).on_click(cx.listener(|this, _, _, cx| {
+                                    this.update_prompt = false;
+                                    cx.notify();
+                                })))
+                                .child(button("update-now", "Restart now", t.accent_fill, t.on_accent_fill).on_click(move |_, _, cx| restart_to_update(&setup, cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn shortcuts_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = self.shortcuts_p.value();
         if p < 0.01 {
@@ -1285,8 +1395,10 @@ impl AppView {
             _ => None,
         };
         let (hover, down, up) = (state.clone(), state.clone(), state);
-        div()
-            .id(id)
+        let el = div()
+            .id(id.clone())
+            .role(gpui_kit::Role::Button)
+            .aria_label(label)
             .h(px(NAV_ITEM))
             .w_full()
             .flex_shrink_0()
@@ -1299,6 +1411,7 @@ impl AppView {
             .overflow_hidden()
             .cursor_pointer()
             .hover(|s| s.bg(t.overlay_hover))
+            .active(|s| s.bg(t.overlay_press))
             .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                 hover.update(cx, |a, cx| {
                     a.animate_to(if *h { 1.05 } else { 1.0 });
@@ -1325,8 +1438,8 @@ impl AppView {
                     .font_weight(if active { FontWeight::BOLD } else { FontWeight::NORMAL })
                     .text_color(t.text)
                     .child(label),
-            )
-            .into_any_element()
+            );
+        ui::focusable(el, &gpui_kit::ElementId::Name(id), window, cx).into_any_element()
     }
 
     /// The "More" popover: settings, theme switch, and placeholders.
@@ -1404,10 +1517,16 @@ impl AppView {
     fn title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let maximized = window.is_maximized();
-        let caption = |id: &'static str, icon_name: &'static str, area: WindowControlArea, close: bool| {
+        // Windows' own caption glyphs; MDL2 Assets ships on both Windows 10 and 11.
+        let glyph_font = "Segoe MDL2 Assets";
+        let caption = |id: &'static str, glyph: &'static str, label: &'static str, area: WindowControlArea, close: bool| {
             let hover = if close { gpui_kit::rgb(0xc42b1c).into() } else { t.overlay_hover };
+            let press = if close { gpui_kit::Hsla::from(gpui_kit::rgb(0xc42b1c)).opacity(0.85) } else { t.overlay_press };
+            let mark = |color: gpui_kit::Hsla| div().font_family(glyph_font).text_size(px(10.)).text_color(color).child(glyph);
             div()
                 .id(id)
+                .role(gpui_kit::Role::Button)
+                .aria_label(label)
                 .group(id)
                 .relative()
                 .w(px(46.))
@@ -1416,10 +1535,11 @@ impl AppView {
                 .items_center()
                 .justify_center()
                 .hover(move |s| s.bg(hover))
+                .active(move |s| s.bg(press))
                 .window_control_area(area)
-                .child(div().group_hover(id, move |s| if close { s.opacity(0.) } else { s }).child(icon(icon_name, 14., t.text_secondary)))
+                .child(div().group_hover(id, move |s| if close { s.opacity(0.) } else { s }).child(mark(t.text)))
                 // The glyph's colour is fixed, so the close X gets a white twin that fades in on the red.
-                .when(close, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().opacity(0.).group_hover(id, |s| s.opacity(1.)).child(icon(icon_name, 14., gpui_kit::white()))))
+                .when(close, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().opacity(0.).group_hover(id, |s| s.opacity(1.)).child(mark(gpui_kit::white()))))
         };
         div()
             .id("title-bar")
@@ -1478,20 +1598,12 @@ impl AppView {
                         .flex()
                         .items_center()
                         .child(div().type_style(Type::Caption).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent_fill).child(format!("Update to {version} · Restart")))
-                        .on_click(move |_, _, cx| {
-                            if cx.try_global::<crate::call::Call>().is_some_and(|c| c.thread.is_some()) {
-                                return toast(cx, "Finish your call first", "taqueria restarts to update.", 2);
-                            }
-                            match net::update::apply(&setup) {
-                                Ok(()) => cx.quit(),
-                                Err(e) => toast(cx, "Couldn't start the update", e.to_string(), 3),
-                            }
-                        }),
+                        .on_click(move |_, _, cx| restart_to_update(&setup, cx)),
                 )
             })
-            .child(caption("min", "minus", WindowControlArea::Min, false))
-            .child(caption("max", if maximized { "copy" } else { "square" }, WindowControlArea::Max, false))
-            .child(caption("close", "x", WindowControlArea::Close, true))
+            .child(caption("min", "\u{E921}", "Minimize", WindowControlArea::Min, false))
+            .child(caption("max", if maximized { "\u{E923}" } else { "\u{E922}" }, if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
+            .child(caption("close", "\u{E8BB}", "Close", WindowControlArea::Close, true))
     }
 
     /// Instagram's nav: items stacked from the top, More pinned to the bottom. Wide with labels from
@@ -1605,6 +1717,7 @@ impl AppView {
     }
 
     fn settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::StatefulInteractiveElement as _;
         let t = theme(cx).clone();
         let look = *cx.global::<ui::Appearance>();
         let mode = t.mode;
@@ -1621,7 +1734,9 @@ impl AppView {
                 .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(hint))
         };
         div()
+            .id("settings-page")
             .size_full()
+            .overflow_y_scroll()
             .p(px(32.))
             .flex()
             .flex_col()
@@ -1683,6 +1798,14 @@ impl AppView {
                 }))
             })
             .child({
+                let on = crate::settings::game_mode();
+                row("set-game", "Game mode", if on { "On: while a fullscreen game runs, no pop-ups and lighter background checks. Calls still ring." } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::settings::set("game_mode", !on);
+                    net::taskbar::GAME_MODE.store(!on, std::sync::atomic::Ordering::Relaxed);
+                    cx.notify();
+                }))
+            })
+            .child({
                 let on = crate::settings::start_with_windows();
                 row("set-autostart", "Start taqueria with Windows", if on { "On: starts hidden in the tray" } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
                     match net::tray::set_start_with_windows(!on) {
@@ -1691,6 +1814,37 @@ impl AppView {
                     }
                     cx.notify();
                 }))
+            })
+            .child({
+                let dir = crate::settings::cache_dir();
+                let custom = dir != crate::settings::default_cache_dir();
+                div()
+                    .w(px(420.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(row("set-cache", "Cache location", "Images and your last feed, so taqueria opens instantly. Click to move it.").on_click(|_, _, cx| move_cache(true, cx)))
+                    .child(
+                        div()
+                            .px_4()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().type_style(Type::Caption).text_color(t.text_tertiary).child(dir.display().to_string()))
+                            .when(custom, |d| {
+                                d.child(
+                                    ui::Pressable::new("set-cache-reset")
+                                        .radius(radius::FULL)
+                                        .px(px(10.))
+                                        .h(px(24.))
+                                        .flex()
+                                        .items_center()
+                                        .child(div().type_style(Type::Caption).text_color(t.text_secondary).child("Use default"))
+                                        .on_click(|_, _, cx| move_cache(false, cx)),
+                                )
+                            }),
+                    )
             })
             .child(div().type_style(Type::Micro).text_color(t.text_tertiary).mt_4().child("DEBUG"))
             .child(row("set-toast", "Show a toast", "Stacks; × or swipe right to dismiss").on_click(cx.listener(|this, _, _, cx| {
@@ -1702,6 +1856,12 @@ impl AppView {
                         t.push_random(cx)
                     }
                 });
+            })))
+            .child(row("set-update", "Preview the update popup", "What shows when a new version is ready").on_click(cx.listener(|this, _, _, cx| {
+                // A dummy setup path: "Restart now" just fails with a toast here.
+                this.update_ready.get_or_insert_with(|| ("0.0.0".into(), std::path::PathBuf::from("preview")));
+                this.update_prompt = true;
+                cx.notify();
             })))
             .child(row("set-slow", "Slow motion (0.2×)", "F11").on_click(cx.listener(|_, _, w, cx| w.dispatch_action(Box::new(ToggleSlowMotion), cx))))
             .child(row("set-fps", "Frame-time overlay", "F12").on_click(cx.listener(|_, _, w, cx| w.dispatch_action(Box::new(ToggleFrameOverlay), cx))))
@@ -1935,6 +2095,7 @@ impl Render for AppView {
             .children(self.accounts_dialog(window, cx).map(|el| trapped("accounts", el, window, cx)))
             .when_some(self.palette.clone(), |d, p| d.child(trapped("palette", p, window, cx)))
             .children(self.shortcuts_dialog(cx).map(|el| trapped("shortcuts", el, window, cx)))
+            .children(self.update_dialog(window, cx).map(|el| trapped("update", el, window, cx)))
             .when_some(self.onboard, |d, step| d.child(trapped("onboard", crate::onboarding::view(step, window, cx), window, cx)))
             // A call stays reachable everywhere: the strip unless its chat's panel is on screen.
             .children({
@@ -1946,6 +2107,17 @@ impl Render for AppView {
             .child(self.ctx_menu.clone())
             // Above everything, like the browser's autoscroll marker.
             .children(crate::smooth_scroll::indicator(window, cx))
+    }
+}
+
+/// Run the downloaded installer and quit; it installs over this copy and starts the new one.
+fn restart_to_update(setup: &std::path::Path, cx: &mut gpui_kit::App) {
+    if cx.try_global::<crate::call::Call>().is_some_and(|c| c.thread.is_some()) {
+        return toast(cx, "Finish your call first", "taqueria restarts to update.", 2);
+    }
+    match net::update::apply(setup) {
+        Ok(()) => cx.quit(),
+        Err(e) => toast(cx, "Couldn't start the update", e.to_string(), 3),
     }
 }
 

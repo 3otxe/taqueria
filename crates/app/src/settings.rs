@@ -99,6 +99,11 @@ pub fn tray() -> bool {
     read()["tray"].as_bool().unwrap_or(true)
 }
 
+/// Quiet while a fullscreen game runs (default on).
+pub fn game_mode() -> bool {
+    read()["game_mode"].as_bool().unwrap_or(true)
+}
+
 /// Lumen starts (hidden in the tray) when you sign in to Windows.
 pub fn start_with_windows() -> bool {
     read()["start_with_windows"].as_bool().unwrap_or(false)
@@ -132,18 +137,68 @@ pub fn default_account() -> String {
 pub fn onboard_step() -> Option<u8> {
     match read()["onboard"].as_u64() {
         None => Some(0),
+        // 4 (an older "finished") and 100 both mean done.
         Some(s) => (s < 4).then_some(s as u8),
     }
 }
 
-/// `None` marks onboarding finished.
+/// `None` marks onboarding finished. Stored steps stop at 3, since 4 meant "finished" before the
+/// cache step was added; quitting on the last step resumes one step early.
 pub fn set_onboard_step(step: Option<u8>) {
     let mut v = read();
-    v["onboard"] = step.map_or(4, u64::from).into();
+    v["onboard"] = step.map_or(100, |s| u64::from(s.min(3))).into();
     if let Some(d) = path().parent() {
         let _ = std::fs::create_dir_all(d);
     }
     write(&v);
+}
+
+/// Where the disk cache (images, last feed and inbox) lives: `%LOCALAPPDATA%\Lumen\cache` unless moved.
+pub fn cache_dir() -> PathBuf {
+    read()["cache_dir"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(default_cache_dir)
+}
+
+pub fn default_cache_dir() -> PathBuf {
+    path().with_file_name("cache")
+}
+
+/// Move the cache into `<picked>\taqueria-cache` (or back to the default with `None`). Blocking:
+/// files move by rename on the same drive, else copy then delete. Returns the new folder.
+pub fn move_cache(picked: Option<PathBuf>) -> Result<PathBuf, String> {
+    let old = cache_dir();
+    let new = picked.map_or_else(default_cache_dir, |p| p.join("taqueria-cache"));
+    if new == old {
+        return Ok(new);
+    }
+    if new.starts_with(&old) {
+        return Err("That folder is inside the current cache".into());
+    }
+    std::fs::create_dir_all(&new).map_err(|e| format!("Can't use that folder: {e}"))?;
+    move_tree(&old, &new).map_err(|e| format!("Moving the cache failed: {e}"))?;
+    let mut v = read();
+    v["cache_dir"] = if new == default_cache_dir() { serde_json::Value::Null } else { new.to_string_lossy().into_owned().into() };
+    write(&v);
+    crate::images::reset_disk_dir();
+    // Only ever our own folder: the default one or a `taqueria-cache` we made.
+    if old == default_cache_dir() || old.file_name().is_some_and(|n| n == "taqueria-cache") {
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    Ok(new)
+}
+
+fn move_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let Ok(rd) = std::fs::read_dir(from) else { return Ok(()) };
+    for e in rd.flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type()?.is_dir() {
+            std::fs::create_dir_all(&dst)?;
+            move_tree(&src, &dst)?;
+        } else if std::fs::rename(&src, &dst).is_err() {
+            std::fs::copy(&src, &dst)?;
+            let _ = std::fs::remove_file(&src);
+        }
+    }
+    Ok(())
 }
 
 /// Each account signs in with its own WebView2 profile, so sessions never mix.
@@ -182,6 +237,7 @@ pub fn forget_account(id: &str) {
     let mut v = read();
     v["accounts"] = list.iter().map(|(id, u)| serde_json::json!({ "id": id, "username": u })).collect::<Vec<_>>().into();
     write(&v);
+    crate::live::drop_cache(id);
 }
 
 /// Restart Lumen signed in as account `id` (a new id: Instagram's sign-in opens for it).
