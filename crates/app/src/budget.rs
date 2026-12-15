@@ -1,6 +1,6 @@
 //! Whole-app memory budget: taqueria and its WebView2
 //! processes stay under 250 MB as Task Manager counts them. Every 10 s the total is read; past
-//! `TRIM_AT` the caches are dropped (visible images come back from the disk cache) and unused pages
+//! `TRIM_AT` the caches drop what's off screen (it comes back from the disk cache) and unused pages
 //! go back to Windows. Calls trim first too, so their start-up doesn't stack on full caches.
 
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ pub fn start(cx: &mut App) {
     .detach();
 }
 
-/// Drop every cache and hand unused pages back to Windows. Outside render only.
+/// Drop what the caches hold off screen and hand unused pages back to Windows. Outside render only.
 pub fn trim(cx: &mut App, why: &str) {
     crate::images::trim(cx);
     crate::anim::trim(cx);

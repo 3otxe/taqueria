@@ -1,5 +1,6 @@
 //! Image downloads from Instagram's CDN with Windows' own HTTP stack (WinHTTP). CDN URLs are
-//! signed and public, so no cookies are sent; only Instagram's image hosts are allowed.
+//! signed and public, so no cookies are sent; only Instagram's image hosts are allowed. Also
+//! taqueria's own update checks and downloads, from GitHub only.
 
 use std::sync::OnceLock;
 
@@ -45,6 +46,22 @@ impl Drop for Handle {
 /// Blocking GET of an allowed CDN URL. Call from a worker thread.
 pub fn get(url: &str) -> Result<Vec<u8>, String> {
     let (host, path) = allowed(url).ok_or_else(|| "not an Instagram CDN URL".to_owned())?;
+    // JPEG decodes everywhere; ask for it rather than HEIC/AVIF.
+    fetch(host, path, "Accept: image/jpeg,image/webp;q=0.9,*/*;q=0.5\r\n", MAX_BYTES)
+}
+
+/// Blocking GET from GitHub (release info and downloads; WinHTTP follows GitHub's redirect to its
+/// download host itself). Call from a worker thread.
+pub fn get_github(url: &str, max: usize) -> Result<Vec<u8>, String> {
+    let rest = url.strip_prefix("https://").ok_or("not https")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if !matches!(host, "api.github.com" | "github.com") {
+        return Err(format!("{host} isn't GitHub"));
+    }
+    fetch(host, path, "Accept: application/vnd.github+json, application/octet-stream\r\n", max)
+}
+
+fn fetch(host: &str, path: &str, accept: &str, max: usize) -> Result<Vec<u8>, String> {
     let s = session()?;
     unsafe {
         let conn = Handle(WinHttpConnect(s.0, &HSTRING::from(host), 443, 0));
@@ -56,8 +73,7 @@ pub fn get(url: &str) -> Result<Vec<u8>, String> {
         if req.0.is_null() {
             return Err("open request failed".into());
         }
-        // JPEG decodes everywhere; ask for it rather than HEIC/AVIF.
-        let headers: Vec<u16> = "Accept: image/jpeg,image/webp;q=0.9,*/*;q=0.5\r\n".encode_utf16().collect();
+        let headers: Vec<u16> = accept.encode_utf16().collect();
         WinHttpSendRequest(req.0, Some(&headers), None, 0, 0, 0).map_err(|e| format!("send: {e}"))?;
         WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(|e| format!("receive: {e}"))?;
         let mut status = 0u32;
@@ -76,8 +92,8 @@ pub fn get(url: &str) -> Result<Vec<u8>, String> {
                 return Ok(out);
             }
             out.extend_from_slice(&buf[..read as usize]);
-            if out.len() > MAX_BYTES {
-                return Err("image too large".into());
+            if out.len() > max {
+                return Err("response too large".into());
             }
         }
     }

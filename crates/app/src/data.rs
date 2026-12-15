@@ -61,7 +61,7 @@ pub trait DataSource: Send + Sync + 'static {
         Vec::new()
     }
     /// "Suggested for you".
-    fn suggested(&self) -> Vec<Suggestion> {
+    fn suggested(&self, _count: u32) -> Vec<Suggestion> {
         Vec::new()
     }
     /// A profile; `user` 0 is you. `None` if it can't be loaded.

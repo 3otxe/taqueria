@@ -211,6 +211,8 @@ pub struct InboxThread {
     pub viewer_fbid: String,
     /// The newest message the inbox query includes, for the row preview.
     pub last_message: Option<DirectMessage>,
+    /// "Liked your message" / "Reacted 💞 to your message", when a reaction is newer than that.
+    pub reaction_preview: Option<String>,
     pub is_group: bool,
     pub pinned: bool,
     /// Newest read-receipt watermark (ms) of anyone in the thread but you; 0 when unknown.
@@ -732,7 +734,12 @@ impl Client {
 
     /// Someone's reposts grid.
     pub fn reposts(&self, user_id: &str) -> Result<Vec<Post>, String> {
-        let v = self.call(REPOSTS, &json!({ "user_id": user_id }))?;
+        // Without its relay-provider flags Instagram answers `missing_required_variable_value`.
+        let t = self.tokens()?;
+        let v = self.call(
+            REPOSTS,
+            &json!({ "user_id": user_id, "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": false, "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": t.knob("14") }),
+        )?;
         let posts = media_list(&v["data"]);
         if posts.is_empty() {
             let keys: Vec<&String> = v["data"].as_object().map(|o| o.keys().collect()).unwrap_or_default();
@@ -1558,6 +1565,20 @@ pub fn parse_tray(v: &Value) -> Vec<TrayReel> {
         .collect()
 }
 
+/// Instagram's own row wording (its `IGDReactionSnippetGenerator`) from the log entry's generic
+/// "Liked a message" / "Reacted 💞 to a message": yours, theirs in a 1:1, or someone's in a group.
+pub fn reaction_preview(snippet: &str, mine: bool, group: bool, reactor: Option<&str>) -> String {
+    let emoji = snippet.strip_prefix("Reacted ").and_then(|s| s.split(" to ").next()).filter(|e| !matches!(*e, "\u{2764}" | "\u{2764}\u{fe0f}"));
+    match (mine, group, emoji) {
+        (true, _, None) => "You liked a message".into(),
+        (true, _, Some(e)) => format!("You reacted {e} to a message"),
+        (false, false, None) => "Liked your message".into(),
+        (false, false, Some(e)) => format!("Reacted {e} to your message"),
+        (false, true, None) => format!("{} liked your message", reactor.unwrap_or("Someone")),
+        (false, true, Some(e)) => format!("{} reacted {e} to your message", reactor.unwrap_or("Someone")),
+    }
+}
+
 pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
     // Inbox: `get_slide_mailbox_for_iris_subscription`; older pages: `fetch__SlideMailbox`; requests folder: `get_slide_mailbox`.
     let root = ["get_slide_mailbox_for_iris_subscription", "fetch__SlideMailbox", "get_slide_mailbox"].iter().map(|k| &v["data"][*k]).find(|r| r.is_object()).unwrap_or(&Value::Null);
@@ -1567,7 +1588,25 @@ pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
             let t = &n["as_ig_direct_thread"];
             let me = s(&t["viewer"]["interop_messaging_user_fbid"]);
             let receipts = t["slide_read_receipts"].as_array().cloned().unwrap_or_default();
-            let last_message = parse_messages(t).into_iter().filter(|m| !m.log).max_by_key(|m| m.timestamp_ms);
+            let msgs = parse_messages(t);
+            // Inbox messages carry only the sender's messaging id; the thread's users map it to a name.
+            let name_of = |fbid: &str| t["users"].as_array().into_iter().flatten().find(|u| s(&u["interop_messaging_user_fbid"]) == fbid).map(|u| s(&u["username"])).filter(|n| !n.is_empty());
+            let last_message = msgs.iter().filter(|m| !m.log).max_by_key(|m| m.timestamp_ms).cloned().map(|mut m| {
+                if m.sender_username.is_empty() {
+                    m.sender_username = name_of(&m.sender_fbid).unwrap_or_default();
+                }
+                m
+            });
+            let is_group = t["is_group"].as_bool().unwrap_or(false);
+            // A reaction newer than the last message is what Instagram's row shows instead.
+            let reaction_preview = msgs
+                .iter()
+                .filter(|m| m.log && (m.snippet.starts_with("Liked") || m.snippet.starts_with("Reacted")))
+                .max_by_key(|m| m.timestamp_ms)
+                .filter(|r| last_message.as_ref().is_none_or(|l| r.timestamp_ms > l.timestamp_ms))
+                .map(|r| {
+                    reaction_preview(&r.snippet, r.sender_fbid == me, is_group, name_of(&r.sender_fbid).as_deref())
+                });
             // `marked_as_unread` is only the manual "Mark as unread" flag; real unread is a message from
             // someone else newer than your own read watermark. No receipt of yours = treat as read.
             let my_wm = receipts.iter().find(|r| s(&r["participant_fbid"]) == me).and_then(|r| num(&r["watermark_timestamp_ms"]));
@@ -1584,7 +1623,8 @@ pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
                 muted: t["is_muted"].as_bool().unwrap_or(false),
                 viewer_fbid: s(&t["viewer"]["interop_messaging_user_fbid"]),
                 last_message,
-                is_group: t["is_group"].as_bool().unwrap_or(false),
+                reaction_preview,
+                is_group,
                 pinned: t["is_pin"].as_bool().unwrap_or(false),
                 image_url: ["thread_image", "image", "group_image", "thread_picture"].iter().find_map(|k| first_url(&t[*k])).unwrap_or_default(),
                 seen_by_others_ms: {
@@ -1917,7 +1957,7 @@ mod tests {
             "edges":[{"node":{"id":"fb1","as_ig_direct_thread":{"thread_key":"k1","thread_title":"T","users":[{"username":"a"}],"last_activity_timestamp_ms":"1700","marked_as_unread":true,"is_muted":false,"viewer":{"interop_messaging_user_fbid":"v9"}}}}],
             "page_info":{"has_next_page":false,"end_cursor":"z"}}}}});
         let p = parse_inbox(&inbox);
-        assert_eq!(p.items[0], InboxThread { id: "fb1".into(), thread_key: "k1".into(), title: "T".into(), usernames: vec!["a".into()], avatar_urls: vec![String::new()], user_ids: vec![String::new()], last_activity_ms: 1700, unread: true, muted: false, viewer_fbid: "v9".into(), last_message: None, is_group: false, pinned: false, seen_by_others_ms: 0, image_url: String::new() });
+        assert_eq!(p.items[0], InboxThread { id: "fb1".into(), thread_key: "k1".into(), title: "T".into(), usernames: vec!["a".into()], avatar_urls: vec![String::new()], user_ids: vec![String::new()], last_activity_ms: 1700, unread: true, muted: false, viewer_fbid: "v9".into(), last_message: None, reaction_preview: None, is_group: false, pinned: false, seen_by_others_ms: 0, image_url: String::new() });
         assert_eq!(p.next_cursor, None);
         let msgs = json!({"data":{"x":{"slide_messages":{"edges":[{"node":{"message_id":"m1","sender_fbid":"s","text_body":"yo","timestamp_ms":"9"}}]}}}});
         assert_eq!(parse_messages(&msgs), vec![DirectMessage { id: "m1".into(), sender_fbid: "s".into(), text: Some("yo".into()), timestamp_ms: 9, ..Default::default() }]);
@@ -1946,6 +1986,15 @@ mod tests {
         let (m, next) = parse_messages_page(&page(one, false));
         assert_eq!((m.len(), next.as_deref()), (1, Some("c9")));
         assert_eq!(parse_messages_page(&page(json!([]), true)), (vec![], None), "an empty page is the start of the chat");
+    }
+
+    #[test]
+    fn reaction_preview_wording() {
+        assert_eq!(reaction_preview("Liked a message", false, false, None), "Liked your message");
+        assert_eq!(reaction_preview("Reacted 💞 to a message", false, false, None), "Reacted 💞 to your message");
+        assert_eq!(reaction_preview("Reacted ❤️ to a message", false, false, None), "Liked your message");
+        assert_eq!(reaction_preview("Liked a message", false, true, Some("alex")), "alex liked your message");
+        assert_eq!(reaction_preview("Reacted 😂 to a message", true, true, None), "You reacted 😂 to a message");
     }
 
     #[test]

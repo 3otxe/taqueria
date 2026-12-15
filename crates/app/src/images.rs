@@ -8,7 +8,7 @@ use std::{
     hash::{Hash, Hasher},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, RwLock},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, RenderImage};
@@ -43,7 +43,12 @@ impl ImageKey {
 struct Entry {
     image: Arc<RenderImage>,
     last_used: u64,
+    /// When it was last drawn: a memory trim keeps what's on screen.
+    seen: Instant,
 }
+
+/// Drawn this recently counts as on screen for `trim`.
+const ON_SCREEN: Duration = Duration::from_secs(3);
 
 pub struct ImageCache {
     entries: HashMap<ImageKey, Entry>,
@@ -344,10 +349,14 @@ mod tests {
 pub fn trim(cx: &mut App) {
     let cache = cx.global::<Images>().0.clone();
     cache.update(cx, |c, cx| {
-        for (_, e) in c.entries.drain() {
-            cx.drop_image(e.image, None);
+        // Only what's off screen: dropping visible images blanked them and they faded back in.
+        let cold: Vec<ImageKey> = c.entries.iter().filter(|(_, e)| e.seen.elapsed() > ON_SCREEN).map(|(k, _)| *k).collect();
+        for k in cold {
+            if let Some(e) = c.entries.remove(&k) {
+                c.bytes = c.bytes.saturating_sub((k.w * k.h * 4) as usize);
+                cx.drop_image(e.image, None);
+            }
         }
-        c.bytes = 0;
     });
     let mut b = blobs().lock().unwrap();
     b.map = HashMap::new();
@@ -365,10 +374,14 @@ impl ImageCache {
         self.clock += 1;
         if let Some(e) = self.entries.get_mut(&key) {
             e.last_used = self.clock;
+            e.seen = Instant::now();
             return Some(e.image.clone());
         }
+        // Same picture at another size (a resize, zoom, or a list re-measuring): show that while
+        // this size decodes, instead of a blank that fades back in.
+        let stand_in = self.entries.iter().find(|(k, _)| k.seed == key.seed).map(|(_, e)| e.image.clone());
         if self.pending.contains_key(&key) || self.pending.len() >= MAX_IN_FLIGHT {
-            return None;
+            return stand_in;
         }
         self.pending.insert(key, ());
         let url = source(key.seed, key.w, key.h);
@@ -385,14 +398,14 @@ impl ImageCache {
             this.update(cx, |c, cx| {
                 c.pending.remove(&key);
                 c.bytes += (key.w * key.h * 4) as usize;
-                c.entries.insert(key, Entry { image, last_used: c.clock });
+                c.entries.insert(key, Entry { image, last_used: c.clock, seen: Instant::now() });
                 c.evict(cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
-        None
+        stand_in
     }
 
     fn evict(&mut self, cx: &mut Context<Self>) {

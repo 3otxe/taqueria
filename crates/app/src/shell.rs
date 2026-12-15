@@ -70,6 +70,8 @@ pub enum Section {
     Explore,
     /// A hashtag's or place's posts (`App::collection`).
     Collection,
+    /// "Suggested" people, like instagram.com/explore/people.
+    Suggested,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,6 +133,14 @@ pub fn open_profile(cx: &mut gpui_kit::App, user: u64) {
     // Deferred: called from a click inside this window, which can't be re-entered until the handler returns.
     cx.defer(move |cx| { let _ = window.update(cx, |_, window, cx| {
         let _ = app.update(cx, |a, cx| a.show_profile(user, window, cx));
+    }); });
+}
+
+/// The full "Suggested" people page (the home rail's "See all").
+pub fn open_suggested(cx: &mut gpui_kit::App) {
+    let Some((app, window)) = cx.try_global::<Navigator>().map(|n| (n.app.clone(), n.window)) else { return };
+    cx.defer(move |cx| { let _ = window.update(cx, |_, window, cx| {
+        let _ = app.update(cx, |a, cx| a.show_suggested(window, cx));
     }); });
 }
 
@@ -307,6 +317,11 @@ pub struct AppView {
     _health: Option<gpui_kit::Task<()>>,
     /// Why the open collection came back empty.
     collection_err: Option<String>,
+    /// A downloaded, verified update: its version and installer. Shown as a title-bar pill.
+    update_ready: Option<(String, std::path::PathBuf)>,
+    _update: Option<gpui_kit::Task<()>>,
+    /// The Suggested page's people; `None` while loading.
+    suggested: Option<Vec<crate::data::Suggestion>>,
     toasts: Entity<Toasts>,
     ctx_menu: Entity<crate::ctxmenu::CtxMenu>,
     focus: FocusHandle,
@@ -379,6 +394,9 @@ impl AppView {
             banner: Animated::fade(0.0, Spring::SMOOTH),
             _health: None,
             collection_err: None,
+            suggested: None,
+            update_ready: None,
+            _update: None,
             profile_user: 0,
             collection: None,
             post_view: None,
@@ -457,6 +475,79 @@ impl AppView {
         })
         .detach();
         cx.notify();
+    }
+
+    pub fn show_suggested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_panel(None, window, cx);
+        self.select(Section::Suggested, cx);
+        if self.suggested.as_ref().is_some_and(|s| !s.is_empty()) {
+            return;
+        }
+        self.suggested = None;
+        let data = cx.global::<crate::data::Data>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let people = cx.background_spawn(async move { data.suggested(30) }).await;
+            this.update(cx, |v, cx| {
+                crate::data::refresh_users(cx);
+                v.suggested = Some(people);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Like instagram.com/explore/people: avatar, username, name, who you know that follows them, Follow.
+    fn suggested_screen(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        const W: f32 = 600.;
+        let body = match &self.suggested {
+            None => div().h(px(200.)).into_any_element(),
+            Some(p) if p.is_empty() => ui::empty_state("user", "No suggestions right now", "Check back in a bit.", None, cx),
+            Some(people) => {
+                let mut col = div().w(px(W)).flex().flex_col();
+                for (i, s) in people.iter().enumerate() {
+                    let u = crate::data::user(cx, s.user).clone();
+                    let p = crate::widgets::spring_to(gpui_kit::ElementId::NamedInteger("sugg-in".into(), i as u64), 0., 1., motion::Spring::SNAPPY, true, window, cx);
+                    col = col.child(
+                        div()
+                            .relative()
+                            .top(px((1. - p) * 8.))
+                            .opacity(p.clamp(0., 1.))
+                            .py(px(8.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(crate::widgets::profile_link(gpui_kit::ElementId::NamedInteger("sugg-av".into(), u.id), u.id, user_avatar(&u, 48., window, cx)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(crate::widgets::profile_link(gpui_kit::ElementId::NamedInteger("sugg-name".into(), u.id), u.id, div().type_style(Type::BodyStrong).text_color(t.text).truncate().child(u.username.clone())))
+                                    .when(!u.name.is_empty(), |d| d.child(div().type_style(Type::Body).text_color(t.text_secondary).truncate().child(u.name.clone())))
+                                    .child(div().type_style(Type::Caption).text_color(t.text_secondary).truncate().child(if s.context.is_empty() { "Suggested for you".to_owned() } else { s.context.clone() })),
+                            )
+                            .child(crate::widgets::follow_toggle(gpui_kit::ElementId::NamedInteger("sugg-follow".into(), u.id), u.id, false, false, true, cx)),
+                    );
+                }
+                col.into_any_element()
+            }
+        };
+        div()
+            .id("suggested")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(div().w(px(W)).pt(px(36.)).pb(px(16.)).type_style(Type::Headline).text_color(t.text).child("Suggested"))
+            .child(body)
+            .child(div().h(px(48.)))
+            .into_any_element()
     }
 
     fn collection_screen(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -548,6 +639,35 @@ impl AppView {
     }
 
     /// Poll the shared network state once a second; the banner follows it.
+    /// 30 s after start, then every 6 h: a newer release is downloaded and verified in the
+    /// background, then offered in the title bar. Installed copies only, never dev builds.
+    fn start_update_watch(&mut self, cx: &mut Context<Self>) {
+        let installed = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.eq_ignore_ascii_case("taqueria.exe"))).unwrap_or(false);
+        self._update = Some(cx.spawn(async move |this, cx| {
+            if !installed {
+                return;
+            }
+            cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
+            loop {
+                let got = cx
+                    .background_spawn(async { net::update::check().and_then(|r| r.map(|r| net::update::download(&r).map(|p| (r.version.clone(), p))).transpose()) })
+                    .await;
+                match got {
+                    Ok(Some(ready)) => {
+                        let _ = this.update(cx, |v, cx| {
+                            v.update_ready = Some(ready);
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("[update] {e}"),
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(6 * 3600)).await;
+            }
+        }));
+    }
+
     fn start_health_watch(&mut self, cx: &mut Context<Self>) {
         self._health = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -1261,7 +1381,7 @@ impl AppView {
     }
 
     fn title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme(cx);
+        let t = theme(cx).clone();
         let maximized = window.is_maximized();
         let caption = |id: &'static str, icon_name: &'static str, area: WindowControlArea, close: bool| {
             let hover = if close { gpui_kit::rgb(0xc42b1c).into() } else { t.overlay_hover };
@@ -1303,6 +1423,30 @@ impl AppView {
                         d.child(div().ml_3().type_style(Type::Caption).text_color(t.warning).child("0.2× motion"))
                     }),
             )
+            .when_some(self.update_ready.clone(), |d, (version, setup)| {
+                let p = crate::widgets::enter("update-pill", Spring::SMOOTH, window, cx);
+                d.child(
+                    Pressable::new("update-pill")
+                        .radius(radius::FULL)
+                        .fill(t.accent_fill)
+                        .mr(px(8.))
+                        .px(px(12.))
+                        .h(px(26.))
+                        .opacity(p.clamp(0., 1.))
+                        .flex()
+                        .items_center()
+                        .child(div().type_style(Type::Caption).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent_fill).child(format!("Update to {version} · Restart")))
+                        .on_click(move |_, _, cx| {
+                            if cx.try_global::<crate::call::Call>().is_some_and(|c| c.thread.is_some()) {
+                                return toast(cx, "Finish your call first", "taqueria restarts to update.", 2);
+                            }
+                            match net::update::apply(&setup) {
+                                Ok(()) => cx.quit(),
+                                Err(e) => toast(cx, "Couldn't start the update", e.to_string(), 3),
+                            }
+                        }),
+                )
+            })
             .child(caption("min", "minus", WindowControlArea::Min, false))
             .child(caption("max", if maximized { "copy" } else { "square" }, WindowControlArea::Max, false))
             .child(caption("close", "x", WindowControlArea::Close, true))
@@ -1410,6 +1554,7 @@ impl AppView {
             Section::Reels => self.reels.clone().into_any_element(),
             Section::Explore => self.explore.clone().into_any_element(),
             Section::Collection => self.collection_screen(window, cx),
+            Section::Suggested => self.suggested_screen(window, cx),
         }
     }
 
@@ -1542,6 +1687,9 @@ impl Render for AppView {
         }
         if self._health.is_none() {
             self.start_health_watch(cx);
+        }
+        if self._update.is_none() {
+            self.start_update_watch(cx);
         }
         if self.health != net::health::Health::Online {
             self.banner_kind = self.health;

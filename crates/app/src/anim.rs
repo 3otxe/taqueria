@@ -31,12 +31,20 @@ fn bytes_of(img: &RenderImage) -> usize {
 }
 impl Global for Anims {}
 
-/// Free every decoded animation (and its GPU frames); visible ones decode again. Outside render only.
+/// Free decoded animations (and their GPU frames) except the two shown last. Outside render only.
 pub fn trim(cx: &mut App) {
     let a = cx.default_global::<Anims>();
-    let done: Vec<_> = a.done.drain().filter_map(|(_, i)| i).collect();
-    (a.lru, a.bytes) = (Vec::new(), 0);
-    for img in done {
+    // Keep the two most recently shown (likely on screen): dropping them made stickers blink.
+    let keep = a.lru.len().saturating_sub(2);
+    let cold: Vec<(String, usize)> = a.lru.drain(..keep).collect();
+    let mut freed = Vec::new();
+    for (url, size) in cold {
+        a.bytes = a.bytes.saturating_sub(size);
+        if let Some(Some(img)) = a.done.remove(&url) {
+            freed.push(img);
+        }
+    }
+    for img in freed {
         cx.drop_image(img, None);
     }
 }

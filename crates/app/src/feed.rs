@@ -168,7 +168,7 @@ impl FeedView {
                 let data = data.clone();
                 async move { data.stories() }
             });
-            let suggested = cx.background_spawn(async move { data.suggested() });
+            let suggested = cx.background_spawn(async move { data.suggested(5) });
             let posts = posts.await;
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
@@ -328,7 +328,7 @@ impl FeedView {
                 let data = data.clone();
                 async move { data.stories() }
             });
-            let suggested = cx.background_spawn(async move { data.suggested() });
+            let suggested = cx.background_spawn(async move { data.suggested(5) });
             let (posts, stories, suggested) = (posts.await, stories.await, suggested.await);
             this.update(cx, |v, cx| {
                 crate::data::refresh_users(cx);
@@ -1070,7 +1070,7 @@ impl FeedView {
                     .items_center()
                     .justify_between()
                     .child(semi(Type::Body, t.text).child("Suggested for you"))
-                    .child(semi(Type::Caption, t.text).cursor_pointer().child("See all")),
+                    .child(semi(Type::Caption, t.text).id("rail-see-all").cursor_pointer().on_click(|_, _, cx| crate::shell::open_suggested(cx)).child("See all")),
             ));
         // Live: Instagram's own suggestions (none of them followed yet).
         for s in self.suggested.iter().take(5) {

@@ -190,12 +190,20 @@ impl InstagramDataSource {
             title: (t.is_group && !t.title.is_empty()).then(|| t.title.clone()),
             last_from_me,
             seen_at: Some(t.seen_by_others_ms / 1000),
-            preview: match &t.last_message {
-                Some(m) => {
+            preview: match (&t.reaction_preview, &t.last_message) {
+                (Some(r), _) => r.clone(),
+                (None, Some(m)) => {
                     let text = m.text.clone().unwrap_or_else(|| if m.snippet.is_empty() { "Sent an attachment".into() } else { m.snippet.clone() });
-                    if last_from_me && m.text.is_some() { format!("You: {text}") } else { text }
+                    // Like Instagram: "You: hi", and in groups "name: hi".
+                    if last_from_me && m.text.is_some() {
+                        format!("You: {text}")
+                    } else if t.is_group && m.text.is_some() && !m.sender_username.is_empty() {
+                        format!("{}: {text}", m.sender_username)
+                    } else {
+                        text
+                    }
                 }
-                None => String::new(),
+                (None, None) => String::new(),
             },
             last_at: t.last_activity_ms / 1000,
             unread: t.unread,
@@ -533,9 +541,9 @@ impl DataSource for InstagramDataSource {
         })
     }
 
-    fn suggested(&self) -> Vec<Suggestion> {
+    fn suggested(&self, count: u32) -> Vec<Suggestion> {
         self.me();
-        let rows = self.client.suggested(5).unwrap_or_else(|e| {
+        let rows = self.client.suggested(count).unwrap_or_else(|e| {
             eprintln!("[live] suggested: {e}");
             Vec::new()
         });

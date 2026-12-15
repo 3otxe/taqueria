@@ -815,8 +815,14 @@ impl MessagesView {
         // The refresh is the first page only: keep the older chats loaded by scrolling.
         self.older_threads.retain(|o| !threads.iter().any(|t| t.id == o.id));
         threads.extend(self.older_threads.iter().cloned());
-        let old = self.threads.as_ref().map_or(0, |t| t.len());
-        self.inbox.splice(0..old, threads.len());
+        // Rows have one fixed height, so only a change in count touches the list; splicing the whole
+        // range on every refresh reset the scroll position (the inbox jumped and flickered).
+        let (old, new) = (self.threads.as_ref().map_or(0, |t| t.len()), threads.len());
+        if new > old {
+            self.inbox.splice(old..old, new - old);
+        } else if new < old {
+            self.inbox.splice(new..old, 0);
+        }
         self.threads = Some(threads);
         cx.notify();
     }

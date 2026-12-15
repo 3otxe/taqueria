@@ -15,15 +15,49 @@ fn main() {
     let net = Net::start(dir, move |e| {
         let _ = tx.send(e);
     });
-    if !matches!(rx.recv(), Ok(Event::Ready { user_id: Some(_) })) {
-        println!("not signed in");
-        return;
-    }
+    let me = match rx.recv() {
+        Ok(Event::Ready { user_id: Some(id) }) => id,
+        _ => return println!("not signed in"),
+    };
     let c = Client::new(net.clone());
     let v = match which.as_str() {
         "inbox" => c.inbox_raw(),
         "activity" => c.activity_raw(),
         "suggested" => c.suggested_raw(5),
+        // Your own Reposts tab: the raw shape, and what the parser makes of it.
+        "reposts" => {
+            let v = Ok(Value::Null);
+            println!("parsed: {:?}", c.reposts(&me).map(|p| p.len()));
+            v
+        }
+        // Reaction log entries in the inbox: their shape, plus only the emoji / non-letter parts of
+        // any text (names and words stay hidden).
+        "reaction-logs" => {
+            let v = c.inbox_raw().unwrap_or(Value::Null);
+            fn walk(v: &Value, n: &mut usize) {
+                match v {
+                    Value::Object(m) => {
+                        if m.get("content_type").and_then(Value::as_str).is_some_and(|t| t.contains("LOG")) && *n < 4 {
+                            *n += 1;
+                            println!("--- {} ---", m["content_type"]);
+                            print_shape(v, 0, 5);
+                            let text = v.to_string();
+                            let marks: String = text.chars().filter(|c| !c.is_ascii()).collect();
+                            println!("non-ascii in node: {marks:?}");
+                            const KEEP: [&str; 12] = ["reacted", "liked", "to", "your", "a", "message", "you", "their", "Reacted", "Liked", "You", "loved"];
+                            let snip = m.get("igd_snippet").and_then(Value::as_str).unwrap_or("");
+                            let masked: Vec<&str> = snip.split(' ').map(|w| if KEEP.contains(&w) { w } else { "*" }).collect();
+                            println!("snippet: {}", masked.join(" "));
+                        }
+                        m.values().for_each(|x| walk(x, n));
+                    }
+                    Value::Array(a) => a.iter().for_each(|x| walk(x, n)),
+                    _ => {}
+                }
+            }
+            walk(&v, &mut 0);
+            Ok(Value::Null)
+        }
         // Which session markers the home page HTML still carries (presence only).
         "home-markers" => {
             let r = net.request(net::Method::Get, "/", None, &[("accept", "text/html")]).recv().unwrap().unwrap();

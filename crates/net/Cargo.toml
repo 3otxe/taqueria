@@ -6,6 +6,7 @@ description = "Network layer: a hidden WebView2 page on instagram.com that makes
 
 [dependencies]
 serde_json = "1"
+sha2 = "0.10"
 webview2-com = "=0.39.1"
 windows = { version = "0.62", features = [
     "Data_Xml_Dom",

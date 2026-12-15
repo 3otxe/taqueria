@@ -22,6 +22,7 @@ mod host;
 pub mod session;
 pub mod toast;
 pub mod tray;
+pub mod update;
 pub mod watch;
 
 use std::{
