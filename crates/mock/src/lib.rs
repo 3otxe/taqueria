@@ -78,6 +78,8 @@ pub enum MessageBody {
     ViewOnce { replayable: bool },
     /// A call-log row: audio or video, started or ended, or missed.
     Call { video: bool, ended: bool, missed: bool },
+    /// A chat event ("someone added a member", "the group was renamed"): a centered grey line, no bubble.
+    Event(String),
 }
 
 #[derive(Clone, Debug)]

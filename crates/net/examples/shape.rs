@@ -24,6 +24,37 @@ fn main() {
         "inbox" => c.inbox_raw(),
         "activity" => c.activity_raw(),
         "suggested" => c.suggested_raw(5),
+        "explore" => c.explore(None).map(|p| { println!("explore: {} posts, more: {}", p.items.len(), p.next_cursor.is_some()); Value::Null }),
+        // Every message kind in your recent chats: (content_type, content typename) → count. Types only.
+        "message-kinds" => {
+            let inbox = c.inbox().map_err(|e| e.to_string());
+            let mut seen: std::collections::BTreeMap<(String, String), (usize, Vec<String>)> = Default::default();
+            for t in inbox.iter().flat_map(|p| p.items.iter()).take(25) {
+                let Ok(v) = c.call(net::api::THREAD_MESSAGES, &serde_json::json!({ "id": t.id, "first": 20, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 })) else { continue };
+                fn walk(v: &Value, seen: &mut std::collections::BTreeMap<(String, String), (usize, Vec<String>)>) {
+                    match v {
+                        Value::Object(m) => {
+                            if let (Some(ct), Some(c)) = (m.get("content_type").and_then(Value::as_str), m.get("content")) {
+                                let tn = c["__typename"].as_str().unwrap_or("").to_owned();
+                                let e = seen.entry((ct.to_owned(), tn)).or_default();
+                                e.0 += 1;
+                                if e.1.is_empty() {
+                                    e.1 = c.as_object().map(|o| o.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+                                }
+                            }
+                            m.values().for_each(|x| walk(x, seen));
+                        }
+                        Value::Array(a) => a.iter().for_each(|x| walk(x, seen)),
+                        _ => {}
+                    }
+                }
+                walk(&v, &mut seen);
+            }
+            for ((ct, tn), (n, keys)) in seen {
+                println!("{n:>4}  {ct:<40} {tn:<45} {keys:?}");
+            }
+            Ok(Value::Null)
+        }
         // Your own Reposts tab: the raw shape, and what the parser makes of it.
         "reposts" => {
             let v = Ok(Value::Null);

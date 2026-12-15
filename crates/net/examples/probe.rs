@@ -53,7 +53,7 @@ fn main() {
                 break;
             }
             Event::LoginClosed | Event::Failed(_) => break,
-            Event::LoginShown | Event::LoggedIn { .. } | Event::Realtime | Event::Probe(_) => {}
+            Event::LoginShown | Event::LoggedIn { .. } | Event::Realtime | Event::Probe(_) | Event::Call(_) => {}
         }
     }
     if std::env::args().any(|a| a == "--hold") {

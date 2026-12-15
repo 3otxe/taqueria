@@ -61,6 +61,7 @@ fn start_live() -> live::InstagramDataSource {
     mock::set_utc_offset(net::local_utc_offset());
     let net = net::Net::start(settings::profile_dir(net::Net::default_profile_dir(), &settings::account()), |event| {
         if event == net::Event::Realtime {
+            eprintln!("[rt] poke {:?}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 100_000).unwrap_or(0));
             return net::watch::poke_all();
         }
         if let net::Event::Call(e) = event {

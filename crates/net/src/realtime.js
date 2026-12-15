@@ -31,7 +31,15 @@
   let open = 0;
   function Hooked(url, protocols) {
     const ws = protocols === undefined ? new Native(url) : new Native(url, protocols);
-    if (String(url).includes("edge-chat")) {
+    const u = String(url);
+    // Any of Instagram's / Meta's sockets: chat isn't guaranteed to stay on edge-chat alone.
+    if (!u.includes("edge-chat") && /(instagram\.com|facebook\.com|fbcdn\.net)/.test(u)) {
+      ws.addEventListener("message", (e) => {
+        const d = e.data;
+        if ((d ? (d.byteLength ?? d.size ?? d.length ?? 0) : 0) > 8) ping();
+      });
+    }
+    if (u.includes("edge-chat")) {
       let counted = false;
       ws.addEventListener("open", () => {
         counted = true;
@@ -54,6 +62,24 @@
   Hooked.prototype = Native.prototype;
   Object.assign(Hooked, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
   window.WebSocket = Hooked;
+
+  // Instagram's own inbox page writes the unread count into the title ("(2) Inbox • Direct") as soon
+  // as a message lands, whatever carried it: a second signal the socket hook can't miss. Attached once
+  // the document exists (this script runs before it does), and after the socket hook so a failure here
+  // can't take that down.
+  const watchTitle = () => {
+    try {
+      let last = document.title;
+      new MutationObserver(() => {
+        if (document.title !== last) {
+          last = document.title;
+          ping();
+        }
+      }).observe(document.head || document.documentElement, { subtree: true, childList: true, characterData: true });
+    } catch {}
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", watchTitle);
+  else watchTitle();
 
   // Incoming calls: Instagram's ring dialog (buttons "Join Call" / "Decline Call", phase-0 capture).
   // taqueria shows its own ring card and answers through these buttons.

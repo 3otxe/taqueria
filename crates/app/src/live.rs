@@ -193,7 +193,13 @@ impl InstagramDataSource {
             preview: match (&t.reaction_preview, &t.last_message) {
                 (Some(r), _) => r.clone(),
                 (None, Some(m)) => {
-                    let text = m.text.clone().unwrap_or_else(|| if m.snippet.is_empty() { "Sent an attachment".into() } else { m.snippet.clone() });
+                    // Instagram's own snippet when it sends one, else worded by kind like its rows.
+                    let what = || match () {
+                        _ if last_from_me => format!("You sent {}", api::sent_what(m)),
+                        _ if t.is_group && !m.sender_username.is_empty() => format!("{} sent {}", m.sender_username, api::sent_what(m)),
+                        _ => format!("Sent {}", api::sent_what(m)),
+                    };
+                    let text = m.text.clone().or_else(|| m.admin.clone()).unwrap_or_else(|| if m.snippet.is_empty() { what() } else { m.snippet.clone() });
                     // Like Instagram: "You: hi", and in groups "name: hi".
                     if last_from_me && m.text.is_some() {
                         format!("You: {text}")
@@ -248,6 +254,7 @@ impl InstagramDataSource {
                 };
                 let aspect = |w: u32, h: u32| if w > 0 && h > 0 { mock::Aspect::Exact(w as f32 / h as f32) } else { mock::Aspect::Square };
                 let body = match (&m.media, m.audio_ms, &m.text) {
+                    _ if m.admin.is_some() => MessageBody::Event(m.admin.clone().unwrap_or_default()),
                     _ if m.view_once.is_some() => MessageBody::ViewOnce { replayable: m.view_once == Some(true) },
                     // "You started a video chat", "Audio call ended", "Missed audio call"…
                     _ if m.call.is_some() => {

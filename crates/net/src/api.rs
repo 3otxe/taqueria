@@ -255,6 +255,8 @@ pub struct DirectMessage {
     pub log: bool,
     /// A call-log row (`IG_VIDEO_CALL_XMAT`): Instagram's own wording, e.g. "Audio call ended".
     pub call: Option<String>,
+    /// Instagram's own line for a chat event (someone added or removed, group renamed, …).
+    pub admin: Option<String>,
 }
 
 /// A GIF or sticker search result.
@@ -728,7 +730,11 @@ impl Client {
 
     /// Posts someone is tagged in.
     pub fn tagged(&self, user_id: &str) -> Result<Vec<Post>, String> {
-        let v = self.call(TAGGED, &json!({ "user_id": user_id, "count": 12 }))?;
+        let t = self.tokens()?;
+        let v = self.call(
+            TAGGED,
+            &json!({ "user_id": user_id, "count": 12, "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": false, "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": t.knob("14") }),
+        )?;
         Ok(edges(&v["data"]["xdt_api__v1__usertags__user_id__feed_connection"]).filter_map(parse_post).collect())
     }
 
@@ -811,9 +817,12 @@ impl Client {
 
     /// The Explore grid (`/api/v1/discover/web/explore_grid/`).
     pub fn explore(&self, max_id: Option<&str>) -> Result<Page<Post>, String> {
+        // The web's own `discover/web/explore_grid` answers 404 now; topical_explore has the same
+        // sectional grid and paging.
+        const BASE: &str = "/api/v1/discover/topical_explore/?is_prefetch=false&omit_cover_media=true&module=explore_popular&use_sectional_payload=true&cluster_id=explore_all%3A0&include_fixed_destinations=true";
         let path = match max_id {
-            Some(m) if m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') => format!("/api/v1/discover/web/explore_grid/?max_id={m}"),
-            _ => "/api/v1/discover/web/explore_grid/".to_owned(),
+            Some(m) if m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') => format!("{BASE}&max_id={m}"),
+            _ => BASE.to_owned(),
         };
         let v = self.rest_get(&path)?;
         Ok(Page { items: collect_media(&v["sectional_items"]), next_cursor: v["next_max_id"].as_str().map(str::to_owned).filter(|_| v["more_available"].as_bool() == Some(true)) })
@@ -1565,6 +1574,21 @@ pub fn parse_tray(v: &Value) -> Vec<TrayReel> {
         .collect()
 }
 
+/// What a non-text message is, for inbox previews ("You sent a photo", "alex sent a reel").
+pub fn sent_what(m: &DirectMessage) -> &'static str {
+    match (&m.share, &m.media) {
+        _ if m.view_once.is_some() => "a photo",
+        _ if m.audio_ms.is_some() => "a voice message",
+        (Some(s), _) if s.decoration == "REEL" => "a reel",
+        (Some(_), _) => "a post",
+        (None, Some(x)) if m.sticker => if x.animated.is_some() { "a GIF" } else { "a sticker" },
+        (None, Some(x)) if x.animated.is_some() => "a GIF",
+        (None, Some(x)) if x.video => "a video",
+        (None, Some(_)) => "a photo",
+        (None, None) => "an attachment",
+    }
+}
+
 /// Instagram's own row wording (its `IGDReactionSnippetGenerator`) from the log entry's generic
 /// "Liked a message" / "Reacted 💞 to a message": yours, theirs in a 1:1, or someone's in a group.
 pub fn reaction_preview(snippet: &str, mine: bool, group: bool, reactor: Option<&str>) -> String {
@@ -1854,6 +1878,10 @@ fn direct_message(n: &Value) -> Option<DirectMessage> {
         }),
         log: c["is_reaction_action_log"].as_bool().unwrap_or(false) || s(&n["content_type"]).ends_with("_LOG_XMAT"),
         call: (s(&n["content_type"]) == "IG_VIDEO_CALL_XMAT").then(|| c["text_fragments"].as_array().into_iter().flatten().filter_map(|f| f["plaintext"].as_str()).collect::<String>()),
+        // Every other admin line (not reactions, not calls) is a chat event, already worded by Instagram.
+        admin: (c["__typename"] == "SlideMessageAdminText" && !c["is_reaction_action_log"].as_bool().unwrap_or(false) && s(&n["content_type"]) != "IG_VIDEO_CALL_XMAT" && !s(&n["content_type"]).ends_with("_LOG_XMAT"))
+            .then(|| c["text_fragments"].as_array().into_iter().flatten().filter_map(|f| f["plaintext"].as_str()).collect::<String>())
+            .filter(|t| !t.trim().is_empty()),
     })
 }
 
@@ -1958,7 +1986,8 @@ mod tests {
             "page_info":{"has_next_page":false,"end_cursor":"z"}}}}});
         let p = parse_inbox(&inbox);
         assert_eq!(p.items[0], InboxThread { id: "fb1".into(), thread_key: "k1".into(), title: "T".into(), usernames: vec!["a".into()], avatar_urls: vec![String::new()], user_ids: vec![String::new()], last_activity_ms: 1700, unread: true, muted: false, viewer_fbid: "v9".into(), last_message: None, reaction_preview: None, is_group: false, pinned: false, seen_by_others_ms: 0, image_url: String::new() });
-        assert_eq!(p.next_cursor, None);
+        // `has_next_page: false` isn't trusted (older chats load anyway): the cursor is kept.
+        assert_eq!(p.next_cursor.as_deref(), Some("z"));
         let msgs = json!({"data":{"x":{"slide_messages":{"edges":[{"node":{"message_id":"m1","sender_fbid":"s","text_body":"yo","timestamp_ms":"9"}}]}}}});
         assert_eq!(parse_messages(&msgs), vec![DirectMessage { id: "m1".into(), sender_fbid: "s".into(), text: Some("yo".into()), timestamp_ms: 9, ..Default::default() }]);
     }

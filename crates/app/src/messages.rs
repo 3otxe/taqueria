@@ -137,6 +137,12 @@ impl Pane {
         self.rows.push(if self.older_cursor.is_some() { Row::Older } else { Row::Top });
         let mut prev: Option<&Message> = None;
         for (ix, m) in self.messages.iter().enumerate() {
+            // Chat events read like Instagram's: a centered grey line between the bubbles.
+            if let MessageBody::Event(text) = &m.body {
+                self.rows.push(Row::Time(text.clone().into()));
+                prev = None;
+                continue;
+            }
             let pause = prev.is_none_or(|p| m.sent_at - p.sent_at > TIME_GAP);
             if pause {
                 self.rows.push(Row::Time(mock::time_break_label(m.sent_at).into()));
@@ -794,6 +800,7 @@ impl MessagesView {
         let on_screen = self.pane.as_ref().map(|p| p.thread.id).filter(|_| self.visible && self.focused);
         if let Some(old) = &self.threads {
             for t in new_incoming(old, &threads).into_iter().filter(|t| Some(t.id) != on_screen) {
+                eprintln!("[dm] new message shown {:?}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 100_000).unwrap_or(0));
                 let name = thread_name(cx, t);
                 if self.focused {
                     crate::shell::toast(cx, name, t.preview.clone(), 2);
@@ -2749,6 +2756,8 @@ impl MessagesView {
                     .when(!text.is_empty(), |d| d.child(div().px_3().py_2().type_style(Type::Caption).text_color(t.text).line_clamp(2).child(text.clone())))
                     .into_any_element()
             }
+            // Drawn as a centered row by `rebuild_rows`; plain text if one ever lands in a bubble.
+            MessageBody::Event(text) => div().type_style(Type::Caption).text_color(t.text_secondary).child(text.clone()).into_any_element(),
             MessageBody::Notice(text) => div()
                 .px(px(12.))
                 .py(px(7.))
@@ -4074,20 +4083,29 @@ impl Render for MessagesView {
             // Jump-down affordances: the pill while unread, else a circle once scrolled up over a screen.
             let last = p.rows.len().saturating_sub(1);
             let vp = p.list.viewport_bounds();
+            // Distance left to the end: the last row's bounds when it's laid out, else the list's own
+            // offset (an unknown position used to count as "far", so scrolling down at the very
+            // bottom flashed the jump-down circle).
             let gap = p.list.bounds_for_item(last).map(|b| (b.bottom() - vp.bottom()).as_f32());
-            let at_bottom = p.list.is_following_tail() || gap.is_some_and(|g| g <= 2.);
+            let remaining = gap.unwrap_or_else(|| (p.list.max_offset_for_scrollbar().y + p.list.scroll_px_offset_for_scrollbar().y).as_f32());
+            let at_bottom = p.list.is_following_tail() || remaining <= 2.;
             if at_bottom || p.loading {
                 p.unread = 0;
             }
             // Not while a send scrolls down: the new row isn't measured yet, which reads as "far".
-            let far = !at_bottom && !p.loading && p.scroll.is_none() && gap.is_none_or(|g| g > vp.size.height.as_f32());
+            let far = !at_bottom && !p.loading && p.scroll.is_none() && remaining > vp.size.height.as_f32();
             let (pill, down) = (if p.unread > 0 { 1.0 } else { 0.0 }, if far && p.unread == 0 { 1.0 } else { 0.0 });
             if p.pill.target() != pill {
                 p.pill.animate_to(pill);
                 moving = true;
             }
             if p.down.target() != down {
-                p.down.animate_to(down);
+                // Gone the moment you're at the bottom; only showing up animates.
+                if down == 0.0 {
+                    p.down.snap(0.0);
+                } else {
+                    p.down.animate_to(down);
+                }
                 moving = true;
             }
             if p.hovered.is_some() && p.bar.is_settled() && p.bar.value() == 0.0 {

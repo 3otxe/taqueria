@@ -45,12 +45,13 @@ pub struct Timing {
 
 impl Default for Timing {
     fn default() -> Self {
-        // Instagram's chat socket pokes us the moment something happens; polling is only the fallback.
+        // Instagram's chat socket pokes us the moment something happens, but its hidden page can go
+        // quiet without the socket closing; so the fallback stays fast enough that nothing waits long.
         Timing {
-            inbox_every: Duration::from_secs(12),
-            thread_every: Duration::from_secs(4),
-            background_every: Duration::from_secs(30),
-            socket_every: Duration::from_secs(60),
+            inbox_every: Duration::from_secs(5),
+            thread_every: Duration::from_millis(2500),
+            background_every: Duration::from_secs(10),
+            socket_every: Duration::from_secs(5),
             max_backoff: Duration::from_secs(120),
             settle_every: Duration::from_millis(600),
         }
