@@ -99,6 +99,11 @@ pub fn tray() -> bool {
     read()["tray"].as_bool().unwrap_or(true)
 }
 
+/// Calm feed: no reels or videos, no suggested posts or people (default off).
+pub fn calm_feed() -> bool {
+    read()["calm_feed"].as_bool().unwrap_or(false)
+}
+
 /// Quiet while a fullscreen game runs (default on).
 pub fn game_mode() -> bool {
     read()["game_mode"].as_bool().unwrap_or(true)

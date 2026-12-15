@@ -245,6 +245,16 @@ pub fn move_cache(pick: bool, cx: &mut gpui_kit::App) {
     .detach();
 }
 
+/// A toast with a button (e.g. "Retry") that runs `f`.
+pub fn toast_with(cx: &mut gpui_kit::App, title: impl Into<SharedString>, body: impl Into<SharedString>, kind: usize, label: &'static str, f: impl Fn(&mut gpui_kit::App) + 'static) {
+    let Some(app) = cx.try_global::<Navigator>().map(|n| n.app.clone()) else { return };
+    let (title, body) = (title.into(), body.into());
+    let action: (SharedString, std::rc::Rc<dyn Fn(&mut gpui_kit::App)>) = (label.into(), std::rc::Rc::new(f));
+    cx.defer(move |cx| {
+        let _ = app.update(cx, |a, cx| a.toasts.update(cx, |t, cx| t.push_with(title, body, kind, Some(action), cx)));
+    });
+}
+
 /// Pop a right-click menu open at `pos` from anywhere (see `ctxmenu`).
 pub fn context_menu(cx: &mut gpui_kit::App, pos: gpui_kit::Point<gpui_kit::Pixels>, items: Vec<crate::ctxmenu::Item>) {
     cx.stop_propagation();
@@ -749,6 +759,11 @@ impl AppView {
                     // Taskbar badge: only a change does any work.
                     net::taskbar::set_badge(v.messages.read(cx).unread_threads());
                     let h = net::health::state();
+                    // Back online: send what waited (messages, likes, follows).
+                    if h == net::health::Health::Online && v.health == net::health::Health::Offline {
+                        v.messages.update(cx, |m, cx| m.flush_offline(cx));
+                        crate::data::flush_offline(cx);
+                    }
                     // The sign-in step moves on by itself once Instagram's login lands.
                     if h != v.health || v.onboard == Some(1) {
                         v.health = h;
@@ -993,6 +1008,39 @@ impl AppView {
         true
     }
 
+    /// A Ctrl K action (`overlays::COMMANDS`, same order).
+    fn run_command(&mut self, c: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match c {
+            0 => self.select(Section::Home, cx),
+            1 => self.select(Section::Explore, cx),
+            2 => self.select(Section::Reels, cx),
+            3 => self.select(Section::Messages, cx),
+            4 => self.set_panel(Some(Panel::Notifications), window, cx),
+            5 => self.show_profile(0, window, cx),
+            6 => self.select(Section::Settings, cx),
+            7 => {
+                self.select(Section::Messages, cx);
+                self.messages.update(cx, |m, cx| m.open_new_message(window, cx));
+            }
+            8 => window.dispatch_action(Box::new(RefreshFeed), cx),
+            9 => window.dispatch_action(Box::new(ToggleTheme), cx),
+            10 => window.dispatch_action(Box::new(ShowShortcuts), cx),
+            12 => {
+                let on = !crate::settings::calm_feed();
+                crate::settings::set("calm_feed", on);
+                window.dispatch_action(Box::new(RefreshFeed), cx);
+                toast(cx, if on { "Calm feed on" } else { "Calm feed off" }, if on { "Photos from people you follow, nothing else" } else { "Reels and suggestions are back" }, 2);
+            }
+            11 => {
+                let on = !crate::settings::game_mode();
+                crate::settings::set("game_mode", on);
+                net::taskbar::GAME_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
+                toast(cx, if on { "Game mode on" } else { "Game mode off" }, if on { "Quiet while a fullscreen game runs" } else { "Pop-ups show during games too" }, 2);
+            }
+            _ => {}
+        }
+    }
+
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.close_palette(window, cx) {
             let palette = cx.new(|cx| Palette::new(window, cx));
@@ -1000,6 +1048,7 @@ impl AppView {
                 this.close_palette(window, cx);
                 match ev {
                     PaletteEvent::OpenThread(id) => this.open_thread(*id, window, cx),
+                    PaletteEvent::Run(c) => this.run_command(*c, window, cx),
                     PaletteEvent::Dismiss => {}
                 }
                 cx.notify();
@@ -1293,6 +1342,17 @@ impl AppView {
             ("Space", "Play or pause video"),
         ];
         const PROFILE: Rows = &[("Arrow keys", "Move across posts"), ("Enter", "Open post")];
+        const CHATS: Rows = &[
+            ("Alt+Up / Down", "Previous / next chat"),
+            ("Alt+R", "Reply to the last message"),
+            ("Alt+L", "Heart the last message"),
+            ("Alt+F", "Forward the last message"),
+            ("Alt+E", "Edit your last message"),
+            ("Ctrl+N", "New message"),
+            ("Ctrl+F", "Search in the chat"),
+            ("Ctrl+Shift+P", "Pin or unpin the chat"),
+            ("Ctrl+Shift+M", "Mute or unmute the chat"),
+        ];
         const POST: Rows = &[
             ("Left / Right", "Previous / next post or photo"),
             ("L", "Like or unlike"),
@@ -1351,7 +1411,7 @@ impl AppView {
                                 .items_start()
                                 .gap(px(32.))
                                 .child(div().flex_1().child(group("General", GENERAL)))
-                                .child(div().flex_1().child(group("Feed", FEED)))
+                                .child(div().flex_1().flex().flex_col().gap(px(20.)).child(group("Feed", FEED)).child(group("Chats", CHATS)))
                                 .child(div().flex_1().flex().flex_col().gap(px(20.)).child(group("Profile", PROFILE)).child(group("Post", POST))),
                         ),
                 )
@@ -1794,6 +1854,14 @@ impl AppView {
                 let on = crate::settings::tray();
                 row("set-tray", "Keep running in the tray when closed", if on { "On: closing hides taqueria; notifications keep coming" } else { "Off: closing quits taqueria" }).on_click(cx.listener(move |_, _, _, cx| {
                     crate::settings::set("tray", !on);
+                    cx.notify();
+                }))
+            })
+            .child({
+                let on = crate::settings::calm_feed();
+                row("set-calm", "Calm feed", if on { "On: photos from people you follow. No reels, videos or suggestions." } else { "Off: everything Instagram shows" }).on_click(cx.listener(move |_, _, w, cx| {
+                    crate::settings::set("calm_feed", !on);
+                    w.dispatch_action(Box::new(RefreshFeed), cx);
                     cx.notify();
                 }))
             })

@@ -979,7 +979,7 @@ impl Render for FeedView {
                                 // Overlay scrollbar: shows while scrolling, then fades.
                                 .child(gpui_kit::base::Scrollbar::vertical(&self.list)),
                         )
-                        .when(wide, |d| d.child(self.rail(rail_x, window, cx))),
+                        .when(wide && !crate::settings::calm_feed(), |d| d.child(self.rail(rail_x, window, cx))),
                 )
             })
             .when(load_p > 0.01, |d| {

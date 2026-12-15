@@ -386,7 +386,7 @@ impl PostView {
             .flex()
             .flex_row()
             .gap_3()
-            .child(profile_link(ElementId::NamedInteger("pv-c-avatar".into(), i as u64), c.user, user_avatar(&u, 32., window, cx)))
+            .child(hover_card(ElementId::NamedInteger("pv-c-card".into(), i as u64), c.user, profile_link(ElementId::NamedInteger("pv-c-avatar".into(), i as u64), c.user, user_avatar(&u, 32., window, cx))))
             .child(
                 div()
                     .flex_1()

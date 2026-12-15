@@ -321,6 +321,11 @@ pub struct MessagesView {
     /// The last few chats you left, newest last: reopening one shows it at once, where you were,
     /// with your unsent text, while it refreshes.
     recent: Vec<(u64, Recent)>,
+    /// Messages that failed while offline: sent again, in order, once the connection is back.
+    offline: Vec<(Thread, u64, String, Option<Message>)>,
+    /// The inbox row under the mouse, and chats being fetched ahead because of it.
+    hovered: Option<u64>,
+    prefetching: std::collections::HashSet<u64>,
     composer: Entity<TextareaState>,
     send: Animated<f32>,
     has_text: bool,
@@ -330,8 +335,8 @@ pub struct MessagesView {
     focused: bool,
     /// "Message requests" instead of the inbox list.
     requests: bool,
-    /// Conversation details column beside the thread.
-    details: bool,
+    /// Conversation details column beside the thread: your choice, else shown when the window is wide.
+    details: Option<bool>,
     /// Local mute toggles by thread id.
     mute: HashMap<u64, bool>,
     /// "Replying to <name>" above the composer.
@@ -628,13 +633,16 @@ impl MessagesView {
             pane: None,
             leaving: None,
             recent: Vec::new(),
+            offline: Vec::new(),
+            hovered: None,
+            prefetching: Default::default(),
             composer,
             send: Animated::new(0.0, Spring::MORPH),
             has_text: false,
             visible: false,
             focused: window.is_window_active(),
             requests: false,
-            details: false,
+            details: None,
             mute: HashMap::new(),
             reply_to: None,
             reply_msg: None,
@@ -838,6 +846,37 @@ impl MessagesView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Resting on a chat row for 80 ms loads its newest page into `recent` (without marking it
+    /// read), so clicking it shows the chat at once. Same slots as chats you left, same cap.
+    fn prefetch(&mut self, id: u64, cx: &mut Context<Self>) {
+        if is_draft(id) || self.pane.as_ref().is_some_and(|p| p.thread.id == id) || self.recent.iter().any(|(i, _)| *i == id) || self.prefetching.contains(&id) {
+            return;
+        }
+        let Some(thread) = self.threads.as_ref().and_then(|t| t.iter().find(|t| t.id == id)).cloned() else { return };
+        let data = cx.global::<Data>().0.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(80)).await;
+            let go = this.update(cx, |v, _| v.hovered == Some(id) && v.prefetching.insert(id)).unwrap_or(false);
+            if !go {
+                return;
+            }
+            let (messages, older_cursor) = cx.background_spawn(async move { data.messages_page(&thread) }).await;
+            this.update(cx, |v, _| {
+                v.prefetching.remove(&id);
+                // Opened meanwhile, or nothing came back: nothing to keep.
+                if messages.is_empty() || v.pane.as_ref().is_some_and(|p| p.thread.id == id) || v.recent.iter().any(|(i, _)| *i == id) {
+                    return;
+                }
+                v.recent.push((id, Recent { messages, older_cursor, top: Default::default(), following: true, draft: String::new() }));
+                if v.recent.len() > RECENT_CHATS {
+                    v.recent.remove(0);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The page above what's loaded, when the top of the chat scrolls into view. A failed fetch
@@ -1077,6 +1116,7 @@ impl MessagesView {
     fn deliver(&mut self, thread: Thread, id: u64, text: String, reply: Option<Message>, cx: &mut Context<Self>) {
         let data = cx.global::<Data>().0.clone();
         let tid = thread.id;
+        let (thread_again, text_again, reply_again) = (thread.clone(), text.clone(), reply.clone());
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -1099,7 +1139,12 @@ impl MessagesView {
                             p.failed.insert(id);
                             p.remeasure_message(id);
                         }
-                        crate::shell::toast(cx, "Couldn't send message", "Check your connection and try again.", 3);
+                        if net::health::state() == net::health::Health::Offline {
+                            // It goes out by itself when the connection is back.
+                            v.offline.push((thread_again, id, text_again, reply_again));
+                        } else {
+                            crate::shell::toast(cx, "Couldn't send message", "Check your connection and try again.", 3);
+                        }
                     }
                 }
                 cx.notify();
@@ -1107,6 +1152,24 @@ impl MessagesView {
             .ok();
         })
         .detach();
+    }
+
+    /// Three panes on a wide window: the details column shows by itself once the chat would
+    /// still have 700 px beside it, unless you closed it.
+    fn details_shown(&self, window: &Window) -> bool {
+        self.details.unwrap_or_else(|| f32::from(ui::zoom::viewport(window).width) - crate::shell::SIDEBAR_W - self.inbox_w >= 1000.)
+    }
+
+    /// Back online: send what waited, oldest first.
+    pub fn flush_offline(&mut self, cx: &mut Context<Self>) {
+        for (thread, id, text, reply) in std::mem::take(&mut self.offline) {
+            if let Some(p) = self.pane.as_mut().filter(|p| p.thread.id == thread.id) {
+                p.failed.remove(&id);
+                p.remeasure_message(id);
+            }
+            self.deliver(thread, id, text, reply, cx);
+        }
+        cx.notify();
     }
 
     fn retry(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -1680,6 +1743,35 @@ impl MessagesView {
             }
             "up" if k.modifiers.alt => self.step_chat(-1, window, cx),
             "down" if k.modifiers.alt => self.step_chat(1, window, cx),
+            "n" if ctrl && !k.modifiers.shift => self.open_new_message(window, cx),
+            "p" if ctrl && k.modifiers.shift => {
+                if let Some(tid) = self.pane.as_ref().map(|p| p.thread.id) {
+                    self.toggle_pin(tid, cx);
+                }
+            }
+            // The newest message (theirs first): Alt+R reply, Alt+L heart, Alt+F forward; Alt+E edits your last one.
+            "r" | "l" | "f" if k.modifiers.alt && !ctrl => {
+                let Some(p) = self.pane.as_ref() else { return };
+                let Some(ix) = p.messages.iter().rposition(|m| !m.from_me).or(p.messages.len().checked_sub(1)) else { return };
+                let m = p.messages[ix].clone();
+                match k.key.as_str() {
+                    "r" => {
+                        self.reply_to = Some(if m.from_me { "yourself".into() } else { crate::data::user(cx, m.sender).name.clone().into() });
+                        self.reply_msg = Some(m);
+                        self.composer.update(cx, |c, cx| c.focus(window, cx));
+                        cx.notify();
+                    }
+                    "l" => self.react(ix, '\u{2764}', cx),
+                    _ => {
+                        self.forwarding = Some(m);
+                        cx.notify();
+                    }
+                }
+            }
+            "e" if k.modifiers.alt && !ctrl => {
+                let Some(mid) = self.pane.as_ref().and_then(|p| p.messages.iter().rev().find(|m| m.from_me && matches!(m.body, MessageBody::Text(_)))).map(|m| m.id) else { return };
+                self.start_edit(mid, window, cx);
+            }
             "escape" if self.emoji_open || self.pane.as_ref().is_some_and(|p| p.full_picker.is_some()) => {
                 if self.emoji_open {
                     self.toggle_emoji(false, cx);
@@ -2500,6 +2592,12 @@ impl MessagesView {
         let pin_mark = pinned.then(|| crate::emoji_picker::emoji_image('\u{1F4CC}', 14., cx));
         div()
             .id(ElementId::NamedInteger("inbox-row".into(), id))
+            .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                this.hovered = h.then_some(id);
+                if *h {
+                    this.prefetch(id, cx);
+                }
+            }))
             .h(px(ROW_H))
             .px_2()
             // Right-click: Pin · Mute · Delete.
@@ -3081,7 +3179,7 @@ impl MessagesView {
 
         let avatar_slot = (!mine).then(|| {
             div().w(px(35.)).flex_shrink_0().when(last, |d| {
-                d.child(crate::widgets::profile_link(ElementId::NamedInteger("msg-av".into(), m.id), other.id, user_avatar(&other, 28., window, cx)))
+                d.child(crate::widgets::hover_card(ElementId::NamedInteger("msg-av-card".into(), m.id), other.id, crate::widgets::profile_link(ElementId::NamedInteger("msg-av".into(), m.id), other.id, user_avatar(&other, 28., window, cx))))
             })
         });
 
@@ -3219,7 +3317,7 @@ impl MessagesView {
                     .max_w(relative(0.7))
                     .when(group && !mine && first && m.reply.is_none(), |d| {
                         let label = div().pl(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(m.nickname.clone().unwrap_or_else(|| other.username.to_string()));
-                        d.child(crate::widgets::profile_link(ElementId::NamedInteger("msg-name".into(), m.id), other.id, label))
+                        d.child(crate::widgets::hover_card(ElementId::NamedInteger("msg-name-card".into(), m.id), other.id, crate::widgets::profile_link(ElementId::NamedInteger("msg-name".into(), m.id), other.id, label)))
                     })
                     // Instagram's reply: "X replied to Y" over a dimmed quote with a bar on the sender's side.
                     .when_some(m.reply.clone(), |d, (whose, quoted)| {
@@ -3268,15 +3366,15 @@ impl MessagesView {
                     ).children(after))
                     .when(failed, |d| {
                         let id = m.id;
+                        let waiting = self.offline.iter().any(|q| q.1 == id);
                         d.child(
                             div()
                                 .id("retry")
                                 .mt(px(if reacted { 18. } else { 4. }))
                                 .type_style(Type::Caption)
-                                .text_color(t.heart)
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| this.retry(id, cx)))
-                                .child("Couldn't send · Retry"),
+                                .text_color(if waiting { t.text_secondary } else { t.heart })
+                                .when(!waiting, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.retry(id, cx))))
+                                .child(if waiting { "Waiting for connection…" } else { "Couldn't send · Retry" }),
                         )
                     })
                     // Live: Instagram's read receipts. Mock: everything older than now was seen.
@@ -3339,8 +3437,8 @@ impl MessagesView {
                 let thread = p.thread.clone();
                 d.child(IconButton::new("call-start", "phone").side(24.).color(t.text).tooltip("Start voice call").on_click(move |_, _, cx| crate::call::start(cx, &thread)))
             })
-            .child(IconButton::new("info", "info").side(24.).color(t.text).tooltip("Conversation information").on_click(cx.listener(|this, _, _, cx| {
-                this.details = !this.details;
+            .child(IconButton::new("info", "info").side(24.).color(t.text).tooltip("Conversation information").on_click(cx.listener(|this, _, window, cx| {
+                this.details = Some(!this.details_shown(window));
                 cx.notify();
             })));
         let body: AnyElement = if loading {
@@ -3415,7 +3513,7 @@ impl MessagesView {
                 .into_any_element()
         };
         let search = self.search_bar(window, cx);
-        let pane_w = ui::zoom::viewport(window).width - crate::shell::SIDEBAR_W - self.inbox_w - if self.details { 300. } else { 0. };
+        let pane_w = ui::zoom::viewport(window).width - crate::shell::SIDEBAR_W - self.inbox_w - if self.details_shown(window) { 300. } else { 0. };
         let call = crate::call::panel(p.thread.id, pane_w, window, cx);
         div().size_full().flex().flex_col().child(header).children(call).children(search).child(body).into_any_element()
     }
@@ -4313,7 +4411,7 @@ impl Render for MessagesView {
                 )
                 .child(self.composer(window, cx))
                 .into_any_element();
-            let details = self.details.then(|| self.details_view(window, cx));
+            let details = self.details_shown(window).then(|| self.details_view(window, cx));
             div().flex_1().min_w_0().h_full().flex().flex_row().child(thread).children(details).into_any_element()
         } else {
             div()
@@ -4440,6 +4538,40 @@ impl Render for MessagesView {
             .children(note_popup)
             .children(forward)
             .capture_key_down(cx.listener(Self::on_key))
+            // While files are dragged over an open chat: say where they'll go.
+            .when(self.pane.is_some(), |d| {
+                let name = self.pane.as_ref().map(|p| thread_name(cx, &p.thread)).unwrap_or_default();
+                d.child(
+                    div()
+                        .id("drop-zone")
+                        .absolute()
+                        .inset_0()
+                        .opacity(0.)
+                        .drag_over::<gpui_kit::ExternalPaths>(|s, _, _, _| s.opacity(1.))
+                        .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _, cx| {
+                            if this.pane.is_some() {
+                                this.attach_paths(paths.paths().to_vec(), cx);
+                            }
+                        }))
+                        .p(px(16.))
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded(radius::XL)
+                                .border_2()
+                                .border_dashed()
+                                .border_color(t.accent)
+                                .bg(t.bg_app.opacity(0.85))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .child(ui::icon("image", 36., t.accent))
+                                .child(div().type_style(Type::Headline).text_color(t.text).child(format!("Drop to send to {name}"))),
+                        ),
+                )
+            })
             // Drop photos / videos anywhere on Messages to attach them to the open chat.
             .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _, cx| {
                 if this.pane.is_some() {

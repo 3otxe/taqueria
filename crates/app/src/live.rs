@@ -432,6 +432,7 @@ impl InstagramDataSource {
             reg.feed_seen.clear();
             reg.feed_recs = None;
         }
+        let posts = calm(posts);
         Ok(posts.into_iter().filter(|p| reg.feed_seen.insert(p.id)).collect())
     }
 
@@ -446,7 +447,12 @@ impl InstagramDataSource {
                 Vec::new()
             });
         }
-        // Caught up: suggested posts from Explore, endlessly (until Explore itself ends).
+        // Caught up: suggested posts from Explore, endlessly (until Explore itself ends). A calm
+        // feed stops here instead.
+        if crate::settings::calm_feed() {
+            self.reg.lock().unwrap().feed_recs = Some(None);
+            return Vec::new();
+        }
         let after = match recs {
             Some(None) => return Vec::new(),
             Some(Some(c)) => Some(c),
@@ -665,7 +671,7 @@ impl DataSource for InstagramDataSource {
         // Paging from the cached page's cursor works until the real first page replaces it.
         reg.feed_cursor = page.next_cursor.clone();
         drop(reg);
-        let posts: Vec<Post> = page.items.iter().filter_map(|p| self.post(p)).collect();
+        let posts: Vec<Post> = calm(page.items.iter().filter_map(|p| self.post(p)).collect());
         let mut reg = self.reg.lock().unwrap();
         posts.into_iter().filter(|p| reg.feed_seen.insert(p.id)).collect()
     }
@@ -1203,4 +1209,9 @@ pub fn drop_cache(account: &str) {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// Calm feed (Settings): photos only, no reels or videos.
+fn calm(posts: Vec<Post>) -> Vec<Post> {
+    if crate::settings::calm_feed() { posts.into_iter().filter(|p| p.video.is_none()).collect() } else { posts }
 }

@@ -846,8 +846,27 @@ impl Render for StoryViewer {
 
 pub enum PaletteEvent {
     OpenThread(u64),
+    /// An action from [`COMMANDS`], by index.
+    Run(usize),
     Dismiss,
 }
+
+/// What Ctrl K can do besides finding people: (title, icon, shortcut). The shell runs them by index.
+pub const COMMANDS: [(&str, &str, &str); 13] = [
+    ("Go to Home", "house", ""),
+    ("Go to Explore", "compass", ""),
+    ("Go to Reels", "clapperboard", ""),
+    ("Go to Messages", "send", ""),
+    ("Go to Notifications", "heart", "N"),
+    ("Go to your profile", "user", ""),
+    ("Go to Settings", "settings", ""),
+    ("New message", "square-pen", ""),
+    ("Refresh the feed", "refresh-cw", "Ctrl+R"),
+    ("Switch appearance", "moon", "Ctrl+Shift+L"),
+    ("Keyboard shortcuts", "keyboard", "F1"),
+    ("Turn game mode on or off", "gamepad-2", ""),
+    ("Turn calm feed on or off", "leaf", ""),
+];
 
 #[derive(Clone)]
 struct Hit {
@@ -855,6 +874,19 @@ struct Hit {
     subtitle: SharedString,
     user: u64,
     event_thread: Option<u64>,
+    /// An action instead of a person: index into [`COMMANDS`].
+    cmd: Option<usize>,
+}
+
+/// Actions whose title has every word of `q` (all of them for an empty `q`).
+fn command_hits(q: &str) -> Vec<Hit> {
+    let q = q.to_lowercase();
+    COMMANDS
+        .iter()
+        .enumerate()
+        .filter(|(_, (title, ..))| q.split_whitespace().all(|w| title.to_lowercase().contains(w)))
+        .map(|(i, (title, _, keys))| Hit { title: (*title).into(), subtitle: (*keys).into(), user: 0, event_thread: None, cmd: Some(i) })
+        .collect()
 }
 
 const PALETTE_W: f32 = 600.;
@@ -876,7 +908,7 @@ impl EventEmitter<PaletteEvent> for Palette {}
 
 impl Palette {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search people and conversations"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search people, conversations and actions"));
         input.update(cx, |i, cx| i.focus(window, cx));
         let sub = cx.subscribe(&input, |this, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -915,24 +947,25 @@ impl Palette {
 
     /// Instagram's people search, 200 ms after the last keystroke, on a worker.
     fn search_live(&mut self, q: String, cx: &mut Context<Self>) {
+        let commands = command_hits(&q);
         if q.is_empty() {
             self.searching = None;
-            return self.set_hits(Vec::new(), cx);
+            return self.set_hits(commands, cx);
         }
+        // Matching actions show at once; people join them when the search lands.
+        self.set_hits(commands.clone(), cx);
         let source = cx.global::<crate::data::Data>().0.clone();
         self.searching = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(200)).await;
             let ids = cx.background_executor().spawn(async move { source.search_users(&q) }).await;
             this.update(cx, |this, cx| {
                 crate::data::refresh_users(cx);
-                let hits = ids
-                    .into_iter()
-                    .take(8)
-                    .map(|id| {
-                        let u = user(cx, id);
-                        Hit { title: u.name.clone().into(), subtitle: format!("@{}", u.username).into(), user: id, event_thread: None }
-                    })
-                    .collect();
+                let mut hits = commands;
+                hits.truncate(4);
+                hits.extend(ids.into_iter().take(8).map(|id| {
+                    let u = user(cx, id);
+                    Hit { title: u.name.clone().into(), subtitle: format!("@{}", u.username).into(), user: id, event_thread: None, cmd: None }
+                }));
                 this.searching = None;
                 this.set_hits(hits, cx);
             })
@@ -955,6 +988,10 @@ impl Palette {
         let Some(h) = self.hits.get(ix).cloned() else { return };
         if self.closing {
             return;
+        }
+        if let Some(c) = h.cmd {
+            cx.emit(PaletteEvent::Run(c));
+            return self.close(cx);
         }
         let source = cx.global::<crate::data::Data>().0.clone();
         cx.spawn(async move |this, cx| {
@@ -1047,7 +1084,10 @@ impl Render for Palette {
                                 d.child(div().absolute().left(px(8.)).right(px(8.)).top(px(8.) + hl).h(px(HIT_H)).rounded(radius::MD).bg(t.overlay_press))
                             })
                             .children(self.hits.iter().enumerate().map(|(i, h)| {
-                                let u = user(cx, h.user).clone();
+                                let face = match h.cmd {
+                                    Some(c) => div().size(px(32.)).rounded(radius::MD).bg(t.surface4).flex().items_center().justify_center().child(icon(COMMANDS[c].1, 16., t.text)).into_any_element(),
+                                    None => user_avatar(&user(cx, h.user).clone(), 32., window, cx).into_any_element(),
+                                };
                                 div()
                                     .id(ElementId::NamedInteger("hit".into(), i as u64))
                                     .h(px(HIT_H))
@@ -1064,18 +1104,24 @@ impl Render for Palette {
                                         }
                                     }))
                                     .on_click(cx.listener(move |this, _, _, cx| this.choose(i, cx)))
-                                    .child(user_avatar(&u, 32., window, cx))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(div().type_style(Type::BodyStrong).text_color(t.text).child(h.title.clone()))
-                                            .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(h.subtitle.clone())),
-                                    )
+                                    .child(face)
+                                    .map(|d| match h.cmd {
+                                        // An action: its name, and its shortcut on the right.
+                                        Some(_) => d
+                                            .child(div().flex_1().type_style(Type::BodyStrong).text_color(t.text).child(h.title.clone()))
+                                            .when(!h.subtitle.is_empty(), |d| d.child(div().px(px(8.)).py(px(2.)).rounded(radius::SM).bg(t.surface2).type_style(Type::CalloutStrong).text_color(t.text_secondary).child(h.subtitle.clone()))),
+                                        None => d.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(div().type_style(Type::BodyStrong).text_color(t.text).child(h.title.clone()))
+                                                .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(h.subtitle.clone())),
+                                        ),
+                                    })
                             }))
                             .when(self.hits.is_empty(), |d| {
                                 let empty_q = self.input.read(cx).value().trim().is_empty();
-                                let msg = if self.searching.is_some() { "Searching…" } else if empty_q { "Search for people." } else { "No people or conversations match." };
+                                let msg = if self.searching.is_some() { "Searching…" } else if empty_q { "Search for people." } else { "No people, conversations or actions match." };
                                 d.child(div().h(px(64.)).flex().items_center().justify_center().type_style(Type::Callout).text_color(t.text_secondary).child(msg))
                             }),
                     ),
@@ -1094,6 +1140,8 @@ struct Toast {
     title: SharedString,
     body: SharedString,
     kind: usize,
+    /// A button on the toast ("Retry"): its label and what it does.
+    action: Option<(SharedString, std::rc::Rc<dyn Fn(&mut gpui_kit::App)>)>,
     y: Animated<f32>,
     x: Animated<f32>,
     appear: Animated<f32>,
@@ -1123,16 +1171,22 @@ impl Toasts {
 
     /// A toast with your own text. `kind`: 0 success, 1 saved, 2 info, 3 error.
     pub fn push(&mut self, title: SharedString, body: SharedString, kind: usize, cx: &mut Context<Self>) {
+        self.push_with(title, body, kind, None, cx);
+    }
+
+    /// A toast with a button; it stays a little longer so there's time to press it.
+    pub fn push_with(&mut self, title: SharedString, body: SharedString, kind: usize, action: Option<(SharedString, std::rc::Rc<dyn Fn(&mut gpui_kit::App)>)>, cx: &mut Context<Self>) {
         let id = self.next_id;
+        let stay = if action.is_some() { 7000 } else { 4200 };
         self.next_id += 1;
         let mut appear = Animated::fade(0.0, Spring::SNAPPY);
         appear.animate_to(1.0);
         let timer = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(4200)).await;
+            cx.background_executor().timer(Duration::from_millis(stay)).await;
             this.update(cx, |t, cx| t.dismiss(id, 0.0, cx)).ok();
         });
         // New toasts enter at the bottom (index 0) from slightly below.
-        self.items.insert(0, Toast { id, title, body, kind, y: Animated::new(TOAST_H * 0.5, Spring::SMOOTH), x: Animated::new(0.0, Spring::SMOOTH), appear, leaving: false, _timer: timer });
+        self.items.insert(0, Toast { id, title, body, kind, action, y: Animated::new(TOAST_H * 0.5, Spring::SMOOTH), x: Animated::new(0.0, Spring::SMOOTH), appear, leaving: false, _timer: timer });
         self.relayout();
         cx.notify();
     }
@@ -1249,6 +1303,22 @@ impl Render for Toasts {
                             .child(div().type_style(Type::BodyStrong).text_color(th.text).child(t.title.clone()))
                             .child(div().type_style(Type::Callout).text_color(th.text_secondary).child(t.body.clone())),
                     )
+                    .when_some(t.action.clone(), |d, (label, f)| {
+                        d.child(
+                            ui::Pressable::new(ElementId::NamedInteger("toast-act".into(), id))
+                                .radius(radius::FULL)
+                                .fill(th.surface4)
+                                .px(px(12.))
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .child(div().type_style(Type::CalloutStrong).text_color(th.text).child(label))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    f(cx);
+                                    this.dismiss(id, 1200.0, cx);
+                                })),
+                        )
+                    })
                     // Swipe still dismisses; the button is the obvious way for a mouse.
                     .child(ui::press_handlers(x_btn, &x_press, true))
                     .into_any_element()

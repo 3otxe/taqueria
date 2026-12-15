@@ -370,19 +370,49 @@ pub fn act(
     revert: impl FnOnce(&mut App) + 'static,
     f: impl FnOnce(&dyn DataSource) -> Result<(), String> + Send + 'static,
 ) {
+    act_or_retry(cx, what, revert, f, None);
+}
+
+/// `act`, and the failure toast offers Retry, which runs `retry` (the whole action again).
+fn act_or_retry(
+    cx: &mut App,
+    what: &'static str,
+    revert: impl FnOnce(&mut App) + 'static,
+    f: impl FnOnce(&dyn DataSource) -> Result<(), String> + Send + 'static,
+    retry: Option<std::rc::Rc<dyn Fn(&mut App)>>,
+) {
     let source = cx.global::<Data>().0.clone();
     cx.spawn(async move |cx| {
         let result = cx.background_executor().spawn(async move { f(&*source) }).await;
         if let Err(e) = result {
             eprintln!("[action] {what}: {e}");
             let _ = cx.update(|cx| {
+                // Offline: keep it as done and send it once the connection is back.
+                if let Some(r) = retry.as_ref().filter(|_| net::health::state() == net::health::Health::Offline) {
+                    cx.default_global::<Offline>().0.push(r.clone());
+                    return;
+                }
                 revert(cx);
-                crate::shell::toast(cx, format!("Couldn't {what}"), "Try again in a moment.", 3);
+                match retry {
+                    Some(r) => crate::shell::toast_with(cx, format!("Couldn't {what}"), "Instagram didn't take it.", 3, "Retry", move |cx| r(cx)),
+                    None => crate::shell::toast(cx, format!("Couldn't {what}"), "Try again in a moment.", 3),
+                }
                 cx.refresh_windows();
             });
         }
     })
     .detach();
+}
+
+/// Actions that failed while offline, re-run once the connection is back (`flush_offline`).
+#[derive(Default)]
+struct Offline(Vec<std::rc::Rc<dyn Fn(&mut App)>>);
+impl Global for Offline {}
+
+pub fn flush_offline(cx: &mut App) {
+    for r in std::mem::take(&mut cx.default_global::<Offline>().0) {
+        r(cx);
+    }
 }
 
 pub fn set_following(cx: &mut App, user: u64, on: bool) {
@@ -426,7 +456,7 @@ pub fn set_following_hint(cx: &mut App, user: u64, on: bool, private: bool) {
                         Some(b) => drop(o.requested.insert(user, b)),
                         None => drop(o.requested.remove(&user)),
                     }
-                    crate::shell::toast(cx, if on { "Couldn't follow" } else { "Couldn't unfollow" }, "Try again in a moment.", 3);
+                    crate::shell::toast_with(cx, if on { "Couldn't follow" } else { "Couldn't unfollow" }, "Instagram didn't take it.", 3, "Retry", move |cx| set_following_hint(cx, user, on, private));
                 }
             }
             cx.refresh_windows();
@@ -448,7 +478,8 @@ pub fn set_reposted(cx: &mut App, post: &Post, on: bool) {
     // The Reposts tab was cached when first opened.
     crate::profile::reload(cx);
     cx.refresh_windows();
-    act(
+    let again = p.clone();
+    act_or_retry(
         cx,
         if on { "repost" } else { "remove the repost" },
         move |cx| match before {
@@ -456,6 +487,7 @@ pub fn set_reposted(cx: &mut App, post: &Post, on: bool) {
             None => drop(cx.global_mut::<Overrides>().reposted.remove(&id)),
         },
         move |d| d.set_repost(&p, on),
+        Some(std::rc::Rc::new(move |cx: &mut App| set_reposted(cx, &again, on))),
     );
 }
 
@@ -464,7 +496,8 @@ pub fn set_liked(cx: &mut App, post: &Post, on: bool) {
     let before = overrides(cx).liked.get(&id).copied();
     cx.global_mut::<Overrides>().liked.insert(id, on);
     cx.refresh_windows();
-    act(
+    let again = p.clone();
+    act_or_retry(
         cx,
         if on { "like" } else { "unlike" },
         move |cx| match before {
@@ -472,6 +505,7 @@ pub fn set_liked(cx: &mut App, post: &Post, on: bool) {
             None => drop(cx.global_mut::<Overrides>().liked.remove(&id)),
         },
         move |d| d.set_like(&p, on),
+        Some(std::rc::Rc::new(move |cx: &mut App| set_liked(cx, &again, on))),
     );
 }
 
@@ -480,7 +514,8 @@ pub fn set_saved(cx: &mut App, post: &Post, on: bool) {
     let before = overrides(cx).saved.get(&id).copied();
     cx.global_mut::<Overrides>().saved.insert(id, on);
     cx.refresh_windows();
-    act(
+    let again = p.clone();
+    act_or_retry(
         cx,
         if on { "save" } else { "unsave" },
         move |cx| match before {
@@ -488,6 +523,7 @@ pub fn set_saved(cx: &mut App, post: &Post, on: bool) {
             None => drop(cx.global_mut::<Overrides>().saved.remove(&id)),
         },
         move |d| d.set_saved(&p, on),
+        Some(std::rc::Rc::new(move |cx: &mut App| set_saved(cx, &again, on))),
     );
 }
 
