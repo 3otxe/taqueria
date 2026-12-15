@@ -220,13 +220,19 @@ impl InstagramDataSource {
             note: None,
             note_audio: None,
             pinned: t.pinned,
+            read_at: (t.viewer_read_ms > 0).then(|| t.viewer_read_ms / 1000),
             icon: (t.is_group && !t.image_url.is_empty()).then(|| crate::images::url_seed(&t.image_url)),
         }
     }
 
     /// `other`: who to credit when a message carries no sender details (the 1:1 partner).
     pub fn messages_from(&self, thread: u64, other: u64, viewer_fbid: &str, msgs: &[api::DirectMessage]) -> Vec<Message> {
-        let msgs: Vec<&api::DirectMessage> = msgs.iter().filter(|m| !m.log).collect();
+        // Log lines aren't bubbles, and neither is an entry with nothing to show (Instagram's own
+        // chat skips those too; they used to read "Sent an attachment").
+        let empty = |m: &api::DirectMessage| {
+            m.text.is_none() && m.media.is_none() && m.audio_ms.is_none() && m.share.is_none() && m.call.is_none() && m.admin.is_none() && m.view_once.is_none() && m.snippet.is_empty()
+        };
+        let msgs: Vec<&api::DirectMessage> = msgs.iter().filter(|m| !m.log && !empty(m)).collect();
         {
             let mut reg = self.reg.lock().unwrap();
             reg.msgs.extend(msgs.iter().map(|m| (msg_id(&m.id), m.id.clone())));

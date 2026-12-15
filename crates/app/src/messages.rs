@@ -45,10 +45,23 @@ enum Row {
     Top,
     /// Older messages exist above: loads them when it scrolls into view.
     Older,
+    /// "New messages": where you stopped reading when you opened the chat.
+    Divider,
     Time(SharedString),
     Msg { ix: usize, first: bool, last: bool, seen: bool },
     Typing,
 }
+
+/// What `MessagesView::recent` keeps of a chat you left.
+struct Recent {
+    messages: Vec<Message>,
+    older_cursor: Option<String>,
+    top: gpui_kit::ListOffset,
+    following: bool,
+    draft: String,
+}
+
+const RECENT_CHATS: usize = 6;
 
 struct Pane {
     thread: Thread,
@@ -95,6 +108,8 @@ struct Pane {
     older_cursor: Option<String>,
     loading_older: bool,
     older_retry: Option<std::time::Instant>,
+    /// The first message you hadn't read when you opened the chat (the divider goes above it).
+    unread_from: Option<u64>,
 }
 
 impl Pane {
@@ -128,6 +143,7 @@ impl Pane {
             older_cursor: None,
             loading_older: false,
             older_retry: None,
+            unread_from: None,
         }
     }
 
@@ -142,6 +158,10 @@ impl Pane {
                 self.rows.push(Row::Time(text.clone().into()));
                 prev = None;
                 continue;
+            }
+            if self.unread_from == Some(m.id) {
+                self.rows.push(Row::Divider);
+                prev = None;
             }
             let pause = prev.is_none_or(|p| m.sent_at - p.sent_at > TIME_GAP);
             if pause {
@@ -298,6 +318,9 @@ pub struct MessagesView {
     pane: Option<Pane>,
     /// Previous pane fading out during a switch.
     leaving: Option<(Pane, Animated<f32>)>,
+    /// The last few chats you left, newest last: reopening one shows it at once, where you were,
+    /// with your unsent text, while it refreshes.
+    recent: Vec<(u64, Recent)>,
     composer: Entity<TextareaState>,
     send: Animated<f32>,
     has_text: bool,
@@ -584,6 +607,7 @@ impl MessagesView {
             inbox: ListState::new(0, ListAlignment::Top, px(400.)).with_uniform_item_height(px(ROW_H)),
             pane: None,
             leaving: None,
+            recent: Vec::new(),
             composer,
             send: Animated::new(0.0, Spring::MORPH),
             has_text: false,
@@ -704,7 +728,16 @@ impl MessagesView {
             t.unread = false;
             t.unread_count = 0;
         }
+        let draft = self.composer.read(cx).value().to_string();
         if let Some(old) = self.pane.take() {
+            if !old.loading && !is_draft(old.thread.id) {
+                self.recent.retain(|(i, _)| *i != old.thread.id);
+                let recent = Recent { messages: old.messages.clone(), older_cursor: old.older_cursor.clone(), top: old.list.logical_scroll_top(), following: old.list.is_following_tail(), draft };
+                self.recent.push((old.thread.id, recent));
+                if self.recent.len() > RECENT_CHATS {
+                    self.recent.remove(0);
+                }
+            }
             let mut fade = Animated::fade(1.0, Spring::SMOOTH);
             fade.animate_to(0.0);
             self.leaving = Some((old, fade));
@@ -712,13 +745,33 @@ impl MessagesView {
         self.reply_to = None;
         let mut pane = Pane::new(thread.clone());
         pane.appear.animate_to(1.0);
+        // Seen recently: show it right away, where you left it, while it refreshes below.
+        let cached = self.recent.iter().position(|(i, _)| *i == id).map(|ix| self.recent.remove(ix).1);
+        let draft = cached.as_ref().map(|c| c.draft.clone()).unwrap_or_default();
+        if let Some(c) = &cached {
+            pane.messages = c.messages.clone();
+            pane.older_cursor = c.older_cursor.clone();
+            pane.loading = false;
+            pane.rebuild_rows();
+            if c.following || thread.unread {
+                pane.list.set_follow_mode(gpui_kit::FollowMode::Tail);
+            } else {
+                pane.list.set_follow_mode(gpui_kit::FollowMode::Normal);
+                pane.list.scroll_to(c.top);
+            }
+        }
+        let was_cached = cached.is_some();
         self.pane = Some(pane);
+        // Each chat keeps its own unsent text.
+        self.composer.update(cx, |c, cx| c.set_value(draft.as_str(), window, cx));
+        self.set_has_text(!draft.trim().is_empty() || !self.attachments.is_empty(), cx);
         if let Some(l) = &self.live {
             *l.open.lock().unwrap() = Some(thread.clone());
             l.watch.set_thread(self.visible.then(|| id.to_string()));
             l.watch.poke();
         }
         let data = cx.global::<Data>().0.clone();
+        let (was_unread, read_at) = (thread.unread, thread.read_at);
         cx.spawn_in(window, async move |this, cx| {
             let (messages, older) = cx
                 .background_spawn(async move {
@@ -731,12 +784,33 @@ impl MessagesView {
                 })
                 .await;
             this.update(cx, |v, cx| {
+                let unread_from = read_at.filter(|_| was_unread).and_then(|r| messages.iter().find(|m| !m.from_me && m.sent_at > r).map(|m| m.id));
+                if was_cached {
+                    // Already on screen from memory: merge the fresh page in without moving you.
+                    if let Some(p) = v.pane.as_mut().filter(|p| p.thread.id == id) {
+                        p.unread_from = unread_from;
+                    }
+                    v.apply_thread(id, messages, cx);
+                    if let Some(p) = v.pane.as_mut().filter(|p| p.thread.id == id && p.unread_from.is_some())
+                        && let Some(row) = p.rows.iter().position(|r| matches!(r, Row::Divider))
+                    {
+                        p.list.set_follow_mode(gpui_kit::FollowMode::Normal);
+                        p.list.scroll_to(gpui_kit::ListOffset { item_ix: row, offset_in_item: px(0.) });
+                    }
+                    return;
+                }
                 if let Some(p) = v.pane.as_mut().filter(|p| p.thread.id == id) {
+                    // Opened with unread messages: start at the first one, under a "New messages" line.
+                    p.unread_from = unread_from;
                     p.messages = messages;
                     p.older_cursor = older;
                     p.loading = false;
                     p.rebuild_rows();
                     p.list.set_follow_mode(gpui_kit::FollowMode::Tail);
+                    if let Some(row) = p.rows.iter().position(|r| matches!(r, Row::Divider)) {
+                        p.list.set_follow_mode(gpui_kit::FollowMode::Normal);
+                        p.list.scroll_to(gpui_kit::ListOffset { item_ix: row, offset_in_item: px(0.) });
+                    }
                     cx.notify();
                 }
             })
@@ -1124,7 +1198,7 @@ impl MessagesView {
     fn reply_to_note(&mut self, id: u64, text: String, _: &mut Window, cx: &mut Context<Self>) {
         let Some((user, ..)) = self.note_of(id) else { return };
         let thread = self.threads.iter().flatten().find(|t| t.id == id || (t.user == user && t.members.len() == 1 && t.title.is_none())).cloned().unwrap_or_else(|| Thread {
-            id: draft_id(user), user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None,
+            id: draft_id(user), user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None, read_at: None,
         });
         self.close_note(cx);
         let data = cx.global::<Data>().0.clone();
@@ -2359,7 +2433,7 @@ impl MessagesView {
                     None => {
                         let id = draft_id(user);
                         if !v.threads.iter().flatten().any(|t| t.id == id) {
-                            let draft = Thread { id, user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None };
+                            let draft = Thread { id, user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None, read_at: None };
                             let list = v.threads.get_or_insert_with(Vec::new);
                             list.insert(0, draft);
                             v.inbox.splice(0..0, 1);
@@ -2473,6 +2547,22 @@ impl MessagesView {
         }
         let Some(p) = self.pane.as_ref() else { return div().into_any_element() };
         match p.rows.get(row_ix) {
+            Some(Row::Divider) => {
+                let t = theme(cx);
+                let line = || div().flex_1().h(px(1.)).bg(t.border_subtle);
+                div()
+                    .w_full()
+                    .px_4()
+                    .py(px(12.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(line())
+                    .child(div().type_style(Type::Caption).font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(t.text_secondary).child("New messages"))
+                    .child(line())
+                    .into_any_element()
+            }
             Some(Row::Older) => {
                 let t = theme(cx);
                 div().w_full().h(px(52.)).flex().items_center().justify_center().type_style(Type::Caption).text_color(t.text_secondary).child("Loading older messages…").into_any_element()
@@ -2966,7 +3056,9 @@ impl MessagesView {
         });
 
         let avatar_slot = (!mine).then(|| {
-            div().w(px(35.)).flex_shrink_0().when(last, |d| d.child(user_avatar(&other, 28., window, cx)))
+            div().w(px(35.)).flex_shrink_0().when(last, |d| {
+                d.child(crate::widgets::profile_link(ElementId::NamedInteger("msg-av".into(), m.id), other.id, user_avatar(&other, 28., window, cx)))
+            })
         });
 
         // React · Reply · More beside the bubble on hover.
@@ -3095,7 +3187,6 @@ impl MessagesView {
                 }
             }))
             .children(avatar_slot)
-            .children(before)
             .child(
                 div()
                     .flex()
@@ -3103,7 +3194,8 @@ impl MessagesView {
                     .when(mine, |d| d.items_end()).when(!mine, |d| d.items_start())
                     .max_w(relative(0.7))
                     .when(group && !mine && first && m.reply.is_none(), |d| {
-                        d.child(div().pl(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(m.nickname.clone().unwrap_or_else(|| other.username.to_string())))
+                        let label = div().pl(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(m.nickname.clone().unwrap_or_else(|| other.username.to_string()));
+                        d.child(crate::widgets::profile_link(ElementId::NamedInteger("msg-name".into(), m.id), other.id, label))
                     })
                     // Instagram's reply: "X replied to Y" over a dimmed quote with a bar on the sender's side.
                     .when_some(m.reply.clone(), |d, (whose, quoted)| {
@@ -3131,7 +3223,9 @@ impl MessagesView {
                         d.child(div().px(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(format!("{who} replied to {whose}")))
                             .child(div().flex().flex_row().gap(px(6.)).pb(px(2.)).children(if mine { [quote.into_any_element(), bar.into_any_element()] } else { [bar.into_any_element(), quote.into_any_element()] }))
                     })
-                    .child(
+                    // React · Reply · More sit beside the bubble itself, centered on it (not on the name
+                    // or reply quote above it, which pulled them off-center).
+                    .child(div().flex().flex_row().items_center().children(before).child(
                         div()
                             .id("bubble")
                             .relative()
@@ -3147,7 +3241,7 @@ impl MessagesView {
                             .children(reaction_bar)
                             .children(reactors_list)
                             .children(full_picker),
-                    )
+                    ).children(after))
                     .when(failed, |d| {
                         let id = m.id;
                         d.child(
@@ -3173,7 +3267,6 @@ impl MessagesView {
                         )
                     }),
             )
-            .children(after)
             .into_any_element()
     }
 
@@ -4336,7 +4429,7 @@ mod tests {
 
     #[test]
     fn only_newly_arrived_incoming_messages_notify() {
-        let t = |id: u64, last_at: i64, unread: bool, preview: &str| Thread { id, user: 0, members: vec![0], title: None, last_from_me: preview.starts_with("You: "), seen_at: None, preview: preview.into(), last_at, unread, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None };
+        let t = |id: u64, last_at: i64, unread: bool, preview: &str| Thread { id, user: 0, members: vec![0], title: None, last_from_me: preview.starts_with("You: "), seen_at: None, preview: preview.into(), last_at, unread, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None, read_at: None };
         let old = vec![t(1, 10, true, "hey"), t(2, 10, false, "ok"), t(3, 10, false, "x")];
         let new = vec![t(1, 10, true, "hey"), t(2, 20, true, "new!"), t(3, 20, false, "You: mine"), t(4, 5, true, "first")];
         let ids: Vec<u64> = new_incoming(&old, &new).iter().map(|t| t.id).collect();

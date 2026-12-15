@@ -599,7 +599,7 @@ impl FeedView {
             Some(c) => format!("{}  {c}{MORE}", u.username),
             None => format!("{}  {}", u.username, p.caption),
         };
-        let caption_text = emoji_text(&caption).bold_prefix(u.username.len());
+        let caption_text = emoji_text(&caption).bold_prefix(u.username.len()).mentions(t.text, |name, _, cx| crate::shell::open_username(cx, name));
         let caption_text = if clip.is_some() { caption_text.color_range(caption.len() - MORE.len()..caption.len(), t.text_secondary) } else { caption_text };
 
         div()

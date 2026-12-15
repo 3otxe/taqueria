@@ -531,7 +531,9 @@ pub fn has_emoji(s: &str) -> bool {
 /// `bold`: leading bytes drawn semibold (a comment's username).
 pub fn selectable(id: impl Into<ElementId>, text: String, bold: usize, color: gpui_kit::Hsla, ty: ui::Type, cx: &mut App) -> gpui_kit::AnyElement {
     let (size, line, weight) = ty.metrics();
-    if has_emoji(&text) {
+    // shortcut: text with an @mention renders word by word so the mention can be clicked, which
+    // gives up selection for that text; teach SelectableText links if that matters.
+    if has_emoji(&text) || !ui::emoji_text::mention_spans(&text).is_empty() {
         return emoji_words(&text, bold, color, size, line, weight, cx);
     }
     let mut t = gpui_kit::base::SelectableText::new(id, text).text_style(gpui_kit::TextStyleRefinement {
@@ -551,7 +553,33 @@ pub fn selectable(id: impl Into<ElementId>, text: String, bold: usize, color: gp
 /// Text with emoji: words and emoji images (any emoji, drawn by Windows) that wrap like text.
 /// Not selectable (selection runs can't hold images). `bold`: leading bytes drawn semibold.
 fn emoji_words(text: &str, bold: usize, color: gpui_kit::Hsla, size: f32, line: f32, weight: gpui_kit::FontWeight, cx: &mut App) -> gpui_kit::AnyElement {
-    let word = |w: String, strong: bool| div().text_color(color).text_size(px(size)).line_height(px(line)).font_weight(if strong { gpui_kit::FontWeight::SEMIBOLD } else { weight }).child(w).into_any_element();
+    // Instagram draws mentions bold in the bubble's own colour (readable on either side).
+    let link = color;
+    let word = |w: String, strong: bool| {
+        // "@name" (with any trailing punctuation) opens that profile.
+        if let Some((range, name)) = ui::emoji_text::mention_spans(&w).into_iter().find(|(r, _)| r.start == 0) {
+            let rest = w[range.end..].to_owned();
+            let id = ElementId::Name(format!("mention-{name}-{}", w.len()).into());
+            return div()
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .id(id)
+                        .cursor_pointer()
+                        .text_color(link)
+                        .text_size(px(size))
+                        .line_height(px(line))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .hover(|s| s.opacity(0.75))
+                        .on_click(move |_, _, cx| crate::shell::open_username(cx, &name))
+                        .child(w[range].to_owned()),
+                )
+                .when(!rest.is_empty(), |d| d.child(div().text_color(color).text_size(px(size)).line_height(px(line)).font_weight(weight).child(rest)))
+                .into_any_element();
+        }
+        div().text_color(color).text_size(px(size)).line_height(px(line)).font_weight(if strong { gpui_kit::FontWeight::SEMIBOLD } else { weight }).child(w).into_any_element()
+    };
     let mut items: Vec<gpui_kit::AnyElement> = Vec::new();
     let mut cur = String::new();
     let mut cur_bold = false;

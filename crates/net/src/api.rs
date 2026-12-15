@@ -215,6 +215,8 @@ pub struct InboxThread {
     pub reaction_preview: Option<String>,
     pub is_group: bool,
     pub pinned: bool,
+    /// Your own read watermark (ms); 0 when unknown.
+    pub viewer_read_ms: i64,
     /// Newest read-receipt watermark (ms) of anyone in the thread but you; 0 when unknown.
     pub seen_by_others_ms: i64,
     /// A group's custom photo, if it has one.
@@ -1651,6 +1653,7 @@ pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
                 is_group,
                 pinned: t["is_pin"].as_bool().unwrap_or(false),
                 image_url: ["thread_image", "image", "group_image", "thread_picture"].iter().find_map(|k| first_url(&t[*k])).unwrap_or_default(),
+                viewer_read_ms: my_wm.unwrap_or(0),
                 seen_by_others_ms: {
                     receipts
                         .iter()
@@ -1985,7 +1988,7 @@ mod tests {
             "edges":[{"node":{"id":"fb1","as_ig_direct_thread":{"thread_key":"k1","thread_title":"T","users":[{"username":"a"}],"last_activity_timestamp_ms":"1700","marked_as_unread":true,"is_muted":false,"viewer":{"interop_messaging_user_fbid":"v9"}}}}],
             "page_info":{"has_next_page":false,"end_cursor":"z"}}}}});
         let p = parse_inbox(&inbox);
-        assert_eq!(p.items[0], InboxThread { id: "fb1".into(), thread_key: "k1".into(), title: "T".into(), usernames: vec!["a".into()], avatar_urls: vec![String::new()], user_ids: vec![String::new()], last_activity_ms: 1700, unread: true, muted: false, viewer_fbid: "v9".into(), last_message: None, reaction_preview: None, is_group: false, pinned: false, seen_by_others_ms: 0, image_url: String::new() });
+        assert_eq!(p.items[0], InboxThread { id: "fb1".into(), thread_key: "k1".into(), title: "T".into(), usernames: vec!["a".into()], avatar_urls: vec![String::new()], user_ids: vec![String::new()], last_activity_ms: 1700, unread: true, muted: false, viewer_fbid: "v9".into(), last_message: None, reaction_preview: None, is_group: false, pinned: false, viewer_read_ms: 0, seen_by_others_ms: 0, image_url: String::new() });
         // `has_next_page: false` isn't trusted (older chats load anyway): the cursor is kept.
         assert_eq!(p.next_cursor.as_deref(), Some("z"));
         let msgs = json!({"data":{"x":{"slide_messages":{"edges":[{"node":{"message_id":"m1","sender_fbid":"s","text_body":"yo","timestamp_ms":"9"}}]}}}});

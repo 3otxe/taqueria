@@ -7,7 +7,7 @@ use gpui_kit::{
     Styled, Transformation, Window, WindowControlArea, actions, div, prelude::FluentBuilder, size,
 };
 use motion::{Animated, Spring};
-use ui::{Pressable, Theme, Type, TypeExt, icon, radius, theme};
+use ui::{IconButton, Pressable, Theme, Type, TypeExt, icon, radius, theme};
 
 use crate::{
     feed::FeedView,
@@ -134,6 +134,27 @@ pub fn open_profile(cx: &mut gpui_kit::App, user: u64) {
     cx.defer(move |cx| { let _ = window.update(cx, |_, window, cx| {
         let _ = app.update(cx, |a, cx| a.show_profile(user, window, cx));
     }); });
+}
+
+/// Open `@name`'s profile from a mention: a known user at once, else Instagram's search for the exact name.
+pub fn open_username(cx: &mut gpui_kit::App, name: &str) {
+    let name = name.to_lowercase();
+    if let Some(id) = cx.global::<crate::data::Users>().0.iter().find(|u| u.username.to_lowercase() == name).map(|u| u.id) {
+        return open_profile(cx, id);
+    }
+    let data = cx.global::<crate::data::Data>().0.clone();
+    cx.spawn(async move |cx| {
+        let n = name.clone();
+        let hits = cx.background_spawn(async move { data.search_users(&n) }).await;
+        let _ = cx.update(|cx| {
+            crate::data::refresh_users(cx);
+            match hits.into_iter().find(|&id| crate::data::user(cx, id).username.eq_ignore_ascii_case(&name)) {
+                Some(id) => open_profile(cx, id),
+                None => toast(cx, "Couldn't find that account", format!("@{name}"), 3),
+            }
+        });
+    })
+    .detach();
 }
 
 /// The full "Suggested" people page (the home rail's "See all").
@@ -1410,15 +1431,36 @@ impl AppView {
             .flex_shrink_0()
             .child(
                 div()
-                    .id("drag")
-                    .flex_1()
+                    .id("drag-name")
                     .h_full()
                     .flex()
                     .items_center()
                     // Left edge of the nav icons: 12 px nav padding + 12 px item padding.
                     .pl(px(24.))
+                    .pr(px(8.))
                     .window_control_area(WindowControlArea::Drag)
-                    .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(net::APP_NAME))
+                    .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(net::APP_NAME)),
+            )
+            // Back / forward through screens (also mouse 4 / 5); outside the drag area so they click.
+            .child({
+                let (back, fwd) = (!self.back.is_empty(), !self.fwd.is_empty());
+                let dim = |on: bool| if on { t.text_secondary } else { t.text_secondary.opacity(0.35) };
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(IconButton::new("nav-back", "chevron-left").side(16.).color(dim(back)).tooltip("Back").on_click(cx.listener(|this, _, w, cx| this.history(false, w, cx))))
+                    .child(IconButton::new("nav-fwd", "chevron-right").side(16.).color(dim(fwd)).tooltip("Forward").on_click(cx.listener(|this, _, w, cx| this.history(true, w, cx))))
+            })
+            .child(
+                div()
+                    .id("drag")
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
                     .when(self.slow_motion, |d| {
                         d.child(div().ml_3().type_style(Type::Caption).text_color(t.warning).child("0.2× motion"))
                     }),
@@ -1546,13 +1588,17 @@ impl AppView {
     }
 
     fn screen(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // The screens are their own entities: cached, so the sidebar, tooltips and toasts animating
+        // don't re-render the whole open screen every frame. They still redraw when they notify,
+        // when an entity they read changes (images), or on `refresh_windows` (likes, follows, theme).
+        let full = || gpui_kit::StyleRefinement::default().size_full();
         match self.section {
-            Section::Home => self.feed.clone().into_any_element(),
-            Section::Messages => self.messages.clone().into_any_element(),
+            Section::Home => self.feed.clone().cached(full()).into_any_element(),
+            Section::Messages => self.messages.clone().cached(full()).into_any_element(),
             Section::Profile => crate::profile::profile(self.profile_user, window, cx).into_any_element(),
             Section::Settings => self.settings(cx).into_any_element(),
-            Section::Reels => self.reels.clone().into_any_element(),
-            Section::Explore => self.explore.clone().into_any_element(),
+            Section::Reels => self.reels.clone().cached(full()).into_any_element(),
+            Section::Explore => self.explore.clone().cached(full()).into_any_element(),
             Section::Collection => self.collection_screen(window, cx),
             Section::Suggested => self.suggested_screen(window, cx),
         }

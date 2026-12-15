@@ -57,6 +57,8 @@ pub struct Thread {
     pub note_audio: Option<String>,
     /// Pinned to the top of the chat list.
     pub pinned: bool,
+    /// When you last read it (unix s), for the "New messages" divider; `None` when unknown.
+    pub read_at: Option<i64>,
 }
 
 #[derive(Clone, Debug)]

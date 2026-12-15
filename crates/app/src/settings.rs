@@ -24,6 +24,22 @@ pub fn zoom() -> Option<f32> {
     read()["zoom"].as_f64().map(|z| z as f32)
 }
 
+/// Where the window was last: (x, y, width, height) in logical px, and whether it was maximized.
+pub fn window_bounds() -> Option<([f32; 4], bool)> {
+    let w = &read()["window"];
+    let b: Vec<f32> = w["bounds"].as_array()?.iter().filter_map(|v| v.as_f64().map(|v| v as f32)).collect();
+    (b.len() == 4 && b[2] >= 400. && b[3] >= 300.).then(|| ([b[0], b[1], b[2], b[3]], w["maximized"].as_bool().unwrap_or(false)))
+}
+
+pub fn save_window_bounds(b: [f32; 4], maximized: bool) {
+    let mut v = read();
+    v["window"] = serde_json::json!({ "bounds": b, "maximized": maximized });
+    if let Some(d) = path().parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    write(&v);
+}
+
 pub fn save_zoom(z: f32) {
     let mut v = read();
     v["zoom"] = (z as f64).into();

@@ -86,6 +86,15 @@ fn start_live() -> live::InstagramDataSource {
     live::InstagramDataSource::new(Arc::new(net::api::Client::new(net)))
 }
 
+/// Remember the window's place for the next launch (its restored size when maximized).
+fn save_bounds(window: &gpui_kit::Window) {
+    let (b, max) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (b, false),
+        WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+    };
+    settings::save_window_bounds([b.origin.x.as_f32(), b.origin.y.as_f32(), b.size.width.as_f32(), b.size.height.as_f32()], max);
+}
+
 /// Tray icon: Open brings the window back, Quit exits.
 fn start_tray(cx: &mut gpui_kit::App) {
     use std::sync::{Arc, Mutex};
@@ -117,7 +126,12 @@ fn start_tray(cx: &mut gpui_kit::App) {
         for e in events {
             match e {
                 net::tray::TrayEvent::Open => net::tray::show_main_window(),
-                net::tray::TrayEvent::Quit => cx.update(|cx| cx.quit()),
+                net::tray::TrayEvent::Quit => cx.update(|cx| {
+                    for w in cx.windows() {
+                        let _ = w.update(cx, |_, window, _| save_bounds(window));
+                    }
+                    cx.quit()
+                }),
             }
         }
     })
@@ -237,9 +251,22 @@ fn main() {
             KeyBinding::new("space", shell::NavPlay, Some("Lumen && !Input && !Button && !CtxMenu")),
         ]);
 
-        let bounds = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+        // Where you left it, if that spot is still on a connected screen; else centered.
+        let centered = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+        let window_bounds = match settings::window_bounds() {
+            Some(([x, y, w, h], max)) => {
+                let b = Bounds::new(gpui_kit::point(px(x), px(y)), size(px(w), px(h)));
+                let visible = cx.displays().iter().any(|d| d.bounds().intersects(&b));
+                match (visible, max) {
+                    (true, true) => WindowBounds::Maximized(b),
+                    (true, false) => WindowBounds::Windowed(b),
+                    (false, _) => WindowBounds::Windowed(centered),
+                }
+            }
+            None => WindowBounds::Windowed(centered),
+        };
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(window_bounds),
             window_min_size: Some(size(px(960.), px(620.))),
             titlebar: Some(TitlebarOptions { title: Some(net::APP_NAME.into()), appears_transparent: true, traffic_light_position: None }),
             window_background: WindowBackgroundAppearance::Opaque,
@@ -253,7 +280,8 @@ fn main() {
             }
             let view = cx.new(|cx| shell::AppView::new(window, cx));
             // Closing hides Lumen to the tray (it keeps notifying); Quit from the tray menu exits.
-            window.on_window_should_close(cx, |_, _| {
+            window.on_window_should_close(cx, |window, _| {
+                save_bounds(window);
                 if settings::tray() {
                     net::tray::hide_main_window();
                     false
