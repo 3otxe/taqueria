@@ -343,6 +343,8 @@ pub struct Comment {
     pub created_at: i64,
     pub likes: u64,
     pub replies: u64,
+    /// A GIF or sticker comment: (animation url on Instagram's CDN, width, height).
+    pub gif: Option<(String, u32, u32)>,
 }
 
 /// One notification row.
@@ -1335,7 +1337,17 @@ fn comment_node(n: &Value) -> Comment {
         created_at: n["created_at"].as_i64().unwrap_or(0),
         likes: n["comment_like_count"].as_u64().unwrap_or(0),
         replies: n["child_comment_count"].as_u64().unwrap_or(0),
+        gif: comment_gif(n),
     }
+}
+
+/// `giphy_media_info`, read as Instagram's web does: the Instagram-hosted copy at fixed height,
+/// its WebP when there is one (smaller, and animates without a GIF decoder).
+fn comment_gif(n: &Value) -> Option<(String, u32, u32)> {
+    let f = &n["giphy_media_info"]["first_party_cdn_proxied_images"]["fixed_height"];
+    let url = f["webp"].as_str().filter(|u| !u.is_empty()).or_else(|| f["url"].as_str()).filter(|u| !u.is_empty())?;
+    let dim = |k: &str| f[k].as_u64().or_else(|| f[k].as_str().and_then(|v| v.parse().ok())).unwrap_or(200) as u32;
+    Some((url.to_owned(), dim("width"), dim("height")))
 }
 
 /// Replies under a comment (`/api/v1/media/{id}/comments/{pk}/child_comments/` → `child_comments`).
@@ -1479,6 +1491,7 @@ pub fn parse_created_comment(v: &Value) -> Option<Comment> {
         created_at: c["created_at"].as_i64().unwrap_or(0),
         likes: 0,
         replies: 0,
+        gif: comment_gif(c),
     })
 }
 

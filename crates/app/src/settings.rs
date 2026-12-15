@@ -185,7 +185,7 @@ pub fn set_onboard_step(step: Option<u8>) {
     write(&v);
 }
 
-/// Where the disk cache (images, last feed and inbox) lives: `%LOCALAPPDATA%\Lumen\cache` unless moved.
+/// Where the disk cache (images, last inbox) lives: `%LOCALAPPDATA%\Lumen\cache` unless moved.
 pub fn cache_dir() -> PathBuf {
     read()["cache_dir"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(default_cache_dir)
 }

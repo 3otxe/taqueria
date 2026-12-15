@@ -211,7 +211,7 @@ impl PostView {
         }
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
         self.typing = false;
-        let mine = CommentData { key: String::new(), user: 0, text: text.clone(), at: mock::now(), likes: 0, replies: 0 };
+        let mine = CommentData { key: String::new(), user: 0, text: text.clone(), at: mock::now(), likes: 0, replies: 0, gif: None };
         // A reply shows under its comment (thread opened); a comment at the end of the list.
         let reply = self.reply_to.take();
         match &reply {
@@ -360,6 +360,7 @@ impl PostView {
                     .flex_col()
                     .gap_1()
                     .child(div().type_style(Type::Body).text_color(t.text).child(crate::widgets::selectable(ElementId::NamedInteger("pv-r-text".into(), (i * 1000 + j) as u64), format!("{} {}", u.username, c.text), u.username.len(), t.text, Type::Body, cx)))
+                    .children(crate::widgets::comment_gif(c, cx))
                     .child(
                         div()
                             .flex()
@@ -395,6 +396,7 @@ impl PostView {
                     .flex_col()
                     .gap_1()
                     .child(div().type_style(Type::Body).text_color(t.text).child(crate::widgets::selectable(ElementId::NamedInteger("pv-c-text".into(), i as u64), format!("{} {}", u.username, c.text), u.username.len(), t.text, Type::Body, cx)))
+                    .children(crate::widgets::comment_gif(c, cx))
                     .child(
                         div()
                             .flex()

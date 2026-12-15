@@ -420,15 +420,12 @@ impl InstagramDataSource {
 
     fn feed_page(&self, cursor: Option<&str>) -> Result<Vec<Post>, String> {
         let raw = self.client.feed_raw(cursor)?;
-        if cursor.is_none() {
-            save_cache("feed", &raw);
-        }
         let page = api::parse_feed(&raw);
         self.reg.lock().unwrap().feed_cursor = page.next_cursor.clone();
         let posts: Vec<Post> = page.items.iter().filter_map(|p| self.post(p)).collect();
         let mut reg = self.reg.lock().unwrap();
         if cursor.is_none() {
-            // A fresh first page replaces whatever was shown (the cached page too), so nothing in it is a repeat.
+            // A fresh first page (a refresh) replaces whatever was shown, so nothing in it is a repeat.
             reg.feed_seen.clear();
             reg.feed_recs = None;
         }
@@ -556,7 +553,7 @@ impl DataSource for InstagramDataSource {
         });
         let mut reg = self.reg.lock().unwrap();
         rows.iter()
-            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, replies: c.replies })
+            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, replies: c.replies, gif: c.gif.as_ref().map(|(u, w, h)| (u.clone(), *w as f32 / (*h).max(1) as f32)) })
             .collect()
     }
 
@@ -568,7 +565,7 @@ impl DataSource for InstagramDataSource {
         });
         let mut reg = self.reg.lock().unwrap();
         rows.iter()
-            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, replies: 0 })
+            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, replies: 0, gif: c.gif.as_ref().map(|(u, w, h)| (u.clone(), *w as f32 / (*h).max(1) as f32)) })
             .collect()
     }
 
@@ -662,18 +659,6 @@ impl DataSource for InstagramDataSource {
             eprintln!("[live] feed: {e}");
             Vec::new()
         })
-    }
-
-    fn cached_feed(&self) -> Vec<Post> {
-        let Some(raw) = load_cache("feed") else { return Vec::new() };
-        let page = api::parse_feed(&raw);
-        let mut reg = self.reg.lock().unwrap();
-        // Paging from the cached page's cursor works until the real first page replaces it.
-        reg.feed_cursor = page.next_cursor.clone();
-        drop(reg);
-        let posts: Vec<Post> = calm(page.items.iter().filter_map(|p| self.post(p)).collect());
-        let mut reg = self.reg.lock().unwrap();
-        posts.into_iter().filter(|p| reg.feed_seen.insert(p.id)).collect()
     }
 
     fn cached_threads(&self) -> Vec<Thread> {
@@ -801,7 +786,8 @@ impl DataSource for InstagramDataSource {
     fn add_comment(&self, post: &Post, text: &str, reply_to: Option<&str>) -> Result<CommentData, String> {
         let c = self.client.add_comment(&self.media_pk(post)?, text, reply_to.filter(|k| !k.is_empty()))?;
         let user = if c.username.is_empty() { 0 } else { self.reg.lock().unwrap().user_pk(&c.username, "", &c.avatar_url, &c.user_id) };
-        Ok(CommentData { key: c.id, user, text: c.text, at: c.created_at, likes: 0, replies: 0 })
+        let gif = c.gif.map(|(u, w, h)| (u, w as f32 / h.max(1) as f32));
+        Ok(CommentData { key: c.id, user, text: c.text, at: c.created_at, likes: 0, replies: 0, gif })
     }
 
     fn set_follow(&self, user: u64, on: bool) -> Result<bool, String> {
@@ -1204,6 +1190,7 @@ fn load_cache(what: &str) -> Option<serde_json::Value> {
 
 /// Forget an account's cached feed and inbox (logging out).
 pub fn drop_cache(account: &str) {
+    // "feed": older versions cached it too.
     for what in ["feed", "inbox"] {
         if let Some(p) = cache_path(account, what) {
             let _ = std::fs::remove_file(p);

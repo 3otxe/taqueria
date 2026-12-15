@@ -669,6 +669,47 @@ fn main() {
             }
             Err("no feed post has a comment with replies".into())
         }),
+        // GIF / sticker comments: which hosts serve them and which giphy_media_info keys exist. Hosts only.
+        "gif-comments" => {
+            let mut posts = c.feed(None).map(|p| p.items).unwrap_or_default();
+            posts.extend(c.explore(None).map(|p| p.items).unwrap_or_default());
+            let mut found = 0;
+            for post in posts.iter().filter(|x| x.comment_count > 0).take(40) {
+                let Ok(v) = c.comments_raw(&post.pk) else { continue };
+                fn gifs<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+                    match v {
+                        Value::Object(m) => {
+                            if m.get("giphy_media_info").is_some_and(Value::is_object) {
+                                out.push(v);
+                            }
+                            m.values().for_each(|x| gifs(x, out));
+                        }
+                        Value::Array(a) => a.iter().for_each(|x| gifs(x, out)),
+                        _ => {}
+                    }
+                }
+                let mut hits = Vec::new();
+                gifs(&v, &mut hits);
+                for cm in hits {
+                    let g = &cm["giphy_media_info"];
+                    found += 1;
+                    let keys = |o: &Value| o.as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default();
+                    let host = |u: &Value| u.as_str().and_then(|u| u.split('/').nth(2)).unwrap_or("-").to_owned();
+                    let fh = &g["first_party_cdn_proxied_images"]["fixed_height"];
+                    if let Some(u) = cm["giphy_media_info"]["first_party_cdn_proxied_images"]["fixed_height"]["url"].as_str() {
+                        let b = net::cdn::get(u).unwrap_or_default();
+                        println!("  file: {} bytes, starts {:?}", b.len(), String::from_utf8_lossy(&b[..b.len().min(4)]));
+                    }
+                    println!("  text is {}", match &cm["text"] { Value::String(t) if t.is_empty() => "empty string", Value::String(_) => "a string", Value::Null => "null", _ => "missing/other" });
+                    println!("gif comment: info keys {:?}\n  fixed_height keys {:?}\n  url host {}  webp host {}  parsed {:?}", keys(g), keys(fh), host(&fh["url"]), host(&fh["webp"]), net::api::parse_comments(&serde_json::json!({ "data": { "edges": [{ "node": cm }] } })).first().and_then(|x| x.gif.as_ref()).map(|(u, w, h)| (u.split('/').nth(2).unwrap_or("-").to_owned(), w, h)));
+                    if found >= 3 {
+                        return;
+                    }
+                }
+            }
+            println!("checked {} posts, {found} gif comments", posts.len().min(40));
+            return;
+        }
         // Comments of the first feed post that has any.
         "comments" => c.feed(None).and_then(|p| {
             let post = p.items.iter().find(|x| x.comment_count > 0).ok_or("no feed post has comments")?;

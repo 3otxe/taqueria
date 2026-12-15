@@ -1953,7 +1953,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(row("set-cache", "Cache location", "Images and your last feed, so taqueria opens instantly. Click to move it.").on_click(|_, _, cx| move_cache(true, cx)))
+                    .child(row("set-cache", "Cache location", "Images and your inbox, so taqueria opens instantly. Click to move it.").on_click(|_, _, cx| move_cache(true, cx)))
                     .child(
                         div()
                             .px_4()

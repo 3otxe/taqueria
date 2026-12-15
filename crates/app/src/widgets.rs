@@ -1238,3 +1238,15 @@ impl RenderOnce for HoverCard {
         div().id(self.id).relative().on_hover(move |h, _, cx| hover_changed(&trig, user, true, *h, cx)).child(self.child).children(card)
     }
 }
+
+/// A GIF / sticker comment's animation, 120 px tall; a grey box its size while it decodes.
+pub fn comment_gif(c: &crate::data::CommentData, cx: &mut App) -> Option<gpui_kit::AnyElement> {
+    use gpui_kit::{IntoElement as _, Styled as _, StyledImage as _};
+    let (url, aspect) = c.gif.clone()?;
+    let (h, w) = (120f32, 120. * aspect.clamp(0.3, 3.));
+    Some(match crate::anim::get(&url, (w * 2.) as u32, cx) {
+        // Instagram doesn't send the GIF's size: fit it in the box rather than stretch it.
+        Some(img) => gpui_kit::img(gpui_kit::ImageSource::Render(img)).w(px(w)).h(px(h)).rounded(ui::radius::MD).object_fit(gpui_kit::ObjectFit::Contain).into_any_element(),
+        None => div().w(px(w)).h(px(h)).rounded(ui::radius::MD).bg(theme(cx).surface3).into_any_element(),
+    })
+}

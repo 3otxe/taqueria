@@ -110,9 +110,13 @@ fn pump(cx: &mut App) {
 fn decode(url: &str, side: u32) -> Option<RenderImage> {
     use image::AnimationDecoder;
     let bytes = net::cdn::get(url).ok()?;
-    let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    // Animated WebP (stickers), else GIF (GIF comments without a WebP copy).
+    let source = match image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes.clone())) {
+        Ok(d) => d.into_frames(),
+        Err(_) => image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?.into_frames(),
+    };
     let mut frames = smallvec::SmallVec::<[image::Frame; 1]>::new();
-    for frame in decoder.into_frames().take(MAX_FRAMES) {
+    for frame in source.take(MAX_FRAMES) {
         let frame = frame.ok()?;
         let delay = frame.delay();
         let mut buf = frame.into_buffer();

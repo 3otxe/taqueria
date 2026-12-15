@@ -228,7 +228,7 @@ pub fn view(step: u8, window: &mut Window, cx: &mut Context<AppView>) -> AnyElem
         3 => {
             parts.push(div().size(px(96.)).rounded(radius::FULL).bg(t.surface3).flex().items_center().justify_center().child(icon("hard-drive", 36., t.text)).into_any_element());
             parts.push(title("Where should the cache live?").into_any_element());
-            parts.push(body("taqueria keeps images and your last feed on disk so it opens instantly. Put it on whichever drive has room.".into()).into_any_element());
+            parts.push(body("taqueria keeps images and your inbox on disk so it opens instantly. Put it on whichever drive has room.".into()).into_any_element());
             let dir = crate::settings::cache_dir();
             parts.push(
                 Pressable::new("ob-cache")

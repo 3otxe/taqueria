@@ -210,7 +210,7 @@ impl ReelsView {
 
     fn post_comment(&mut self, text: String, cx: &mut Context<Self>) {
         let Some(c) = self.comments.as_mut() else { return };
-        let mine = CommentData { key: String::new(), user: 0, text: text.clone(), at: mock::now(), likes: 0, replies: 0 };
+        let mine = CommentData { key: String::new(), user: 0, text: text.clone(), at: mock::now(), likes: 0, replies: 0, gif: None };
         c.list.get_or_insert_with(Vec::new).push(mine.clone());
         let (data, post) = (cx.global::<Data>().0.clone(), c.post.clone());
         cx.spawn(async move |this, cx| {
@@ -299,6 +299,7 @@ impl ReelsView {
                                 .gap(px(2.))
                                 .child(div().flex().flex_row().gap_2().child(div().type_style(Type::BodyStrong).text_color(t.text).child(u.username.clone())).child(meta(mock::relative_time(cm.at))))
                                 .child(div().type_style(Type::Body).text_color(t.text).child(crate::widgets::selectable(ElementId::NamedInteger("reel-c-text".into(), i as u64), cm.text.clone(), 0, t.text, Type::Body, cx)))
+                                .children(crate::widgets::comment_gif(cm, cx))
                                 .child(
                                     div()
                                         .flex()
