@@ -216,7 +216,11 @@ impl Net {
 
     /// "mute", "unmute", "deafen", "undeafen", "camera-on", "camera-off" or "end".
     pub fn call_cmd(&self, cmd: &str) {
-        if matches!(cmd, "mute" | "unmute" | "deafen" | "undeafen" | "end" | "camera-on" | "camera-off") {
+        // Only commands call.js knows; device ids are the browser's own (hex / base64).
+        let device = cmd.strip_prefix("device:").and_then(|d| d.split_once(':')).is_some_and(|(kind, id)| {
+            matches!(kind, "audioinput" | "videoinput" | "audiooutput") && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
+        });
+        if device || matches!(cmd, "mute" | "unmute" | "deafen" | "undeafen" | "end" | "camera-on" | "camera-off" | "share-on" | "share-off") {
             self.send(Command::CallCmd(cmd.to_owned()));
         }
     }

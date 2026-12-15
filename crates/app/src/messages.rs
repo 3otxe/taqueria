@@ -3514,7 +3514,7 @@ impl MessagesView {
         };
         let search = self.search_bar(window, cx);
         let pane_w = ui::zoom::viewport(window).width - crate::shell::SIDEBAR_W - self.inbox_w - if self.details_shown(window) { 300. } else { 0. };
-        let call = crate::call::panel(p.thread.id, pane_w, window, cx);
+        let call = crate::call::panel(p.thread.id, pane_w, false, window, cx);
         div().size_full().flex().flex_col().child(header).children(call).children(search).child(body).into_any_element()
     }
 

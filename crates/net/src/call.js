@@ -320,7 +320,8 @@
       const p = sid && peers.get(sid);
       if (!p || p.name) continue;
       for (let e = m.parentElement, up = 0; e && up < 6 && !p.name; e = e.parentElement, up++) {
-        const line = (e.innerText || "").split("\n").map((l) => l.trim()).find((l) => l && l.length <= 40 && !/^\d+:\d+$/.test(l));
+        // A person's name: not a timer, and not a title like "Alex, + 1 other".
+        const line = (e.innerText || "").split("\n").map((l) => l.trim()).find((l) => l && l.length <= 40 && !/^\d+:\d+$/.test(l) && !/[,+]|\bothers?\b/i.test(l));
         if (line) p.name = line;
       }
       named = named || !!p.name;

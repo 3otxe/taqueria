@@ -2231,7 +2231,7 @@ impl Render for AppView {
             .children({
                 let call_thread = cx.try_global::<crate::call::Call>().and_then(|c| c.thread);
                 let panel_shown = self.section == Section::Messages && call_thread.is_some() && self.messages.read(cx).open_thread_id() == call_thread;
-                (!panel_shown).then(|| crate::call::strip(window, cx)).flatten().map(|s| div().absolute().bottom(px(16.)).left(px(SIDEBAR_W + 16.)).child(s))
+                (!panel_shown).then(|| crate::call::strip(false, window, cx)).flatten().map(|s| div().absolute().bottom(px(16.)).left(px(SIDEBAR_W + 16.)).child(s))
             })
             .children(crate::call::ring_card(window, cx))
             .child(self.ctx_menu.clone())

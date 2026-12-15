@@ -80,7 +80,9 @@ pub struct Call {
     devices: Vec<(String, String, String)>,
     /// Your screen is going out in place of your camera.
     pub sharing: bool,
-    /// The always-on-top pop-out window, while it's open.
+    /// The call is in the pop-out (set before its window exists, which draws before
+    /// `open_window` returns), and that window, to close it.
+    popped: bool,
     popout: Option<gpui_kit::AnyWindowHandle>,
     _tick: Option<Task<()>>,
 }
@@ -120,9 +122,12 @@ impl Call {
     /// Who a peer is and what to call them: in a 1:1 it's the person you called.
     fn who(&self, p: &Peer) -> (Option<u64>, String) {
         let one = self.peers.len() <= 1;
-        let user = p.user.or(if one { self.user } else { None });
-        let name = if !p.name.is_empty() { p.name.clone() } else if one { self.name.clone() } else { "Participant".into() };
-        (user, name)
+        // 1:1: always the person you called (the page text near a tile can be the call's title).
+        if one {
+            return (self.user, self.name.clone());
+        }
+        let name = if p.name.is_empty() { "Participant".into() } else { p.name.clone() };
+        (p.user, name)
     }
 }
 
@@ -390,10 +395,11 @@ fn devices_menu(at: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut App) {
 
 /// The call in its own small always-on-top window (bottom right), to keep beside a game.
 pub fn pop_out(cx: &mut App) {
-    if cx.global::<Call>().popout.is_some() {
+    if cx.global::<Call>().popped {
         return;
     }
-    let size = gpui_kit::size(px(420.), px(300.));
+    cx.global_mut::<Call>().popped = true;
+    let size = gpui_kit::size(px(480.), px(340.));
     let origin = cx.primary_display().map(|d| {
         let b = d.bounds();
         gpui_kit::point(b.origin.x + b.size.width - size.width - px(24.), b.origin.y + b.size.height - size.height - px(72.))
@@ -401,13 +407,15 @@ pub fn pop_out(cx: &mut App) {
     let options = gpui_kit::WindowOptions {
         window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(origin.unwrap_or_default(), size))),
         kind: gpui_kit::WindowKind::PopUp,
-        titlebar: Some(gpui_kit::TitlebarOptions { title: Some("taqueria call".into()), appears_transparent: true, traffic_light_position: None }),
+        // No title bar at all: a reserved one sat over our own drag bar.
+        titlebar: None,
         ..Default::default()
     };
     let opened = cx.open_window(options, |window, cx| {
         // Closed by Alt+F4: the call goes back into the app.
         window.on_window_should_close(cx, |_, cx| {
-            cx.global_mut::<Call>().popout = None;
+            let c = cx.global_mut::<Call>();
+            (c.popped, c.popout) = (false, None);
             cx.refresh_windows();
             true
         });
@@ -415,22 +423,26 @@ pub fn pop_out(cx: &mut App) {
     });
     match opened {
         Ok(w) => cx.global_mut::<Call>().popout = Some(w.into()),
-        Err(e) => eprintln!("[call] pop out: {e}"),
+        Err(e) => {
+            eprintln!("[call] pop out: {e}");
+            cx.global_mut::<Call>().popped = false;
+        }
     }
     cx.refresh_windows();
 }
 
 /// Close the pop-out; the call shows in the app again.
 pub fn pop_in(cx: &mut App) {
+    cx.global_mut::<Call>().popped = false;
     if let Some(w) = cx.global_mut::<Call>().popout.take() {
         let _ = w.update(cx, |_, window, _| window.remove_window());
     }
     cx.refresh_windows();
 }
 
-/// The call is popped out and `window` isn't the pop-out: show it there only.
-fn elsewhere(c: &Call, window: &Window) -> bool {
-    c.popout.is_some_and(|p| p != window.window_handle())
+/// The call is popped out and this isn't the pop-out drawing: show it there only.
+fn elsewhere(c: &Call, in_popout: bool) -> bool {
+    c.popped && !in_popout
 }
 
 struct Popout;
@@ -442,8 +454,8 @@ impl gpui_kit::Render for Popout {
         let c = cx.global::<Call>();
         let (name, thread) = (c.name.clone(), c.thread);
         let body = match thread {
-            Some(id) => panel(id, w, window, cx),
-            None => strip(window, cx),
+            Some(id) => panel(id, w, true, window, cx),
+            None => strip(true, window, cx),
         };
         div()
             .size_full()
@@ -462,8 +474,10 @@ impl gpui_kit::Render for Popout {
                     .flex_row()
                     .items_center()
                     .child(div().flex_1().h_full().flex().items_center().window_control_area(gpui_kit::WindowControlArea::Drag).type_style(Type::Caption).text_color(t.text_secondary).child(name))
-                    .child(IconButton::new("popout-back", "maximize-2").side(14.).tooltip("Back to taqueria").on_click(|_, _, cx| {
+                    .child(IconButton::new("popout-back", "maximize-2").side(14.).tooltip("Back to taqueria").on_click(|_, window, cx| {
+                        // Close this window itself, whether or not its handle was recorded.
                         pop_in(cx);
+                        window.remove_window();
                         net::tray::show_main_window();
                         open(cx);
                     })),
@@ -706,7 +720,7 @@ fn controls(cx: &App) -> gpui_kit::Div {
         .when(live && !c.devices.is_empty(), |d| {
             d.child(IconButton::new("call-devices", "settings").color(t.text).fill(t.surface3).tooltip("Mic, camera and speaker").on_click(|e, _, cx| devices_menu(e.position(), cx)))
         })
-        .when(live && c.popout.is_none(), |d| {
+        .when(live && !c.popped, |d| {
             d.child(IconButton::new("call-popout", "picture-in-picture-2").color(t.text).fill(t.surface3).tooltip("Pop out (stays on top)").on_click(|_, _, cx| pop_out(cx)))
         })
         .when(c.phase != Phase::Ended, |d| {
@@ -763,9 +777,9 @@ fn tile(id: gpui_kit::ElementId, who: Option<u64>, label: String, frame: Option<
 /// The call panel above an open chat (Discord's DM call view). Nobody on camera: the two faces.
 /// Any video: equal 16:9 tiles side by side; click one to focus it (big, the other a small strip
 /// tile); right-click for "Show non-video participants". Drag the bottom edge to resize.
-pub fn panel(thread: u64, pane_w: f32, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+pub fn panel(thread: u64, pane_w: f32, in_popout: bool, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let c = cx.try_global::<Call>()?;
-    if c.phase == Phase::Idle || c.thread != Some(thread) || elsewhere(c, window) {
+    if c.phase == Phase::Idle || c.thread != Some(thread) || elsewhere(c, in_popout) {
         return None;
     }
     let t = theme(cx).clone();
@@ -783,7 +797,9 @@ pub fn panel(thread: u64, pane_w: f32, window: &mut Window, cx: &mut App) -> Opt
         }).collect()
     };
     let ringing = c.phase == Phase::Outgoing;
-    let (focus, hide, panel_h) = (c.focus, c.hide_nonvideo, if c.panel_h > 0. { c.panel_h } else { PANEL_H });
+    // The pop-out: the whole window under its drag bar. Else the height you dragged it to.
+    let panel_h = if in_popout { f32::from(ui::zoom::viewport(window).height) - 32. } else if c.panel_h > 0. { c.panel_h } else { PANEL_H };
+    let (focus, hide) = (c.focus, c.hide_nonvideo);
     // Room for tiles: the panel minus status line, controls and padding.
     let tile_h = (panel_h - 104.).max(90.);
     let avail = pane_w - 48.;
@@ -844,8 +860,8 @@ pub fn panel(thread: u64, pane_w: f32, window: &mut Window, cx: &mut App) -> Opt
             .child(body)
             .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(line))
             .child(controls(cx))
-            // Height handle along the bottom edge; double-click resets.
-            .child(
+            // Height handle along the bottom edge; double-click resets. Not in the pop-out.
+            .when(!in_popout, |d| d.child(
                 div()
                     .id("call-panel-resize")
                     .absolute()
@@ -867,15 +883,15 @@ pub fn panel(thread: u64, pane_w: f32, window: &mut Window, cx: &mut App) -> Opt
                             cx.refresh_windows();
                         }
                     }),
-            )
+            ))
             .into_any_element(),
     )
 }
 
 /// Compact call strip while you're elsewhere in the app (Discord's "Voice Connected").
-pub fn strip(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+pub fn strip(in_popout: bool, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let c = cx.try_global::<Call>()?;
-    if matches!(c.phase, Phase::Idle | Phase::Incoming) || elsewhere(c, window) {
+    if matches!(c.phase, Phase::Idle | Phase::Incoming) || elsewhere(c, in_popout) {
         return None;
     }
     let t = theme(cx).clone();
