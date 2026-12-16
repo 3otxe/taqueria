@@ -56,6 +56,27 @@ fn main() {
             Ok(Value::Null)
         }
         // Your own Reposts tab: the raw shape, and what the parser makes of it.
+        // The reposts answer's structure only (keys, no values), to find its paging cursor.
+        "reposts-shape" => {
+            match c.reposts_raw(&me, None) {
+                Ok(v) => print_shape(&v, 0, 7),
+                Err(e) => println!("error: {e}"),
+            }
+            return;
+        }
+        // The next-page query answers (an empty cursor gives the first page again).
+        "reposts-more" => {
+            let v = c.call(net::api::REPOSTS_MORE, &serde_json::json!({ "id": me, "max_id": null, "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": false, "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": false }));
+            match v {
+                Ok(v) => {
+                    let tl = &v["data"]["fetch__XDTUserDict"]["user_reposts_timeline"];
+                    println!("refetch ok: {} items, more {:?}, cursor present {}", tl["repost_grid_items"].as_array().map_or(0, |a| a.len()), tl["repost_more_available"], !tl["repost_next_max_id"].is_null());
+                    if tl.is_null() { print_shape(&v, 0, 3) }
+                }
+                Err(e) => println!("error: {e}"),
+            }
+            return;
+        }
         "reposts" => {
             let v = Ok(Value::Null);
             println!("parsed: {:?}", c.reposts(&me).map(|p| p.len()));

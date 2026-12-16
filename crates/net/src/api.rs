@@ -39,6 +39,8 @@ pub const REQUESTS: Op = ("IGDMessageRequestLeftRailStandaloneQuery", "294652191
 pub const ACCEPT_REQUEST: Op = ("useIGDirectAcceptMessageRequestMutation", "36571001125823973", false);
 pub const TAGGED: Op = ("PolarisProfileTaggedTabContentQuery", "29462508743399625", false);
 pub const REPOSTS: Op = ("PolarisProfileRepostsTabContentQuery", "30011118555161182", false);
+/// The next page of reposts: `id` and `max_id` (the previous page's `repost_next_max_id`).
+pub const REPOSTS_MORE: Op = ("PolarisProfileRepostsTabContentRefetchQuery", "29137521782584782", false);
 /// Search results grid (hashtags: `query: "#tag"`), `xdt_fbsearch__top_serp_graphql.edges[].node.items[]`.
 pub const KEYWORD_POSTS: Op = ("PolarisKeywordSearchExplorePageRelayPaginationQuery", "28175842718758182", false);
 pub const LOCATION_POSTS: Op = ("PolarisLocationPageTabContentQuery", "29385585161069519", false);
@@ -734,22 +736,47 @@ impl Client {
 
     /// Posts someone is tagged in.
     pub fn tagged(&self, user_id: &str) -> Result<Vec<Post>, String> {
+        self.tagged_page(user_id, None).map(|p| p.items)
+    }
+
+    /// A page of posts someone is tagged in, and the next page's cursor.
+    pub fn tagged_page(&self, user_id: &str, after: Option<&str>) -> Result<Page<Post>, String> {
         let t = self.tokens()?;
-        let v = self.call(
-            TAGGED,
-            &json!({ "user_id": user_id, "count": 12, "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": false, "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": t.knob("14") }),
-        )?;
-        Ok(edges(&v["data"]["xdt_api__v1__usertags__user_id__feed_connection"]).filter_map(parse_post).collect())
+        let mut vars = json!({ "user_id": user_id, "count": 12, "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": false, "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": t.knob("14") });
+        if let Some(c) = after {
+            vars["after"] = c.into();
+        }
+        let v = self.call(TAGGED, &vars)?;
+        let conn = &v["data"]["xdt_api__v1__usertags__user_id__feed_connection"];
+        Ok(Page { items: edges(conn).filter_map(parse_post).collect(), next_cursor: cursor(conn) })
+    }
+
+    /// Someone's reposts, the page after `after` (raw).
+    pub fn reposts_raw(&self, user_id: &str, after: Option<&str>) -> Result<Value, String> {
+        // Without its relay-provider flags Instagram answers `missing_required_variable_value`.
+        let t = self.tokens()?;
+        let flags = |mut v: Value| {
+            v["__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider"] = false.into();
+            v["__relay_internal__pv__PolarisShortDramaEnabledrelayprovider"] = t.knob("14").into();
+            v
+        };
+        match after {
+            None => self.call(REPOSTS, &flags(json!({ "user_id": user_id }))),
+            Some(c) => self.call(REPOSTS_MORE, &flags(json!({ "id": user_id, "max_id": c }))),
+        }
+    }
+
+    /// A page of reposts and the next page's cursor (`None`: that's all of them).
+    pub fn reposts_page(&self, user_id: &str, after: Option<&str>) -> Result<Page<Post>, String> {
+        let v = self.reposts_raw(user_id, after)?;
+        let tl = &v["data"]["fetch__XDTUserDict"]["user_reposts_timeline"];
+        let next = tl["repost_next_max_id"].as_str().filter(|c| !c.is_empty() && tl["repost_more_available"].as_bool() != Some(false)).map(str::to_owned);
+        Ok(Page { items: media_list(&v["data"]), next_cursor: next })
     }
 
     /// Someone's reposts grid.
     pub fn reposts(&self, user_id: &str) -> Result<Vec<Post>, String> {
-        // Without its relay-provider flags Instagram answers `missing_required_variable_value`.
-        let t = self.tokens()?;
-        let v = self.call(
-            REPOSTS,
-            &json!({ "user_id": user_id, "__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": false, "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": t.knob("14") }),
-        )?;
+        let v = self.reposts_raw(user_id, None)?;
         let posts = media_list(&v["data"]);
         if posts.is_empty() {
             let keys: Vec<&String> = v["data"].as_object().map(|o| o.keys().collect()).unwrap_or_default();

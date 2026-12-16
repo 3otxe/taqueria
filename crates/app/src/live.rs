@@ -518,13 +518,16 @@ impl DataSource for InstagramDataSource {
             }
         }
         let locked = p.is_private && !p.you_follow && user != 0;
-        let grid = if locked {
-            Vec::new()
+        let (grid, grid_next) = if locked {
+            (Vec::new(), None)
         } else {
-            self.client.user_posts(&username, None).map(|page| page.items.iter().filter_map(|x| self.post(x)).collect()).unwrap_or_else(|e| {
-                eprintln!("[live] posts: {e}");
-                Vec::new()
-            })
+            match self.client.user_posts(&username, None) {
+                Ok(page) => (page.items.iter().filter_map(|x| self.post(x)).collect(), page.next_cursor),
+                Err(e) => {
+                    eprintln!("[live] posts: {e}");
+                    (Vec::new(), None)
+                }
+            }
         };
         let highlights = if locked {
             Vec::new()
@@ -541,6 +544,7 @@ impl DataSource for InstagramDataSource {
             you_follow: p.you_follow,
             requested: p.requested,
             grid,
+            grid_next,
             highlights,
         })
     }
@@ -1069,14 +1073,20 @@ impl DataSource for InstagramDataSource {
         self.post(&p)
     }
 
-    fn tagged(&self, user: u64) -> Vec<Post> {
-        let Ok(pk) = self.user_pk_of(user) else { return Vec::new() };
-        self.posts_or_log("tagged", self.client.tagged(&pk))
-    }
-
-    fn reposts(&self, user: u64) -> Vec<Post> {
-        let Ok(pk) = self.user_pk_of(user) else { return Vec::new() };
-        self.posts_or_log("reposts", self.client.reposts(&pk))
+    fn grid_page(&self, user: u64, tab: usize, cursor: Option<&str>) -> (Vec<Post>, Option<String>) {
+        let page = match tab {
+            0 => self.reg.lock().unwrap().users.get(user as usize).map(|u| u.username.clone()).ok_or_else(|| "unknown user".to_owned()).and_then(|name| self.client.user_posts(&name, cursor)),
+            2 => self.user_pk_of(user).and_then(|pk| self.client.reposts_page(&pk, cursor)),
+            3 => self.user_pk_of(user).and_then(|pk| self.client.tagged_page(&pk, cursor)),
+            _ => return (Vec::new(), None),
+        };
+        match page {
+            Ok(p) => (p.items.iter().filter_map(|x| self.post(x)).collect(), p.next_cursor),
+            Err(e) => {
+                eprintln!("[live] grid page: {e}");
+                (Vec::new(), None)
+            }
+        }
     }
 
     fn mark_story_seen(&self, story: &Story, segment: usize) {

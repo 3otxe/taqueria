@@ -63,6 +63,11 @@ struct ProfileUi {
     /// (user, tab) → Saved / Reposts / Tagged posts (a saved collection: tab 1000 + index);
     /// `None` while loading.
     tabs: HashMap<(u64, usize), Option<Vec<Post>>>,
+    /// Where each grid continues: (user, tab) → next page's cursor, `None` once it's all loaded.
+    /// Posts (tab 0) keep their extra pages in `more` (the first page lives in the profile).
+    next: HashMap<(u64, usize), Option<String>>,
+    more: HashMap<(u64, usize), Vec<Post>>,
+    loading_more: std::collections::HashSet<(u64, usize)>,
     /// Why a tab came back empty (offline, logged out…); "Try again" clears it and the tab.
     tab_fails: HashMap<(u64, usize), String>,
     /// Your saved collections (`None` until loaded).
@@ -404,6 +409,40 @@ fn saved_collections(cx: &mut App) -> Option<gpui_kit::AnyElement> {
     )
 }
 
+/// Scrolled near the bottom of a grid that continues: fetch its next page, once at a time, and
+/// append it (Posts to `more`, Reposts / Tagged to their cached tab).
+fn grid_more(user: u64, tab: usize, cx: &mut App) {
+    let ui = cx.default_global::<ProfileUi>();
+    let Some(Some(cursor)) = ui.next.get(&(user, tab)).cloned() else { return };
+    if !ui.loading_more.insert((user, tab)) {
+        return;
+    }
+    let source = cx.global::<Data>().0.clone();
+    cx.spawn(async move |cx| {
+        let (posts, next) = cx.background_executor().spawn(async move { source.grid_page(user, tab, Some(&cursor)) }).await;
+        let _ = cx.update(|cx| {
+            crate::data::refresh_users(cx);
+            let ui = cx.default_global::<ProfileUi>();
+            ui.loading_more.remove(&(user, tab));
+            // A failed page leaves the cursor, so scrolling tries it again.
+            if posts.is_empty() && next.is_some() {
+                return;
+            }
+            ui.next.insert((user, tab), next);
+            match tab {
+                0 => ui.more.entry((user, 0)).or_default().extend(posts),
+                _ => {
+                    if let Some(Some(list)) = ui.tabs.get_mut(&(user, tab)) {
+                        list.extend(posts);
+                    }
+                }
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
 /// Posts of the Reposts (2) or Tagged (3) tab: cached, else `None` while a load starts.
 fn tab_posts(user: u64, tab: usize, cx: &mut App) -> Option<Vec<Post>> {
     if let Some(cached) = cx.default_global::<ProfileUi>().tabs.get(&(user, tab)) {
@@ -412,23 +451,23 @@ fn tab_posts(user: u64, tab: usize, cx: &mut App) -> Option<Vec<Post>> {
     cx.default_global::<ProfileUi>().tabs.insert((user, tab), None);
     let source = cx.global::<Data>().0.clone();
     cx.spawn(async move |cx| {
-        let (posts, err) = cx
+        let ((posts, next), err) = cx
             .background_executor()
             .spawn(async move {
                 net::health::track(|| match tab {
-                    1 => source.saved(None),
-                    2 => source.reposts(user),
-                    3 => source.tagged(user),
+                    1 => (source.saved(None), None),
+                    2 | 3 => source.grid_page(user, tab, None),
                     _ => {
                         // A saved collection (1000 + index).
                         let cols = source.collections();
-                        cols.get(tab - 1000).map(|c| source.saved(Some(&c.id))).unwrap_or_default()
+                        (cols.get(tab - 1000).map(|c| source.saved(Some(&c.id))).unwrap_or_default(), None)
                     }
                 })
             })
             .await;
         let _ = cx.update(|cx| {
             crate::data::refresh_users(cx);
+            cx.default_global::<ProfileUi>().next.insert((user, tab), next);
             if let Some(why) = err.filter(|_| posts.is_empty()) {
                 cx.default_global::<ProfileUi>().tab_fails.insert((user, tab), why);
             }
@@ -480,6 +519,8 @@ pub fn reload(cx: &mut App) {
     ui.epoch += 1;
     ui.tabs.clear();
     ui.tab_fails.clear();
+    ui.next.clear();
+    ui.more.clear();
     ui.collections = None;
     cx.refresh_windows();
 }
@@ -813,7 +854,11 @@ impl RenderOnce for Profile {
         let body = if locked {
             ui::empty_state("lock", "This account is private", "Follow this account to see their photos and videos.", None, cx)
         } else if tab == 0 && !p.grid.is_empty() {
-            post_grid_sel("grid", &p.grid, 3, tile_w, tile_h, Some(tab_key), window, cx)
+            // The profile's first page, then any pages loaded as you scrolled.
+            let ui = cx.default_global::<ProfileUi>();
+            ui.next.entry((self.user, 0)).or_insert_with(|| p.grid_next.clone());
+            let all: Vec<Post> = p.grid.iter().chain(ui.more.get(&(self.user, 0)).into_iter().flatten()).cloned().collect();
+            post_grid_sel("grid", &all, 3, tile_w, tile_h, Some(tab_key), window, cx)
         } else if let Some(posts) = extra.as_ref().filter(|x| !x.is_empty()) {
             post_grid_sel("tabgrid", posts, 3, tile_w, tile_h, Some(tab_key), window, cx)
         } else if (tab == 2 || tab == 3 || saved_tab) && extra.is_none() {
@@ -859,6 +904,10 @@ impl RenderOnce for Profile {
             );
 
         let scroll = cx.default_global::<ProfileUi>().scroll.clone();
+        // Within ~two rows of the bottom: the grid's next page (Posts, Reposts, Tagged).
+        if !locked && matches!(tab_key.1, 0 | 2 | 3) && -scroll.offset().y >= scroll.max_offset().y - px(tile_h * 2.) {
+            grid_more(self.user, tab_key.1, cx);
+        }
         div()
             .id("profile")
             .size_full()

@@ -126,12 +126,10 @@ pub trait DataSource: Send + Sync + 'static {
     fn collection(&self, _key: &CollectionKey) -> Vec<Post> {
         Vec::new()
     }
-    /// Profile "Tagged" and "Reposts" tabs.
-    fn tagged(&self, _user: u64) -> Vec<Post> {
-        Vec::new()
-    }
-    fn reposts(&self, _user: u64) -> Vec<Post> {
-        Vec::new()
+    /// A profile tab's first page (`cursor` None) or next page: Posts (0), Reposts (2), Tagged (3).
+    /// The cursor that comes back is for the page after (`None`: that's all).
+    fn grid_page(&self, _user: u64, _tab: usize, _cursor: Option<&str>) -> (Vec<Post>, Option<String>) {
+        (Vec::new(), None)
     }
     /// The "Requests" folder of Messages.
     fn requests(&self) -> Vec<Thread> {
@@ -555,6 +553,8 @@ pub struct ProfileData {
     /// Your follow request is pending (private account).
     pub requested: bool,
     pub grid: Vec<Post>,
+    /// Where the posts grid continues (`None`: it's all there).
+    pub grid_next: Option<String>,
     pub highlights: Vec<HighlightData>,
 }
 
