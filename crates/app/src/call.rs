@@ -277,6 +277,18 @@ fn apply(e: CallEvent, cx: &mut App) {
         CallEvent::Devices(list) => c.devices = list,
         CallEvent::Sharing { on, error } => {
             c.sharing = on;
+            // Edge's own "is sharing your screen" bar shows up a moment after: hide it once it does.
+            if on {
+                cx.spawn(async |cx| {
+                    for _ in 0..30 {
+                        cx.background_executor().timer(Duration::from_millis(100)).await;
+                        if net::tray::hide_share_bar() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
             if let Some(e) = error {
                 crate::shell::toast(cx, "Couldn't share your screen", e, 3);
             }

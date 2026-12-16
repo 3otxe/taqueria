@@ -214,3 +214,35 @@ pub fn set_start_with_windows(on: bool) -> Result<(), String> {
         }
     }
 }
+
+/// Hide WebView2's own "… is sharing your screen · Stop sharing / Hide" bar (what its Hide link
+/// does). Only visible top-level windows of taqueria's own WebView2 processes. `true` once hidden.
+/// shortcut: matches the English title only, match by window size too if other languages need it.
+pub fn hide_share_bar() -> bool {
+    struct Find {
+        pids: Vec<u32>,
+        hidden: bool,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, l: LPARAM) -> windows::core::BOOL {
+        let f = unsafe { &mut *(l.0 as *mut Find) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if f.pids.contains(&pid) && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            let mut buf = [0u16; 128];
+            let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+            if String::from_utf16_lossy(&buf[..n]).to_lowercase().contains("sharing your screen") {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                f.hidden = true;
+            }
+        }
+        true.into()
+    }
+    let me = unsafe { GetCurrentProcessId() };
+    let mut f = Find { pids: crate::memory::ours().into_iter().filter(|p| *p != me).collect(), hidden: false };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut Find as isize));
+    }
+    f.hidden
+}

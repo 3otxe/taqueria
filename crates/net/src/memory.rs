@@ -12,10 +12,15 @@ use windows::Win32::{
 
 /// Private working set of this process and all its descendants, in bytes.
 pub fn total() -> u64 {
+    ours().into_iter().map(private_ws).sum()
+}
+
+/// This process and every process under it (WebView2's browser, renderers, GPU, …).
+pub(crate) fn ours() -> Vec<u32> {
     let me = unsafe { GetCurrentProcessId() };
     let mut parents: Vec<(u32, u32)> = Vec::new();
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return 0 };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return vec![me] };
         let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         if Process32FirstW(snap, &mut e).is_ok() {
             loop {
@@ -27,7 +32,7 @@ pub fn total() -> u64 {
         }
         let _ = CloseHandle(snap);
     }
-    tree(me, &parents).into_iter().map(private_ws).sum()
+    tree(me, &parents)
 }
 
 /// `root` and everything below it in a (pid, parent) list.
