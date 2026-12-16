@@ -6,6 +6,7 @@ mod budget;
 mod call;
 mod ctxmenu;
 mod data;
+mod demo;
 mod edit_profile;
 mod emoji_picker;
 mod feed;
@@ -198,7 +199,8 @@ fn main() {
     // One taqueria at a time: a second launch brings the running one back (from the tray too).
     // `--account` launches come from switching accounts, while the old process is still quitting.
     let args: Vec<String> = std::env::args().collect();
-    if !net::tray::claim_single_instance(args.iter().any(|a| a == "--account"), args.iter().any(|a| a == "--background")) {
+    // `--demo` runs beside your real taqueria (its own settings, no account, no network).
+    if !demo::on() && !net::tray::claim_single_instance(args.iter().any(|a| a == "--account"), args.iter().any(|a| a == "--background")) {
         return;
     }
     gpui_kit::application().with_assets(Assets).run(move |cx: &mut App| {
@@ -211,7 +213,7 @@ fn main() {
         cx.set_global(ui::Appearance { pref: settings::theme_pref(), accent: settings::accent(), system_dark: net::accent::system_dark(), windows_accent: net::accent::windows_accent().unwrap_or(0x0095f6) });
         cx.set_global(cx.global::<ui::Appearance>().theme());
         watch_system(cx);
-        let source: Arc<dyn crate::data::DataSource> = Arc::new(start_live());
+        let source: Arc<dyn crate::data::DataSource> = if demo::on() { Arc::new(demo::DemoSource) } else { Arc::new(start_live()) };
         cx.set_global(Users(Arc::new(source.users())));
         cx.set_global(crate::data::Overrides::default());
         cx.set_global(Data(source));

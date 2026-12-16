@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 fn path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("Lumen").join("settings.json")
+    base.join("Lumen").join(if crate::demo::on() { "settings-demo.json" } else { "settings.json" })
 }
 
 /// Parsed once, then served from memory (render paths read these); every write refreshes it.
@@ -167,6 +167,9 @@ pub fn default_account() -> String {
 
 /// Onboarding step to show: `Some(0)` on first run, `None` once finished.
 pub fn onboard_step() -> Option<u8> {
+    if crate::demo::on() {
+        return None;
+    }
     match read()["onboard"].as_u64() {
         None => Some(0),
         // 4 (an older "finished") and 100 both mean done.

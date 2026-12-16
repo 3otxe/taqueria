@@ -396,7 +396,7 @@ impl ImageCache {
         let job = cx.background_executor().spawn(async move {
             let rgba = match url {
                 Some(url) => remote(&url, key.w, key.h),
-                None => [38u8, 38, 38, 255].repeat((key.w * key.h) as usize),
+                None => crate::demo::sample(key.seed, key.w, key.h).map(|img| fit(img, key.w, key.h).into_raw()).unwrap_or_else(|| [38u8, 38, 38, 255].repeat((key.w * key.h) as usize)),
             };
             let buf = ui::assets::RgbaImage::from_raw(key.w, key.h, rgba).expect("buffer size matches");
             ui::assets::rgba_to_render_image(buf)
