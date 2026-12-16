@@ -200,6 +200,21 @@ fn main() {
             return;
         }
         // Your stories archive: structure only.
+        // Which archived story frames are videos, and whether the story query hands their file.
+        "story-video" => {
+            let days = c.story_archive_days(6).unwrap_or_default();
+            for d in &days {
+                let t = c.story_reel(d);
+                if let Ok(v) = c.story_reel_raw(d) {
+                    for it in v["data"]["xdt_api__v1__feed__reels_media"]["reels_media"][0]["items"].as_array().into_iter().flatten() {
+                        let keys: Vec<&String> = it.as_object().map(|o| o.keys().filter(|k| k.contains("video") || k.contains("media_type") || k.contains("audio")).collect()).unwrap_or_default();
+                        println!("{d}: media_type {} video_versions {} keys {keys:?}", it["media_type"], it["video_versions"].to_string().chars().take(80).collect::<String>());
+                    }
+                }
+                drop(t);
+            }
+            return;
+        }
         "archive-shape" => {
             match c.story_archive_raw(None) {
                 Ok(v) => {
@@ -914,7 +929,7 @@ fn main() {
                 let hs = c.highlights(&x.user_id)?;
                 if let Some(h) = hs.first() {
                     let frames = c.highlight_frames(&h.id)?;
-                    let ratios: Vec<String> = frames.iter().map(|f| format!("{}x{}", f.width, f.height)).collect();
+                    let ratios: Vec<String> = frames.iter().filter_map(|f| f.image.as_ref()).map(|f| format!("{}x{}", f.width, f.height)).collect();
                     println!("highlights {}, id prefix {:?}, cover {}, frames {} sizes {:?}", hs.len(), h.id.split(':').next(), !h.cover_url.is_empty(), frames.len(), ratios);
                     return Ok(serde_json::Value::Null);
                 }

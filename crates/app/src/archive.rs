@@ -10,14 +10,8 @@ use gpui_kit::{
 use motion::{Animated, Spring};
 use ui::{Pressable, Type, TypeExt, icon, px, radius, theme};
 
-use crate::data::Data;
+use crate::data::{ArchivedStory as Story, Data};
 use crate::widgets::photo;
-
-struct Story {
-    id: String,
-    image: u64,
-    at: i64,
-}
 
 pub struct Archive {
     stories: Vec<Story>,
@@ -61,9 +55,9 @@ impl Archive {
             for day in days {
                 let d = data.clone();
                 let mut got = cx.background_spawn(async move { d.archive_day(&day) }).await;
-                got.sort_by_key(|s| std::cmp::Reverse(s.2));
+                got.sort_by_key(|s| std::cmp::Reverse(s.at));
                 if this.update(cx, |v, cx| {
-                    v.stories.extend(got.into_iter().map(|(id, image, at)| Story { id, image, at }));
+                    v.stories.extend(got);
                     cx.notify();
                 })
                 .is_err()
@@ -102,7 +96,7 @@ impl Archive {
             },
             None => {
                 let s = &self.stories[i];
-                let story = mock::Story { user: 0, seen: true, segments: vec![s.image], videos: Vec::new(), liked: Vec::new() };
+                let story = mock::Story { user: 0, seen: true, segments: vec![s.image], videos: vec![s.video.clone()], liked: Vec::new() };
                 let origin = gpui_kit::Bounds::new(gpui_kit::point(at.x - px(TILE_W / 2.), at.y - px(TILE_H / 2.)), gpui_kit::size(px(TILE_W), px(TILE_H)));
                 crate::shell::open_story(cx, crate::feed::OpenStory { stories: Arc::new(vec![story]), index: 0, origin, origins: vec![] });
             }
@@ -138,22 +132,14 @@ impl Archive {
     }
 }
 
-impl Render for Archive {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Archive {
+    /// One grid row. Only rows on screen are built, so only their photos load (250 MB cap).
+    fn row(&self, r: usize, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let t = theme(cx).clone();
-        let moving = self.appear.tick();
-        motion::drive(window, moving);
-        if self.closing && !moving && !self.closed {
-            self.closed = true;
-            crate::shell::overlay_done(cx);
-        }
-        let a = self.appear.value().clamp(0., 1.);
         let picking = self.picks.is_some();
-        let picks = self.picks.clone().unwrap_or_default();
-        let grid_w = COLS as f32 * TILE_W + (COLS - 1) as f32 * GAP;
-        let max_h = (ui::zoom::viewport(window).height - 96.).max(320.);
-
-        let tiles = self.stories.iter().enumerate().map(|(i, s)| {
+        let picks = self.picks.as_deref().unwrap_or_default();
+        let tiles = (r * COLS..((r + 1) * COLS).min(self.stories.len())).map(|i| {
+            let s = &self.stories[i];
             let order = picks.iter().position(|&p| p == i);
             div()
                 .id(ElementId::NamedInteger("archive-story".into(), i as u64))
@@ -164,6 +150,7 @@ impl Render for Archive {
                 .on_click(cx.listener(move |this, e: &gpui_kit::ClickEvent, _, cx| this.tap(i, e.position(), cx)))
                 .child(photo(ElementId::NamedInteger("archive-photo".into(), i as u64), s.image, TILE_W, TILE_H))
                 .when(order.is_some(), |d| d.child(div().absolute().inset_0().bg(gpui_kit::hsla(0., 0., 1., 0.25))))
+                .when(s.video.is_some(), |d| d.child(div().absolute().top(px(8.)).right(px(8.)).child(icon("play", 16., gpui_kit::white()))))
                 .child(
                     div()
                         .absolute()
@@ -196,16 +183,27 @@ impl Render for Archive {
                             .children(order.map(|o| (o + 1).to_string())),
                     )
                 })
+                .into_any_element()
         });
-        let rows: Vec<_> = {
-            let mut tiles: Vec<_> = tiles.map(|t| t.into_any_element()).collect();
-            let mut rows = Vec::new();
-            while !tiles.is_empty() {
-                let rest = tiles.split_off(tiles.len().min(COLS));
-                rows.push(div().flex().flex_row().gap(px(GAP)).children(std::mem::replace(&mut tiles, rest)));
-            }
-            rows
-        };
+        div().pb(px(GAP)).flex().flex_row().gap(px(GAP)).children(tiles.collect::<Vec<_>>()).into_any_element()
+    }
+}
+
+impl Render for Archive {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme(cx).clone();
+        let moving = self.appear.tick();
+        motion::drive(window, moving);
+        if self.closing && !moving && !self.closed {
+            self.closed = true;
+            crate::shell::overlay_done(cx);
+        }
+        let a = self.appear.value().clamp(0., 1.);
+        let picking = self.picks.is_some();
+        let picks = self.picks.clone().unwrap_or_default();
+        let grid_w = COLS as f32 * TILE_W + (COLS - 1) as f32 * GAP;
+        let max_h = (ui::zoom::viewport(window).height - 96.).max(320.);
+
         let status = if !self.stories.is_empty() {
             None
         } else if let Some(e) = &self.error {
@@ -293,7 +291,10 @@ impl Render for Archive {
                     .child(header)
                     .child(match status {
                         Some(s) => div().h(px(200.)).flex().items_center().justify_center().type_style(Type::Body).text_color(t.text_secondary).child(s).into_any_element(),
-                        None => div().id("archive-grid").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(GAP)).children(rows).into_any_element(),
+                        None => gpui_kit::uniform_list("archive-grid", self.stories.len().div_ceil(COLS), cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.map(|r| this.row(r, cx)).collect::<Vec<_>>()))
+                            .flex_1()
+                            .min_h(px(TILE_H))
+                            .into_any_element(),
                     })
                     .children(footer),
             )

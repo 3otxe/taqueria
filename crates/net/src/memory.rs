@@ -6,7 +6,7 @@ use windows::Win32::{
     System::{
         Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
         ProcessStatus::{K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2},
-        Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA},
     },
 };
 
@@ -63,6 +63,21 @@ fn private_ws(pid: u32) -> u64 {
 pub fn trim_self() {
     unsafe {
         let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+/// `trim_self` for WebView2's processes too: Instagram's hidden pages keep most of their boot-time
+/// heap resident, though the socket only touches a sliver of it afterwards.
+pub fn trim_all() {
+    trim_self();
+    let me = unsafe { GetCurrentProcessId() };
+    for pid in ours().into_iter().filter(|&p| p != me) {
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let _ = K32EmptyWorkingSet(h);
+                let _ = CloseHandle(h);
+            }
+        }
     }
 }
 

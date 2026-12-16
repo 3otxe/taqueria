@@ -575,8 +575,8 @@ impl DataSource for InstagramDataSource {
             .collect()
     }
 
-    fn highlight_frames(&self, key: &str) -> Vec<u64> {
-        self.client.highlight_frames(key).map(|f| f.iter().map(image_seed).collect()).unwrap_or_else(|e| {
+    fn highlight_frames(&self, key: &str) -> Vec<(u64, Option<String>)> {
+        self.client.highlight_frames(key).map(|f| f.iter().filter_map(|p| Some((image_seed(p.image.as_ref()?), p.video_url.clone()))).collect()).unwrap_or_else(|e| {
             eprintln!("[live] highlight: {e}");
             Vec::new()
         })
@@ -996,12 +996,12 @@ impl DataSource for InstagramDataSource {
         self.client.story_archive_days(120)
     }
 
-    fn archive_day(&self, day: &str) -> Vec<(String, u64, i64)> {
+    fn archive_day(&self, day: &str) -> Vec<crate::data::ArchivedStory> {
         let posts = self.client.story_reel(day).unwrap_or_else(|e| {
             eprintln!("[live] archive day: {e}");
             Vec::new()
         });
-        posts.iter().filter_map(|p| Some((p.id.clone(), image_seed(p.image.as_ref()?), p.taken_at))).collect()
+        posts.iter().filter_map(|p| Some(crate::data::ArchivedStory { id: p.id.clone(), image: image_seed(p.image.as_ref()?), at: p.taken_at, video: p.video_url.clone() })).collect()
     }
 
     fn create_highlight(&self, title: &str, media_ids: &[String]) -> Result<(), String> {

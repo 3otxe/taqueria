@@ -216,9 +216,9 @@ impl DataSource for DemoSource {
         })
     }
 
-    fn highlight_frames(&self, key: &str) -> Vec<u64> {
+    fn highlight_frames(&self, key: &str) -> Vec<(u64, Option<String>)> {
         let s: u64 = key.trim_start_matches("demo:").parse().unwrap_or(1300);
-        vec![s, s + 7, s + 14]
+        vec![(s, None), (s + 7, None), (s + 14, None)]
     }
 
     fn comments(&self, post: &Post) -> Vec<CommentData> {

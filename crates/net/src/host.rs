@@ -45,7 +45,7 @@ const LOGIN_SIZE: (i32, i32) = (460, 720);
 /// `creen` auto-picks the whole screen for a call's screen share (no picker can show on a hidden
 /// page): it matches "Entire screen" and "Screen 1" by substring.
 /// shortcut: English screen names only, capture natively (Windows.Graphics.Capture) if other languages need it.
-const BROWSER_ARGS: &str = "--disable-gpu --disable-gpu-compositing --in-process-gpu --renderer-process-limit=1 --enable-features=NetworkServiceInProcess2 --disable-features=msEdgeTranslate,IntensiveWakeUpThrottling,BackgroundVideoTrackOptimization,BackgroundVideoPauseOptimization --disable-background-timer-throttling --disable-renderer-backgrounding --autoplay-policy=no-user-gesture-required --auto-select-desktop-capture-source=creen";
+const BROWSER_ARGS: &str = "--js-flags=--lite-mode --disable-gpu --disable-gpu-compositing --in-process-gpu --renderer-process-limit=1 --enable-features=NetworkServiceInProcess2 --disable-features=msEdgeTranslate,IntensiveWakeUpThrottling,BackgroundVideoTrackOptimization,BackgroundVideoPauseOptimization --disable-background-timer-throttling --disable-renderer-backgrounding --autoplay-policy=no-user-gesture-required --auto-select-desktop-capture-source=creen";
 
 type Reply = Sender<Result<Response, String>>;
 type OnEvent = Box<dyn Fn(Event) + Send>;

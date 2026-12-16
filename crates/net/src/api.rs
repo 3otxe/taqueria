@@ -644,13 +644,17 @@ impl Client {
     /// seen mutation takes). The web app asks for one reel per request
     /// (`variables:{media_id, reel_ids_arr:[user_id]}`); several ids at once is rejected.
     pub fn story_reel(&self, reel_id: &str) -> Result<Vec<Post>, String> {
+        let v = self.story_reel_raw(reel_id)?;
+        Ok(v["data"]["xdt_api__v1__feed__reels_media"]["reels_media"][0]["items"].as_array().into_iter().flatten().filter_map(parse_post).filter(|p| p.image.is_some()).collect())
+    }
+
+    pub fn story_reel_raw(&self, reel_id: &str) -> Result<Value, String> {
         let t = self.tokens()?;
         let vars = json!({
             "reel_ids_arr": [reel_id],
             "__relay_internal__pv__PolarisCommunityNoteStoriesLabelEnabledrelayprovider": t.gate("19422"),
         });
-        let v = self.call(STORY_REEL, &vars)?;
-        Ok(v["data"]["xdt_api__v1__feed__reels_media"]["reels_media"][0]["items"].as_array().into_iter().flatten().filter_map(parse_post).filter(|p| p.image.is_some()).collect())
+        self.call(STORY_REEL, &vars)
     }
 
     pub fn likers_raw(&self, media_pk: &str) -> Result<Value, String> {
@@ -1272,7 +1276,7 @@ impl Client {
     }
 
     /// Frames of one highlight (`Highlight::id`).
-    pub fn highlight_frames(&self, highlight_id: &str) -> Result<Vec<Image>, String> {
+    pub fn highlight_frames(&self, highlight_id: &str) -> Result<Vec<Post>, String> {
         let t = self.tokens()?;
         let vars = json!({
             "reel_ids_arr": [highlight_id],
@@ -1281,7 +1285,7 @@ impl Client {
             "__relay_internal__pv__PolarisCommunityNoteStoriesLabelEnabledrelayprovider": t.gate("19422"),
         });
         let v = self.call(STORY_REEL, &vars)?;
-        Ok(v["data"]["xdt_api__v1__feed__reels_media"]["reels_media"][0]["items"].as_array().into_iter().flatten().filter_map(|i| parse_post(i).and_then(|p| p.image)).collect())
+        Ok(v["data"]["xdt_api__v1__feed__reels_media"]["reels_media"][0]["items"].as_array().into_iter().flatten().filter_map(parse_post).filter(|p| p.image.is_some()).collect())
     }
 
     /// Anyone's posts grid (newest first).

@@ -71,7 +71,8 @@ pub trait DataSource: Send + Sync + 'static {
     /// A profile; `user` 0 is you. `None` if it can't be loaded.
     fn profile(&self, user: u64) -> Option<ProfileData>;
     /// Frames (image seeds) of a highlight, by `HighlightData::key`.
-    fn highlight_frames(&self, key: &str) -> Vec<u64>;
+    /// A highlight's frames: image and, for video frames, the file.
+    fn highlight_frames(&self, key: &str) -> Vec<(u64, Option<String>)>;
     /// Comments under a post, oldest first as Instagram lists them.
     fn comments(&self, post: &Post) -> Vec<CommentData>;
     /// Your current note, for the notes tray.
@@ -213,8 +214,8 @@ pub trait DataSource: Send + Sync + 'static {
     fn archive_days(&self) -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
-    /// One archive day's stories: (media id, image, taken at).
-    fn archive_day(&self, _day: &str) -> Vec<(String, u64, i64)> {
+    /// One archive day's stories.
+    fn archive_day(&self, _day: &str) -> Vec<ArchivedStory> {
         Vec::new()
     }
     /// New highlight from archived stories (media ids; the first is the cover).
@@ -284,6 +285,16 @@ pub struct SavedCollection {
     pub id: String,
     pub name: String,
     pub cover: Option<u64>,
+}
+
+/// One story from your archive.
+#[derive(Clone, Debug)]
+pub struct ArchivedStory {
+    /// Instagram media id (`{pk}_{user}`), what a new highlight takes.
+    pub id: String,
+    pub image: u64,
+    pub at: i64,
+    pub video: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
