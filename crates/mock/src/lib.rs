@@ -102,6 +102,8 @@ pub struct Message {
     pub reply: Option<(String, String)>,
     /// The quoted message's id, when Instagram says which one it is.
     pub reply_id: Option<u64>,
+    /// A reply to a story / repost / note: Instagram's line about it, and its thumbnail (image seed).
+    pub quote: Option<(String, Option<u64>)>,
 }
 
 #[derive(Clone, Debug)]

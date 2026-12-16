@@ -56,6 +56,104 @@ fn main() {
             Ok(Value::Null)
         }
         // Your own Reposts tab: the raw shape, and what the parser makes of it.
+        // Newest 4 message types per recent chat (content_type / content typename only).
+        "recent-types" => {
+            let inbox = c.inbox().map_err(|e| e.to_string());
+            for (i, t) in inbox.iter().flat_map(|p| p.items.iter()).take(12).enumerate() {
+                let page = c.call(net::api::THREAD_MESSAGES, &serde_json::json!({ "id": t.id, "first": 4, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 4 })).unwrap_or_default();
+                fn types(v: &Value, out: &mut Vec<String>) {
+                    match v {
+                        Value::Object(m) => {
+                            if let Some(ct) = m.get("content_type").and_then(Value::as_str) {
+                                out.push(format!("{ct}/{}{}", m["content"]["__typename"].as_str().unwrap_or("-"), if m.get("replied_to_message").is_some_and(|r| !r.is_null()) { " (reply)" } else { "" }));
+                                return;
+                            }
+                            m.values().for_each(|x| types(x, out));
+                        }
+                        Value::Array(a) => a.iter().for_each(|x| types(x, out)),
+                        _ => {}
+                    }
+                }
+                let mut out = Vec::new();
+                types(&page, &mut out);
+                println!("chat {i}: {out:?}");
+            }
+            return;
+        }
+        // The newest message of the newest chat: keys, and only type names / content types as values.
+        "latest-msg" => {
+            // The message whose text has the emoji given as argument (default 🥺), in recent chats.
+            let want = std::env::args().nth(2).unwrap_or_else(|| "\u{1F97A}".into());
+            let inbox = c.inbox().map_err(|e| e.to_string());
+            let mut v = Value::Null;
+            fn first_msg<'a>(v: &'a Value, want: &str) -> Option<&'a Value> {
+                match v {
+                    Value::Object(m) => {
+                        if m.get("content_type").is_some_and(|t| if want == "inline-share" { t == "MESSAGE_INLINE_SHARE" } else { v.to_string().contains(want) }) {
+                            return Some(v);
+                        }
+                        m.values().find_map(|x| first_msg(x, want))
+                    }
+                    Value::Array(a) => a.iter().find_map(|x| first_msg(x, want)),
+                    _ => None,
+                }
+            }
+            // LUMEN_CHAT=<username>: only that chat, searched across inbox pages (the name is never printed).
+            let only = std::env::var("LUMEN_CHAT").ok();
+            let first = c.inbox_raw_after(None).map(|v| net::api::parse_inbox(&v));
+            let _ = &inbox;
+            let mut threads: Vec<net::api::InboxThread> = first.iter().flat_map(|p| p.items.clone()).collect();
+            let mut next = first.as_ref().ok().and_then(|p| p.next_cursor.clone());
+            let hit = |t: &net::api::InboxThread, u: &String| t.usernames.iter().any(|x| x == u) || &t.title == u;
+            while let Some(u) = only.as_ref().filter(|u| !threads.iter().any(|t| hit(t, u))) {
+                let _ = u;
+                let Some(cur) = next.take() else { break };
+                let Ok(raw) = c.inbox_raw_after(Some(&cur)) else { break };
+                let page = net::api::parse_inbox(&raw);
+                next = page.next_cursor;
+                threads.extend(page.items);
+            }
+            if let Some(u) = &only {
+                println!("searched {} chats ({} with usernames)", threads.len(), threads.iter().filter(|t| !t.usernames.is_empty()).count());
+                threads.retain(|t| hit(t, u));
+                println!("matching chats: {}", threads.len());
+            }
+            for t in threads.iter().take(10) {
+                let page = c.call(net::api::THREAD_MESSAGES, &serde_json::json!({ "id": t.id, "first": 20, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 })).unwrap_or_default();
+                if first_msg(&page, &want).is_some() {
+                    v = page;
+                    break;
+                }
+            }
+            let first_msg = |v: &Value| -> Option<Value> { first_msg(v, &want).cloned() };
+            fn show(v: &Value, ind: usize, depth: usize) {
+                if let Value::Object(m) = v {
+                    for (k, x) in m {
+                        let val = match x {
+                            Value::String(s) if k == "__typename" || k.contains("content_type") || k.ends_with("_type") => format!(" = {s}"),
+                            Value::String(s) if k.contains("text") || k == "snippet" => format!(" = {} chars, non-ascii {:?}", s.chars().count(), s.chars().filter(|c| !c.is_ascii()).collect::<String>()),
+                            Value::Null => " null".into(),
+                            Value::Bool(b) => format!(" = {b}"),
+                            Value::Array(a) => format!(" [{}]", a.len()),
+                            _ => String::new(),
+                        };
+                        println!("{}{k}{val}", "  ".repeat(ind));
+                        if depth > 0 {
+                            match x {
+                                Value::Object(_) => show(x, ind + 1, depth - 1),
+                                Value::Array(a) => if let Some(f) = a.first() { show(f, ind + 1, depth - 1) },
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            match first_msg(&v) {
+                Some(n) => show(&n, 0, 5),
+                None => println!("no message found"),
+            }
+            return;
+        }
         // Replies in recent chats: which keys replied_to_message has (keys only, no values).
         "reply-keys" => {
             let inbox = c.inbox().map_err(|e| e.to_string());

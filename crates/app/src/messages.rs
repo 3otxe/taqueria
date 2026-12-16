@@ -1084,6 +1084,7 @@ impl MessagesView {
             nickname: None,
             reply: self.reply_msg.as_ref().map(|r| (if r.from_me { "you".into() } else { r.nickname.clone().unwrap_or_default() }, match &r.body { MessageBody::Text(t) => t.clone(), _ => "Attachment".into() })),
             reply_id: self.reply_msg.as_ref().map(|r| r.id),
+            quote: None,
         });
         let mut fly = Animated::new(1.0, Spring::MORPH);
         fly.animate_to(0.0);
@@ -3322,6 +3323,16 @@ impl MessagesView {
                         let label = div().pl(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(m.nickname.clone().unwrap_or_else(|| other.username.to_string()));
                         d.child(crate::widgets::hover_card(ElementId::NamedInteger("msg-name-card".into(), m.id), other.id, crate::widgets::profile_link(ElementId::NamedInteger("msg-name".into(), m.id), other.id, label)))
                     })
+                    // A reply to a story / repost / note: Instagram's line, then the thumbnail with the bar.
+                    .when_some(m.quote.clone(), |d, (line, seed)| {
+                        let thumb = match seed {
+                            Some(s) => crate::widgets::photo(ElementId::NamedInteger("quote-thumb".into(), m.id), s, 72., 104.).radius(radius::LG).into_any_element(),
+                            None => div().w(px(72.)).h(px(104.)).rounded(radius::LG).bg(t.surface2).into_any_element(),
+                        };
+                        let bar = div().w(px(3.)).rounded(radius::FULL).bg(t.border_subtle);
+                        d.when(!line.is_empty(), |d| d.child(div().px(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(line)))
+                            .child(div().flex().flex_row().gap(px(6.)).pb(px(4.)).opacity(0.85).children(if mine { [thumb, bar.into_any_element()] } else { [bar.into_any_element(), thumb] }))
+                    })
                     // Instagram's reply: "X replied to Y" over a dimmed quote with a bar on the sender's side.
                     .when_some(m.reply.clone(), |d, (whose, quoted)| {
                         let who = if mine { "You".to_string() } else { m.nickname.clone().unwrap_or_else(|| other.username.to_string()) };
@@ -4589,7 +4600,7 @@ mod tests {
     use super::*;
 
     fn msg(id: u64, mine: bool, text: &str) -> Message {
-        Message { id, thread: 1, from_me: mine, sender: if mine { 0 } else { 1 }, sent_at: 0, body: MessageBody::Text(text.into()), reactions: vec![], reactors: vec![], nickname: None, reply: None, reply_id: None }
+        Message { id, thread: 1, from_me: mine, sender: if mine { 0 } else { 1 }, sent_at: 0, body: MessageBody::Text(text.into()), reactions: vec![], reactors: vec![], nickname: None, reply: None, reply_id: None, quote: None }
     }
 
     #[test]

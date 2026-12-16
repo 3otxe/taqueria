@@ -246,6 +246,9 @@ pub struct DirectMessage {
     pub sticker: bool,
     /// A shared post, reel or profile card.
     pub share: Option<DmShare>,
+    /// A reply to a story / repost / note: Instagram's line ("Replied to your repost") and the
+    /// quoted thing's thumbnail url. The message's own text is the reply.
+    pub quote: Option<(String, String)>,
     /// View-once (`Some(false)`) or view-twice / replayable (`Some(true)`) photo or video.
     pub view_once: Option<bool>,
     pub sender_username: String,
@@ -1882,7 +1885,15 @@ fn direct_message(n: &Value) -> Option<DirectMessage> {
         (None, Some((url, width, height)), _) => Some(DmMedia { url, width, height, video: true, video_url: video_file, fbid, animated: None }),
         _ => None,
     };
-    let text = n["text_body"].as_str().filter(|t| !t.is_empty() && media.is_none()).map(str::to_owned);
+    // `is_quoted`: the card is what this replies to (a repost, a story…), not what was sent.
+    let quoted = c["xma"]["is_quoted"].as_bool() == Some(true);
+    let media = if quoted { None } else { media };
+    let text = n["text_body"].as_str().or(c["xma_text_body"].as_str()).filter(|t| !t.is_empty() && media.is_none()).map(str::to_owned);
+    let quote = quoted.then(|| {
+        let x = &c["xma"];
+        let img = if x["preview_image"].is_object() { &x["preview_image"] } else { &x["xmaPreviewImage"] };
+        (s(&x["eyebrow_text"]), s(&img["url"]))
+    });
     let user = &n["sender"]["user_dict"];
     Some(DirectMessage {
         // Renamed `message_id` → `id` in some builds and queries.
@@ -1896,7 +1907,8 @@ fn direct_message(n: &Value) -> Option<DirectMessage> {
         snippet: n["igd_snippet"].as_str().or(c["text_body"].as_str()).unwrap_or("").to_owned(),
         reactions: n["reactions"].as_array().into_iter().flatten().filter_map(|x| Some((x["reaction"].as_str()?.to_owned(), s(&x["sender_fbid"])))).collect(),
         sticker: gif.is_some_and(|g| g["is_sticker"].as_bool().unwrap_or(true)) || s(&n["content_type"]).contains("STICKER"),
-        share: c["xma"].is_object().then(|| {
+        quote,
+        share: (c["xma"].is_object() && !quoted).then(|| {
             let x = &c["xma"];
             let img = if x["preview_image"].is_object() { &x["preview_image"] } else { &x["xmaPreviewImage"] };
             DmShare {

@@ -298,6 +298,7 @@ impl InstagramDataSource {
                     nickname: Some(m.sender_name.clone()).filter(|n| !n.is_empty() && !from_me),
                     reply: m.reply.as_ref().map(|(fbid, name, text)| (if fbid == viewer_fbid { "you".to_owned() } else { name.clone() }, text.clone())),
                     reply_id: m.reply_id.as_deref().map(msg_id),
+                    quote: m.quote.as_ref().map(|(line, url)| (line.clone(), (!url.is_empty()).then(|| url_seed(url)))),
                 }
             })
             .collect();
