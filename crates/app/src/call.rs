@@ -60,6 +60,9 @@ pub struct Call {
     pub camera_on: bool,
     /// Everyone else in the call (one in a 1:1), and your self view's newest frame.
     peers: Vec<Peer>,
+    /// A group call. A 1:1 call's other side can arrive as several streams (audio and video
+    /// apart), which are all the same person, so they're shown as one.
+    group: bool,
     frame_me: Option<Arc<RenderImage>>,
     /// Your self-view frame is being decoded (newer ones are dropped meanwhile).
     me_decoding: bool,
@@ -121,7 +124,7 @@ impl Call {
 
     /// Who a peer is and what to call them: in a 1:1 it's the person you called.
     fn who(&self, p: &Peer) -> (Option<u64>, String) {
-        let one = self.peers.len() <= 1;
+        let one = !self.group || self.peers.len() <= 1;
         // 1:1: always the person you called (the page text near a tile can be the call's title).
         if one {
             return (self.user, self.name.clone());
@@ -213,6 +216,8 @@ fn apply(e: CallEvent, cx: &mut App) {
             let thread = who.and_then(|u| cx.global::<Data>().0.thread_for_user(u));
             let c = cx.global_mut::<Call>();
             (c.user, c.thread) = (who, thread);
+            // A ring from someone we matched is your 1:1 with them; otherwise assume a group.
+            c.group = thread.is_none();
             // Like Discord: an incoming call brings taqueria up, even from minimized or the tray.
             net::tray::show_main_window();
             crate::shell::bring_to_front(cx);
@@ -586,7 +591,7 @@ pub fn start(cx: &mut App, thread: &Thread) {
     }
     let name = thread.title.clone().unwrap_or_else(|| user(cx, thread.user).username.to_string());
     let c = cx.global_mut::<Call>();
-    *c = Call { phase: Phase::Outgoing, thread: Some(thread.id), user: Some(thread.user), name, toasts: c.toasts.take(), ..Default::default() };
+    *c = Call { phase: Phase::Outgoing, thread: Some(thread.id), user: Some(thread.user), name, group: thread.members.len() > 1, toasts: c.toasts.take(), ..Default::default() };
     let id = thread.id;
     cx.spawn(async move |cx| {
         cx.background_executor().timer(RING_TIMEOUT).await;
@@ -811,6 +816,10 @@ pub fn panel(thread: u64, pane_w: f32, in_popout: bool, window: &mut Window, cx:
     // Everyone else: (who, label, frame, speaking). Before anyone joins, the person you're calling.
     let others: Vec<(Option<u64>, String, Option<Arc<RenderImage>>, bool)> = if c.peers.is_empty() {
         vec![(c.user, c.name.clone(), None, false)]
+    } else if !c.group {
+        // 1:1: every stream is the one other person: their video if any stream has it, talking if any is.
+        let frame = c.peers.iter().find(|p| p.video).and_then(|p| p.frame.clone());
+        vec![(c.user, c.name.clone(), frame, c.any_speaking())]
     } else {
         c.peers.iter().map(|p| {
             let (who, label) = c.who(p);
