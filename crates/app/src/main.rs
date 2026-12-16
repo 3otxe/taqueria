@@ -6,7 +6,18 @@ mod budget;
 mod call;
 mod ctxmenu;
 mod data;
+#[cfg(feature = "demo")]
 mod demo;
+/// Public builds: no demo mode at all, just the answer "off".
+#[cfg(not(feature = "demo"))]
+mod demo {
+    pub fn on() -> bool {
+        false
+    }
+    pub fn sample(_seed: u64, _w: u32, _h: u32) -> Option<image::DynamicImage> {
+        None
+    }
+}
 mod edit_profile;
 mod emoji_picker;
 mod feed;
@@ -213,7 +224,10 @@ fn main() {
         cx.set_global(ui::Appearance { pref: settings::theme_pref(), accent: settings::accent(), system_dark: net::accent::system_dark(), windows_accent: net::accent::windows_accent().unwrap_or(0x0095f6) });
         cx.set_global(cx.global::<ui::Appearance>().theme());
         watch_system(cx);
+        #[cfg(feature = "demo")]
         let source: Arc<dyn crate::data::DataSource> = if demo::on() { Arc::new(demo::DemoSource) } else { Arc::new(start_live()) };
+        #[cfg(not(feature = "demo"))]
+        let source: Arc<dyn crate::data::DataSource> = Arc::new(start_live());
         cx.set_global(Users(Arc::new(source.users())));
         cx.set_global(crate::data::Overrides::default());
         cx.set_global(Data(source));

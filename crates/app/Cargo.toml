@@ -3,6 +3,11 @@ name = "app"
 edition.workspace = true
 version.workspace = true
 
+[features]
+# Made-up people and chats for recording videos (`--demo`). Never in public releases: build with
+# `--features demo` locally only.
+demo = []
+
 [dependencies]
 gpui-kit.workspace = true
 motion.workspace = true
