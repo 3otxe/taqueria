@@ -76,6 +76,8 @@ pub struct Call {
     drag: Option<(f32, f32)>,
     /// Frames shown per side since `shown_since` (frame-rate diagnostics, logged every 3 s).
     shown: [u32; 2],
+    /// Every frame decoded this call, as a clock for `Peer::frame_at`.
+    frames: u64,
     shown_since: Option<Instant>,
     since: Option<Instant>,
     toasts: Option<net::toast::Toasts>,
@@ -102,6 +104,8 @@ struct Peer {
     video: bool,
     speaking: bool,
     frame: Option<Arc<RenderImage>>,
+    /// When `frame` last changed (a counter): in a 1:1 the live stream wins over a stale one.
+    frame_at: u64,
     decoding: bool,
 }
 
@@ -335,7 +339,15 @@ fn decode_frame(me: bool, peer: String, jpeg: Vec<u8>, cx: &mut App) {
                 eprintln!("[call] shown fps  me {:.1}  them {:.1}", c.shown[1] as f32 / s, c.shown[0] as f32 / s);
                 (c.shown, c.shown_since) = ([0, 0], Some(Instant::now()));
             }
-            let slot = if me { &mut c.frame_me } else { &mut c.peer(&peer).frame };
+            c.frames += 1;
+            let tick = c.frames;
+            let slot = if me {
+                &mut c.frame_me
+            } else {
+                let p = c.peer(&peer);
+                p.frame_at = tick;
+                &mut p.frame
+            };
             if let Some(old) = slot.replace(img) {
                 cx.drop_image(old, None);
             }
@@ -818,7 +830,7 @@ pub fn panel(thread: u64, pane_w: f32, in_popout: bool, window: &mut Window, cx:
         vec![(c.user, c.name.clone(), None, false)]
     } else if !c.group {
         // 1:1: every stream is the one other person: their video if any stream has it, talking if any is.
-        let frame = c.peers.iter().find(|p| p.video).and_then(|p| p.frame.clone());
+        let frame = c.peers.iter().filter(|p| p.video && p.frame.is_some()).max_by_key(|p| p.frame_at).and_then(|p| p.frame.clone());
         vec![(c.user, c.name.clone(), frame, c.any_speaking())]
     } else {
         c.peers.iter().map(|p| {

@@ -222,6 +222,18 @@
     let last = 0;
     let canvas = null;
     let busy = false;
+    // A 16×9 look at each sent frame: Instagram keeps a stand-in track that sends pure black
+    // while the camera is off, and that must not count as someone's video.
+    const probe = document.createElement('canvas');
+    [probe.width, probe.height] = [16, 9];
+    const pg = probe.getContext('2d', { willReadFrequently: true });
+    const isBlack = (f) => {
+      pg.drawImage(f, 0, 0, 16, 9);
+      const d = pg.getImageData(0, 0, 16, 9).data;
+      for (let i = 0; i < d.length; i += 4) if (d[i] > 14 || d[i + 1] > 14 || d[i + 2] > 14) return false;
+      return true;
+    };
+    let blackRun = 0;
     for (;;) {
       const { value: f, done } = await reader.read().catch(() => ({ done: true }));
       if (done) break;
@@ -241,6 +253,13 @@
         continue;
       }
       last = now;
+      if (!me && isBlack(f)) {
+        f.close();
+        // about a second of nothing but black: their video is off
+        if (++blackRun > 25) set(false);
+        continue;
+      }
+      blackRun = 0;
       busy = true;
       set(true);
       // Phones send landscape frames tagged "rotate 90°" (a <video> applies it; a raw frame doesn't).
