@@ -58,6 +58,7 @@ pub struct PostView {
     closing: bool,
     _load: Task<()>,
     _profile: Task<()>,
+    _fill: Option<Task<()>>,
     _sub: gpui_kit::Subscription,
 }
 
@@ -74,6 +75,7 @@ impl PostView {
         });
         let load = Self::comments_task(post.clone(), cx);
         let profile = Self::follow_task(post.user, cx);
+        let fill = Self::fill_task(&post, cx);
         let mut appear = Animated::fade(0.0, Spring::SNAPPY);
         appear.animate_to(1.0);
         Self {
@@ -97,6 +99,7 @@ impl PostView {
             closing: false,
             _load: load,
             _profile: profile,
+            _fill: fill,
             _sub: sub,
         }
     }
@@ -112,6 +115,25 @@ impl PostView {
             })
             .ok();
         })
+    }
+
+    /// A thin grid tile (no date: reposts) loads the whole post, video and caption included.
+    fn fill_task(post: &Post, cx: &mut Context<Self>) -> Option<Task<()>> {
+        if post.posted_at != 0 {
+            return None;
+        }
+        let data = cx.global::<Data>().0.clone();
+        let (thin, id) = (post.clone(), post.id);
+        Some(cx.spawn(async move |this, cx| {
+            let Some(full) = cx.background_spawn(async move { data.full_post(&thin) }).await else { return };
+            this.update(cx, |v, cx| {
+                if v.post.id == id {
+                    v.post = Post { id, ..full };
+                    cx.notify();
+                }
+            })
+            .ok();
+        }))
     }
 
     /// The posts this was opened from, and where in them it is (Left / Right walk them).
@@ -137,6 +159,7 @@ impl PostView {
         self.like_pop = None;
         self._load = Self::comments_task(self.post.clone(), cx);
         self._profile = Self::follow_task(self.post.user, cx);
+        self._fill = Self::fill_task(&self.post, cx);
         cx.notify();
     }
 

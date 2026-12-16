@@ -199,6 +199,21 @@ fn main() {
             println!("no replies found");
             return;
         }
+        // Your stories archive: structure only.
+        "archive-shape" => {
+            match c.story_archive_raw(None) {
+                Ok(v) => {
+                    println!("max_id={} more={}", v["max_id"], v["more_available"]);
+                    let id = v["items"][0]["id"].as_str().unwrap_or_default().to_owned();
+                    match c.story_reel(&id) {
+                        Ok(ps) => ps.iter().for_each(|p| println!("{id}: pk {} id {} img {}", p.pk, p.id, p.image.is_some())),
+                        Err(e) => println!("reel error: {e}"),
+                    }
+                }
+                Err(e) => println!("error: {e}"),
+            }
+            return;
+        }
         // The reposts answer's structure only (keys, no values), to find its paging cursor.
         "reposts-shape" => {
             match c.reposts_raw(&me, None) {

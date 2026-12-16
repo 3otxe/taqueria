@@ -991,6 +991,23 @@ impl DataSource for InstagramDataSource {
         }
     }
 
+    fn archive_days(&self) -> Result<Vec<String>, String> {
+        // shortcut: newest 120 days only; page further if anyone has a longer archive to browse.
+        self.client.story_archive_days(120)
+    }
+
+    fn archive_day(&self, day: &str) -> Vec<(String, u64, i64)> {
+        let posts = self.client.story_reel(day).unwrap_or_else(|e| {
+            eprintln!("[live] archive day: {e}");
+            Vec::new()
+        });
+        posts.iter().filter_map(|p| Some((p.id.clone(), image_seed(p.image.as_ref()?), p.taken_at))).collect()
+    }
+
+    fn create_highlight(&self, title: &str, media_ids: &[String]) -> Result<(), String> {
+        self.client.create_highlight(title, media_ids)
+    }
+
     fn profile_form(&self) -> Option<ProfileForm> {
         let form = self.client.profile_form().map_err(|e| eprintln!("[live] profile form: {e}")).ok()?;
         let me = self.profile(0)?;
@@ -1073,6 +1090,11 @@ impl DataSource for InstagramDataSource {
     fn media_post(&self, media_id: &str) -> Option<Post> {
         let p = self.client.media(media_id).map_err(|e| eprintln!("[live] media: {e}")).ok()?;
         self.post(&p)
+    }
+
+    fn full_post(&self, post: &Post) -> Option<Post> {
+        let pk = self.reg.lock().unwrap().media.get(&post.id).cloned()?;
+        self.media_post(&pk)
     }
 
     fn grid_page(&self, user: u64, tab: usize, cursor: Option<&str>) -> (Vec<Post>, Option<String>) {

@@ -984,6 +984,59 @@ impl Client {
         serde_json::from_str(&r.body).map_err(|_| format!("{path}: non-JSON body"))
     }
 
+    /// Your stories archive, a page of days (`/api/v1/archive/reel/day_shells/`, as the web app asks).
+    pub fn story_archive_raw(&self, max_id: Option<&str>) -> Result<Value, String> {
+        let tz = crate::local_utc_offset();
+        let path = match max_id {
+            Some(m) => format!("/api/v1/archive/reel/day_shells/?timezone_offset={tz}&max_id={}", m.replace(['&', '?', '#'], "")),
+            None => format!("/api/v1/archive/reel/day_shells/?timezone_offset={tz}"),
+        };
+        self.comet_get(&path)
+    }
+
+    /// GET like the web's `cometAsyncFetch`: session tokens ride in the query and the answer is
+    /// `for (;;);`-guarded. Some endpoints answer the plain `apiGet` form with an empty body.
+    fn comet_get(&self, path: &str) -> Result<Value, String> {
+        let t = self.tokens()?;
+        let jazoest = t.jazoest();
+        let q = form(&[("__a", "1"), ("__comet_req", "7"), ("__user", "0"), ("fb_dtsg", &t.fb_dtsg), ("jazoest", &jazoest), ("lsd", &t.lsd)]);
+        let r = recv(self.net.request(crate::Method::Post, path, Some(q), &[("x-ig-app-id", crate::IG_APP_ID), ("x-fb-lsd", t.lsd.as_str()), ("x-asbd-id", ASBD_ID), ("content-type", "application/x-www-form-urlencoded")]))?;
+        if r.status != 200 {
+            return Err(format!("{path}: HTTP {}", r.status));
+        }
+        let v: Value = serde_json::from_str(r.body.trim_start().trim_start_matches("for (;;);"))
+            .map_err(|_| format!("{path}: non-JSON body starting {:?}", r.body.chars().take(40).collect::<String>()))?;
+        // Comet wraps the answer in `payload`.
+        Ok(if v["payload"].is_object() { v["payload"].clone() } else { v })
+    }
+
+    /// Every archived story day's reel id (`archiveDay:…`), newest first, at most `limit`.
+    pub fn story_archive_days(&self, limit: usize) -> Result<Vec<String>, String> {
+        let (mut days, mut max_id) = (Vec::new(), None::<String>);
+        loop {
+            let v = self.story_archive_raw(max_id.as_deref())?;
+            days.extend(v["items"].as_array().into_iter().flatten().filter_map(|d| d["id"].as_str().map(str::to_owned)));
+            max_id = v["max_id"].as_str().filter(|m| !m.is_empty()).map(str::to_owned).or_else(|| v["max_id"].as_i64().map(|n| n.to_string()));
+            if days.len() >= limit || max_id.is_none() || v["more_available"].as_bool() != Some(true) {
+                days.truncate(limit);
+                return Ok(days);
+            }
+        }
+    }
+
+    /// New highlight from your stories; `media_ids` are `Post::id`s (`{pk}_{user}`), the first is the cover.
+    pub fn create_highlight(&self, title: &str, media_ids: &[String]) -> Result<(), String> {
+        let Some(cover) = media_ids.first() else { return Err("no stories picked".into()) };
+        let body = form(&[
+            ("cover", &json!({ "media_id": cover }).to_string()),
+            ("media_ids", &json!(media_ids).to_string()),
+            ("source", "self_profile"),
+            ("title", title),
+        ]);
+        let v = self.rest_post("/api/v1/highlights/create_reel/", body)?;
+        if v["status"] == "ok" { Ok(()) } else { Err(v["message"].as_str().unwrap_or("Instagram said no").to_owned()) }
+    }
+
     fn rest_get(&self, path: &str) -> Result<Value, String> {
         let r = recv(self.net.api_get(path))?;
         if r.status != 200 {

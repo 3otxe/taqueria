@@ -137,7 +137,7 @@ pub fn open_profile(cx: &mut gpui_kit::App, user: u64) {
 }
 
 /// Go where a jump list task points (1-based `net::taskbar::JUMPS`): Home, Messages,
-/// Notifications, or a new message.
+/// Notifications, or a new message; 5 is Settings.
 pub fn jump(cx: &mut gpui_kit::App, target: usize) {
     let Some((app, window)) = cx.try_global::<Navigator>().map(|n| (n.app.clone(), n.window)) else { return };
     cx.defer(move |cx| { let _ = window.update(cx, |_, window, cx| {
@@ -149,6 +149,8 @@ pub fn jump(cx: &mut gpui_kit::App, target: usize) {
                 a.select(Section::Messages, cx);
                 a.messages.update(cx, |m, cx| m.open_new_message(window, cx));
             }
+            // Not a jump list task: the profile's gear.
+            5 => a.select(Section::Settings, cx),
             _ => {}
         });
     }); });
@@ -319,6 +321,17 @@ pub fn open_edit_profile(cx: &mut gpui_kit::App) {
     }); });
 }
 
+/// Your stories archive; `pick` opens it straight in "New highlight".
+pub fn open_archive(cx: &mut gpui_kit::App, pick: bool) {
+    let Some((app, window)) = cx.try_global::<Navigator>().map(|n| (n.app.clone(), n.window)) else { return };
+    cx.defer(move |cx| { let _ = window.update(cx, |_, window, cx| {
+        let _ = app.update(cx, |a, cx| {
+            a.archive = Some(cx.new(|cx| crate::archive::Archive::new(pick, window, cx)));
+            cx.notify();
+        });
+    }); });
+}
+
 /// Open a photo or video full size, story-style.
 pub fn open_media(cx: &mut gpui_kit::App, open: crate::media_view::MediaOpen) {
     let Some((app, window)) = cx.try_global::<Navigator>().map(|n| (n.app.clone(), n.window)) else { return };
@@ -372,6 +385,7 @@ pub struct AppView {
     /// Full-size photo / video viewer.
     media_view: Option<Entity<crate::media_view::MediaViewer>>,
     edit_profile: Option<Entity<crate::edit_profile::EditProfile>>,
+    archive: Option<Entity<crate::archive::Archive>>,
     /// "Switch accounts" dialog.
     accounts_open: bool,
     /// Mouse back / forward stacks; `navigating` while a history move replays a place.
@@ -466,6 +480,7 @@ impl AppView {
             section: Section::Home,
             media_view: None,
             edit_profile: None,
+            archive: None,
             accounts_open: false,
             onboard: crate::settings::onboard_step(),
             back: Vec::new(),
@@ -950,6 +965,7 @@ impl AppView {
             || self.post_view.as_ref().is_some_and(|p| !p.read(cx).is_closed())
             || self.story.is_some()
             || self.edit_profile.as_ref().is_some_and(|e| !e.read(cx).is_closed())
+            || self.archive.as_ref().is_some_and(|e| !e.read(cx).is_closed())
             || self.accounts_open
             || self.more_open
             || self.panel.is_some()
@@ -1085,6 +1101,8 @@ impl AppView {
             Some("story")
         } else if self.edit_profile.is_some() {
             Some("edit")
+        } else if self.archive.is_some() {
+            Some("archive")
         } else if self.accounts_open {
             Some("accounts")
         } else if self.more_open {
@@ -1126,7 +1144,7 @@ impl AppView {
     /// A navigation key: the open post dialog takes it, else the feed / profile grid under it;
     /// anything unhandled (or any overlay open) falls through to the normal key handling.
     fn nav(&mut self, k: NavKey, cx: &mut Context<Self>) {
-        let free = self.onboard.is_none() && !self.shortcuts && self.palette.is_none() && self.media_view.is_none() && self.story.is_none() && self.edit_profile.is_none() && !self.accounts_open && !self.more_open && self.panel.is_none() && !self.ctx_menu.read(cx).is_open();
+        let free = self.onboard.is_none() && !self.shortcuts && self.palette.is_none() && self.media_view.is_none() && self.story.is_none() && self.edit_profile.is_none() && self.archive.is_none() && !self.accounts_open && !self.more_open && self.panel.is_none() && !self.ctx_menu.read(cx).is_open();
         let done = free
             && match self.post_view.clone().filter(|p| !p.read(cx).is_closed()) {
                 Some(pv) => pv.update(cx, |p, cx| p.nav(k, cx)),
@@ -1155,6 +1173,8 @@ impl AppView {
         } else if let Some(story) = &self.story {
             story.update(cx, |s, cx| s.close(cx));
         } else if let Some(e) = self.edit_profile.as_ref().filter(|e| !e.read(cx).is_closed()) {
+            e.update(cx, |e, cx| e.close(cx));
+        } else if let Some(e) = self.archive.as_ref().filter(|e| !e.read(cx).is_closed()) {
             e.update(cx, |e, cx| e.close(cx));
         } else if self.accounts_open {
             self.accounts_open = false;
@@ -2055,6 +2075,9 @@ impl Render for AppView {
         if self.edit_profile.as_ref().is_some_and(|m| m.read(cx).is_closed()) {
             self.edit_profile = None;
         }
+        if self.archive.as_ref().is_some_and(|m| m.read(cx).is_closed()) {
+            self.archive = None;
+        }
         if self.media_view.as_ref().is_some_and(|m| m.read(cx).is_closed()) {
             self.media_view = None;
             window.focus(&self.focus, cx);
@@ -2218,6 +2241,7 @@ impl Render for AppView {
             // Entity views size from their parent; give each overlay a full-window box.
             .child(div().absolute().inset_0().child(self.toasts.clone()))
             // Each modal is a focus trap: Tab cycles inside it instead of reaching the page behind.
+            .when_some(self.archive.clone(), |d, m| d.child(trapped("archive", m, window, cx)))
             .when_some(self.story.clone(), |d, s| d.child(trapped("story", s, window, cx)))
             .when_some(self.post_view.clone(), |d, p| d.child(trapped("post", p, window, cx)))
             .when_some(self.media_view.clone(), |d, m| d.child(trapped("media", m, window, cx)))

@@ -173,10 +173,6 @@ pub fn show_saved_tab(cx: &mut App) {
     });
 }
 
-fn not_yet(cx: &mut App, what: &str) {
-    crate::shell::toast(cx, format!("{what} isn't available in taqueria yet"), "", 2);
-}
-
 fn list_focus(cx: &mut App) -> FocusHandle {
     if let Some(f) = &cx.default_global::<ProfileUi>().focus {
         return f.clone();
@@ -666,7 +662,7 @@ impl RenderOnce for Profile {
                 .flex_row()
                 .gap_2()
                 .child(big_button("edit-profile", "Edit profile", false).on_click(|_, _, cx| crate::shell::open_edit_profile(cx)))
-                .child(big_button("view-archive", "View archive", false).on_click(|_, _, cx| not_yet(cx, "The archive")))
+                .child(big_button("view-archive", "View archive", false).on_click(|_, _, cx| crate::shell::open_archive(cx, false)))
         } else {
             div()
                 .flex()
@@ -721,8 +717,8 @@ impl RenderOnce for Profile {
                                     .gap_2()
                                     .child(div().type_style(Type::Title2).font_weight(FontWeight::BOLD).text_color(t.text).child(u.username.clone()))
                                     .when(p.verified, |d| d.child(icon("circle-check", 18., t.accent)))
-                                    .child(IconButton::new("profile-settings", if own { "settings" } else { "ellipsis" }).side(24.).color(t.text).tooltip(if own { "Settings" } else { "More options" }).on_click(move |_, _, cx| {
-                                        not_yet(cx, if own { "Settings" } else { "Profile options" })
+                                    .child(IconButton::new("profile-settings", if own { "settings" } else { "ellipsis" }).side(24.).color(t.text).tooltip(if own { "Settings" } else { "More options" }).on_click(move |e, _, cx| {
+                                        if own { crate::shell::jump(cx, 5) } else { crate::ctxmenu::profile_menu(cx, e.position(), who) }
                                     })),
                             )
                             .child(
@@ -768,10 +764,13 @@ impl RenderOnce for Profile {
                         .when(own, |d| {
                             d.child(
                                 div()
+                                    .id("highlight-new")
                                     .flex()
                                     .flex_col()
                                     .items_center()
                                     .gap_2()
+                                    .cursor_pointer()
+                                    .on_click(|_, _, cx| crate::shell::open_archive(cx, true))
                                     .child(
                                         div()
                                             .size(px(77.))

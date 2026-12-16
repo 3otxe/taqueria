@@ -163,6 +163,10 @@ pub trait DataSource: Send + Sync + 'static {
     fn media_post(&self, _media_id: &str) -> Option<Post> {
         None
     }
+    /// The whole post behind a thin grid tile (reposts carry no video, caption or date).
+    fn full_post(&self, _post: &Post) -> Option<Post> {
+        None
+    }
     fn mark_thread_read(&self, _thread: &Thread) {}
     /// Send `text` as a reply to `reply_to` (swipe-to-reply).
     fn send_reply(&self, thread: &Thread, text: &str, _reply_to: &Message) -> Result<(), String> {
@@ -204,6 +208,18 @@ pub trait DataSource: Send + Sync + 'static {
     }
     fn collections(&self) -> Vec<SavedCollection> {
         Vec::new()
+    }
+    /// Your archived story days, newest first.
+    fn archive_days(&self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    /// One archive day's stories: (media id, image, taken at).
+    fn archive_day(&self, _day: &str) -> Vec<(String, u64, i64)> {
+        Vec::new()
+    }
+    /// New highlight from archived stories (media ids; the first is the cover).
+    fn create_highlight(&self, _title: &str, _media_ids: &[String]) -> Result<(), String> {
+        Ok(())
     }
     /// Your profile's editable fields.
     fn profile_form(&self) -> Option<ProfileForm> {
