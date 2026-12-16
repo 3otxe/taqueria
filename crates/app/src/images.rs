@@ -49,6 +49,8 @@ struct Entry {
 
 /// Drawn this recently counts as on screen for `trim`.
 const ON_SCREEN: Duration = Duration::from_secs(3);
+/// Drawn this recently is never evicted to make room (a few frames).
+const DRAWN: Duration = Duration::from_millis(250);
 
 pub struct ImageCache {
     entries: HashMap<ImageKey, Entry>,
@@ -418,7 +420,10 @@ impl ImageCache {
 
     fn evict(&mut self, cx: &mut Context<Self>) {
         while self.bytes > BUDGET_BYTES {
-            let Some((&key, _)) = self.entries.iter().min_by_key(|(_, e)| e.last_used) else { break };
+            // Never what was just drawn: evicting the visible picture (the story viewer asks for it
+            // before the frames it preloads, so it was the least recent) blanked it, it decoded again,
+            // pushed a preload out, and so on: flicker. Over budget for a moment beats that.
+            let Some((&key, _)) = self.entries.iter().filter(|(_, e)| e.seen.elapsed() > DRAWN).min_by_key(|(_, e)| e.last_used) else { break };
             let e = self.entries.remove(&key).expect("key from iter");
             self.bytes -= (key.w * key.h * 4) as usize;
             // Frees the GPU atlas tile too.
