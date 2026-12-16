@@ -1250,3 +1250,19 @@ pub fn comment_gif(c: &crate::data::CommentData, cx: &mut App) -> Option<gpui_ki
         None => div().w(px(w)).h(px(h)).rounded(ui::radius::MD).bg(theme(cx).surface3).into_any_element(),
     })
 }
+
+/// The small "About · Help · Privacy · Terms" footer (feed sidebar, profile). Each opens the repo page it names.
+pub fn footer_links(id: &'static str) -> gpui_kit::Div {
+    const REPO: &str = "https://github.com/3otxe/taqueria";
+    let links = [("About", REPO.to_owned()), ("Help", format!("{REPO}/issues")), ("Privacy", format!("{REPO}#disclaimer")), ("Terms", format!("{REPO}/blob/main/LICENSE.md"))];
+    div().flex().flex_row().items_center().gap_1().children(links.into_iter().enumerate().flat_map(move |(i, (label, url))| {
+        let link = div()
+            .id(ElementId::NamedInteger(id.into(), i as u64))
+            .cursor_pointer()
+            .hover(|d| d.underline())
+            .on_click(move |_, _, cx| cx.open_url(&url))
+            .child(label)
+            .into_any_element();
+        (i > 0).then(|| div().child("·").into_any_element()).into_iter().chain([link])
+    }))
+}

@@ -1099,7 +1099,7 @@ impl FeedView {
             let btn = follow_toggle(ElementId::NamedInteger("suggest".into(), s.user), s.user, false, true, false, cx).into_any_element();
             col = col.child(row(&u, sub, btn, window, cx));
         }
-        col.child(small(t.text_secondary).mt_6().child("About · Help · Privacy · Terms · Language"))
+        col.child(small(t.text_secondary).mt_6().child(crate::widgets::footer_links("feed-footer")))
             .child(small(t.text_secondary).mt_4().child("© 2026 TAQUERIA"))
     }
 }

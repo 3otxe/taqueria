@@ -81,6 +81,8 @@ pub struct Call {
     shown_since: Option<Instant>,
     since: Option<Instant>,
     toasts: Option<net::toast::Toasts>,
+    /// The "calling…" tone while the other side rings; dropping it stops it.
+    ringback: Option<net::media::Player>,
     /// Mics, cameras and speakers the call page can use: (kind, id, label).
     devices: Vec<(String, String, String)>,
     /// Your screen is going out in place of your camera.
@@ -240,6 +242,7 @@ fn apply(e: CallEvent, cx: &mut App) {
             "connecting" if matches!(c.phase, Phase::Outgoing | Phase::Incoming) => c.phase = if c.thread.is_some() { Phase::Outgoing } else { Phase::Connecting },
             "connected" if c.phase != Phase::Connected => {
                 c.phase = Phase::Connected;
+                c.ringback = None;
                 c.since = Some(Instant::now());
                 start_tick(cx);
             }
@@ -567,7 +570,9 @@ fn end(cx: &mut App) {
     if matches!(cx.global::<Call>().phase, Phase::Idle | Phase::Ended) {
         return;
     }
-    cx.global_mut::<Call>().phase = Phase::Ended;
+    let c = cx.global_mut::<Call>();
+    c.phase = Phase::Ended;
+    c.ringback = None;
     net::hotkey::set_active(false);
     pop_in(cx);
     let data = cx.global::<Data>().0.clone();
@@ -603,7 +608,9 @@ pub fn start(cx: &mut App, thread: &Thread) {
     }
     let name = thread.title.clone().unwrap_or_else(|| user(cx, thread.user).username.to_string());
     let c = cx.global_mut::<Call>();
-    *c = Call { phase: Phase::Outgoing, thread: Some(thread.id), user: Some(thread.user), name, group: thread.members.len() > 1, toasts: c.toasts.take(), ..Default::default() };
+    const RINGBACK: &[u8] = include_bytes!("../../../assets/sounds/ringback.aac");
+    let ringback = net::media::Player::bundled("ringback.aac", RINGBACK, true).map_err(|e| eprintln!("[call] ringback: {e}")).ok();
+    *c = Call { phase: Phase::Outgoing, thread: Some(thread.id), user: Some(thread.user), name, group: thread.members.len() > 1, toasts: c.toasts.take(), ringback, ..Default::default() };
     let id = thread.id;
     cx.spawn(async move |cx| {
         cx.background_executor().timer(RING_TIMEOUT).await;

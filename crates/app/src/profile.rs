@@ -892,16 +892,8 @@ impl RenderOnce for Profile {
             .gap_3()
             .type_style(Type::Caption)
             .text_color(t.text_secondary)
-            .child(div().flex().flex_row().gap_4().children(["About", "Help", "Privacy", "Terms", "Language"]))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_4()
-                    .child(div().flex().flex_row().items_center().gap_1().child("English").child(icon("chevron-down", 12., t.text_secondary)))
-                    .child("© 2026 TAQUERIA"),
-            );
+            .child(crate::widgets::footer_links("profile-footer"))
+            .child("© 2026 TAQUERIA");
 
         let scroll = cx.default_global::<ProfileUi>().scroll.clone();
         // Within ~two rows of the bottom: the grid's next page (Posts, Reposts, Tagged).

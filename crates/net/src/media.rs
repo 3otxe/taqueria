@@ -134,6 +134,23 @@ impl Player {
         Ok(p)
     }
 
+    /// A sound compiled into the app (the outgoing call's ringback). Written to the temp folder
+    /// once, since Windows' player wants a file or a URL.
+    pub fn bundled(name: &str, bytes: &[u8], looping: bool) -> Result<Player, String> {
+        let path = std::env::temp_dir().join(format!("taqueria-{name}"));
+        if std::fs::metadata(&path).map(|m| m.len()).ok() != Some(bytes.len() as u64) {
+            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        }
+        mta();
+        let player = MediaPlayer::new().map_err(|e| e.to_string())?;
+        let url = format!("file:///{}", path.to_string_lossy().replace('\\', "/").replace(' ', "%20"));
+        let uri = Uri::CreateUri(&HSTRING::from(url)).map_err(|e| e.to_string())?;
+        player.SetSource(&MediaSource::CreateFromUri(&uri).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        player.SetIsLoopingEnabled(looping).map_err(|e| e.to_string())?;
+        player.Play().map_err(|e| e.to_string())?;
+        Ok(Player { player, frame: Arc::default(), seq: Arc::default() })
+    }
+
     fn open(url: &str, looping: bool) -> Result<Player, String> {
         // Only Instagram's CDN: the URL comes from Instagram data, Windows fetches it directly.
         let host = url.strip_prefix("https://").and_then(|r| r.split('/').next()).unwrap_or("");
