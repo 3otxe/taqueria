@@ -381,13 +381,22 @@ fn devices_menu(at: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut App) {
     let mut items = Vec::new();
     for (kind, which, title) in [("audioinput", "mic", "Microphone"), ("videoinput", "cam", "Camera"), ("audiooutput", "speaker", "Speaker")] {
         let list: Vec<_> = cx.global::<Call>().devices.iter().filter(|d| d.0 == kind).cloned().collect();
+        if list.is_empty() {
+            continue;
+        }
         let current = saved[which].as_str().unwrap_or("default").to_owned();
+        items.push(crate::ctxmenu::header(title));
         for (i, (_, id, label)) in list.into_iter().enumerate() {
-            let mark = if id == current || (current == "default" && i == 0) { "✓ " } else { "    " };
-            items.push(crate::ctxmenu::item(format!("{title}: {mark}{label}"), move |cx| {
-                crate::settings::set_call_device(which, &id);
-                cx.global::<Data>().0.clone().call_cmd(&format!("device:{kind}:{id}"));
-            }));
+            // Windows' default is listed as "Default - <device>"; say "Default (<device>)".
+            let label = label.strip_prefix("Default - ").map_or(label.clone(), |d| format!("Default ({d})"));
+            let on = id == current || (current == "default" && i == 0);
+            items.push(
+                crate::ctxmenu::item(label, move |cx| {
+                    crate::settings::set_call_device(which, &id);
+                    cx.global::<Data>().0.clone().call_cmd(&format!("device:{kind}:{id}"));
+                })
+                .checked(on),
+            );
         }
     }
     crate::shell::context_menu(cx, at, items);
@@ -916,11 +925,12 @@ pub fn strip(in_popout: bool, window: &mut Window, cx: &mut App) -> Option<AnyEl
             .rounded(radius::XL)
             .bg(t.surface2)
             .shadow(t.e2())
+            // Who and status on top, the controls in their own row (8 buttons don't fit beside it).
             .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
+            .flex_col()
+            .gap_2()
             .child(
+                div().flex().flex_row().items_center().gap_2().child(
                 div()
                     .id("call-strip-open")
                     .flex_1()
@@ -936,13 +946,14 @@ pub fn strip(in_popout: bool, window: &mut Window, cx: &mut App) -> Option<AnyEl
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .child(div().type_style(Type::CalloutStrong).text_color(if ignored { sicnorp_color() } else { t.success }).child(label))
+                            .child(div().type_style(Type::CalloutStrong).text_color(if ignored { sicnorp_color() } else { t.success }).truncate().child(label))
                             .child(div().type_style(Type::Caption).text_color(t.text_secondary).truncate().child(format!("{name} · {line}"))),
                     ),
+                )
+                // Back to the call's chat with the full panel (and video).
+                .when(thread.is_some() && !ignored, |d| d.child(IconButton::new("call-open", "square").color(t.text).fill(t.surface3).tooltip("Open call").on_click(|_, _, cx| open(cx)))),
             )
             .child(actions)
-            // Back to the call's chat with the full panel (and video).
-            .when(thread.is_some() && !ignored, |d| d.child(IconButton::new("call-open", "square").color(t.text).fill(t.surface3).tooltip("Open call").on_click(|_, _, cx| open(cx))))
             .into_any_element(),
     )
 }

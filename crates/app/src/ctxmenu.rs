@@ -17,16 +17,30 @@ use crate::data::{self, Data};
 pub struct Item {
     label: SharedString,
     danger: bool,
+    /// A section title: not clickable, skipped by the keyboard.
+    header: bool,
+    /// Marked with a check (the current choice in a list).
+    checked: bool,
     run: Box<dyn FnOnce(&mut App)>,
 }
 
 pub fn item(label: impl Into<SharedString>, run: impl FnOnce(&mut App) + 'static) -> Item {
-    Item { label: label.into(), danger: false, run: Box::new(run) }
+    Item { label: label.into(), danger: false, header: false, checked: false, run: Box::new(run) }
+}
+
+/// A small section title between items.
+pub fn header(label: impl Into<SharedString>) -> Item {
+    Item { header: true, ..item(label, |_| {}) }
 }
 
 impl Item {
     pub fn danger(mut self) -> Self {
         self.danger = true;
+        self
+    }
+
+    pub fn checked(mut self, on: bool) -> Self {
+        self.checked = on;
         self
     }
 }
@@ -76,6 +90,9 @@ impl CtxMenu {
     }
 
     fn pick(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.as_ref().is_some_and(|o| o.items.get(ix).is_some_and(|i| i.header)) {
+            return;
+        }
         if let Some(mut o) = self.close(window, cx) {
             if ix < o.items.len() {
                 (o.items.swap_remove(ix).run)(cx);
@@ -88,8 +105,18 @@ impl CtxMenu {
         let n = o.items.len();
         match e.keystroke.key.as_str() {
             "escape" => drop(self.close(window, cx)),
-            "down" | "tab" => o.sel = Some(o.sel.map_or(0, |s| (s + 1) % n)),
-            "up" => o.sel = Some(o.sel.map_or(n - 1, |s| (s + n - 1) % n)),
+            // Headers are skipped (a menu always has at least one real item).
+            "down" | "tab" | "up" => {
+                let step = if e.keystroke.key == "up" { n - 1 } else { 1 };
+                let mut s = o.sel.unwrap_or(if step == 1 { n - 1 } else { 0 });
+                loop {
+                    s = (s + step) % n;
+                    if !o.items[s].header {
+                        break;
+                    }
+                }
+                o.sel = Some(s);
+            }
             "enter" | "space" => match o.sel {
                 Some(ix) => self.pick(ix, window, cx),
                 None => return,
@@ -107,11 +134,16 @@ impl Render for CtxMenu {
         let Some(o) = self.open.as_ref() else { return root };
         let t = theme(cx).clone();
         let a = crate::widgets::enter(ElementId::NamedInteger("ctx-in".into(), self.epoch), Spring::SNAPPY, window, cx);
+        // Lists with a current choice keep a check column so labels line up.
+        let checks = o.items.iter().any(|i| i.checked);
         let rows: Vec<AnyElement> = o
             .items
             .iter()
             .enumerate()
             .map(|(ix, it)| {
+                if it.header {
+                    return div().h(px(26.)).px_3().pt(px(6.)).flex().items_center().type_style(Type::Caption).text_color(t.text_tertiary).child(it.label.clone()).into_any_element();
+                }
                 div()
                     .id(ElementId::NamedInteger("ctx-item".into(), ix as u64))
                     .h(px(34.))
@@ -130,20 +162,23 @@ impl Render for CtxMenu {
                         }
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| this.pick(ix, window, cx)))
-                    .child(it.label.clone())
+                    .gap_2()
+                    .when(checks, |d| d.child(div().w(px(16.)).flex_shrink_0().when(it.checked, |d| d.child(ui::icon("check", 16., t.accent)))))
+                    .child(div().min_w_0().truncate().child(it.label.clone()))
                     .into_any_element()
             })
             .collect();
         root.child(
             deferred(
-                anchored().position(o.pos).child(
+                anchored().position(o.pos).snap_to_window_with_margin(px(8.)).child(
                     div()
                         .id("ctx-menu")
                         .relative()
                         .top(px((1. - a) * -6.))
                         .opacity(a)
                         .occlude()
-                        .w(px(208.))
+                        .min_w(px(208.))
+                        .max_w(px(360.))
                         .p_1()
                         .rounded(radius::LG)
                         .bg(t.surface3)

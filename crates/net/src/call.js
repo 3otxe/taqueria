@@ -199,8 +199,12 @@
     stat.me = { got: 0, sent: 0, ms: 0, size: stat.me.size };
     stat.them = { got: 0, sent: 0, ms: 0, size: stat.them.size };
   }, 3000);
+  // Your self view shows one track at a time: the newest (camera, a switched camera, or the
+  // shared screen). Older ones stop sending, else their frames alternate and the preview flickers.
+  let selfTrack = null;
   const pump = async (track, me, id) => {
     if (!window.MediaStreamTrackProcessor) return;
+    if (me) selfTrack = track;
     const side = me ? "me" : "them";
     const p = me ? null : peer(id);
     const set = (on) => {
@@ -221,6 +225,11 @@
     for (;;) {
       const { value: f, done } = await reader.read().catch(() => ({ done: true }));
       if (done) break;
+      if (me && selfTrack !== track) {
+        f.close();
+        reader.cancel().catch(() => {});
+        break;
+      }
       const now = performance.now();
       stat[side].got++;
       // ≤25 fps (40 ms) and ≤480 px for one person; with more on video each gets ≤320 px at ≤15 fps,
