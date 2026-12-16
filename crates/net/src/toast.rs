@@ -172,8 +172,14 @@ fn register_aumid() {
         }
     };
     set("DisplayName", crate::APP_NAME);
-    if let Some(icon) = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("lumen.png"))).filter(|p| p.exists()) {
-        set("IconUri", &icon.to_string_lossy());
+    // Windows reads the icon from a file: the logo ships inside the exe and is written out once.
+    const LOGO: &[u8] = include_bytes!("../../../assets/brand/logo.png");
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Lumen")) {
+        let icon = dir.join("taqueria.png");
+        let fresh = std::fs::metadata(&icon).is_ok_and(|m| m.len() == LOGO.len() as u64);
+        if fresh || (std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&icon, LOGO).is_ok()) {
+            set("IconUri", &icon.to_string_lossy());
+        }
     }
 }
 

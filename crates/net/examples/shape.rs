@@ -56,6 +56,51 @@ fn main() {
             Ok(Value::Null)
         }
         // Your own Reposts tab: the raw shape, and what the parser makes of it.
+        // Replies in recent chats: which keys replied_to_message has (keys only, no values).
+        "reply-keys" => {
+            let inbox = c.inbox().map_err(|e| e.to_string());
+            for t in inbox.iter().flat_map(|p| p.items.iter()).take(15) {
+                let v = match c.call(net::api::THREAD_MESSAGES, &serde_json::json!({ "id": t.id, "first": 20, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 })) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        println!("chat fetch failed: {e}");
+                        continue;
+                    }
+                };
+                fn keys(v: &Value, out: &mut std::collections::BTreeMap<String, std::collections::BTreeSet<&'static str>>) {
+                    match v {
+                        Value::Object(m) => {
+                            for (k, x) in m {
+                                if k.contains("repl") {
+                                    out.entry(k.clone()).or_default().insert(match x { Value::Null => "null", Value::Object(_) => "object", Value::String(_) => "string", Value::Array(_) => "array", _ => "other" });
+                                }
+                                keys(x, out);
+                            }
+                        }
+                        Value::Array(a) => a.iter().for_each(|x| keys(x, out)),
+                        _ => {}
+                    }
+                }
+                let mut found = Default::default();
+                keys(&v, &mut found);
+                println!("{found:?}");
+                let txt = v.to_string();
+                println!("chat: {} bytes, mentions replied_to_message: {}", txt.len(), txt.matches("replied_to_message").count());
+                fn walk(v: &Value) -> Option<Value> {
+                    match v {
+                        Value::Object(m) => m.get("replied_to_message").filter(|r| r.is_object()).cloned().or_else(|| m.values().find_map(walk)),
+                        Value::Array(a) => a.iter().find_map(walk),
+                        _ => None,
+                    }
+                }
+                if let Some(r) = walk(&v) {
+                    print_shape(&r, 0, 2);
+                    return;
+                }
+            }
+            println!("no replies found");
+            return;
+        }
         // The reposts answer's structure only (keys, no values), to find its paging cursor.
         "reposts-shape" => {
             match c.reposts_raw(&me, None) {

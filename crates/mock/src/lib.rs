@@ -100,6 +100,8 @@ pub struct Message {
     pub nickname: Option<String>,
     /// Quoted message this replies to: (whose, text); whose is "you" for yours.
     pub reply: Option<(String, String)>,
+    /// The quoted message's id, when Instagram says which one it is.
+    pub reply_id: Option<u64>,
 }
 
 #[derive(Clone, Debug)]

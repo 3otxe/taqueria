@@ -1083,6 +1083,7 @@ impl MessagesView {
             reactors: Vec::new(),
             nickname: None,
             reply: self.reply_msg.as_ref().map(|r| (if r.from_me { "you".into() } else { r.nickname.clone().unwrap_or_default() }, match &r.body { MessageBody::Text(t) => t.clone(), _ => "Attachment".into() })),
+            reply_id: self.reply_msg.as_ref().map(|r| r.id),
         });
         let mut fly = Animated::new(1.0, Spring::MORPH);
         fly.animate_to(0.0);
@@ -1677,15 +1678,17 @@ impl MessagesView {
     }
 
     /// Click on a reply's quote: scroll to the message it answers and outline it for a moment.
-    /// Instagram gives the quoted text, not the message id, so the nearest earlier match is it.
+    /// By the quoted message's id when Instagram gives it (photos, reels…), else the nearest
+    /// earlier message with the quoted text.
     fn jump_to_quoted(&mut self, from: usize, mine_quoted: bool, quoted: String, cx: &mut Context<Self>) {
         let Some(p) = self.pane.as_mut() else { return };
-        let target = p.messages[..from.min(p.messages.len())]
+        let by_id = p.messages.get(from).and_then(|m| m.reply_id).filter(|id| p.messages.iter().any(|m| m.id == *id));
+        let target = by_id.or_else(|| p.messages[..from.min(p.messages.len())]
             .iter()
             .rev()
             .find(|m| matches!(&m.body, MessageBody::Text(t) if *t == quoted) && m.from_me == mine_quoted)
             .or_else(|| p.messages[..from.min(p.messages.len())].iter().rev().find(|m| matches!(&m.body, MessageBody::Text(t) if *t == quoted)))
-            .map(|m| m.id);
+            .map(|m| m.id));
         let Some(id) = target else {
             return crate::shell::toast(cx, "That message is further back", "Scroll up to load older messages.", 2);
         };
@@ -4586,7 +4589,7 @@ mod tests {
     use super::*;
 
     fn msg(id: u64, mine: bool, text: &str) -> Message {
-        Message { id, thread: 1, from_me: mine, sender: if mine { 0 } else { 1 }, sent_at: 0, body: MessageBody::Text(text.into()), reactions: vec![], reactors: vec![], nickname: None, reply: None }
+        Message { id, thread: 1, from_me: mine, sender: if mine { 0 } else { 1 }, sent_at: 0, body: MessageBody::Text(text.into()), reactions: vec![], reactors: vec![], nickname: None, reply: None, reply_id: None }
     }
 
     #[test]

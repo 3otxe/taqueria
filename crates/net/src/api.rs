@@ -255,6 +255,8 @@ pub struct DirectMessage {
     pub sender_name: String,
     /// The message this one replies to: (its sender's messaging id, nickname, text).
     pub reply: Option<(String, String, String)>,
+    /// That message's id (`replied_to_message_id`).
+    pub reply_id: Option<String>,
     /// "Reacted ❤ to your message" log entries; Instagram doesn't show them as bubbles.
     pub log: bool,
     /// A call-log row (`IG_VIDEO_CALL_XMAT`): Instagram's own wording, e.g. "Audio call ended".
@@ -1919,6 +1921,7 @@ fn direct_message(n: &Value) -> Option<DirectMessage> {
             let text = r["text_body"].as_str().or(r["content"]["text_body"].as_str()).filter(|t| !t.is_empty()).unwrap_or("Attachment");
             (s(&r["sender_fbid"]), s(&r["sender"]["name"]), text.to_owned())
         }),
+        reply_id: n["replied_to_message_id"].as_str().filter(|i| !i.is_empty()).map(str::to_owned),
         log: c["is_reaction_action_log"].as_bool().unwrap_or(false) || s(&n["content_type"]).ends_with("_LOG_XMAT"),
         call: (s(&n["content_type"]) == "IG_VIDEO_CALL_XMAT").then(|| c["text_fragments"].as_array().into_iter().flatten().filter_map(|f| f["plaintext"].as_str()).collect::<String>()),
         // Every other admin line (not reactions, not calls) is a chat event, already worded by Instagram.
