@@ -252,11 +252,16 @@ impl Pane {
 }
 
 /// A group's name, else its members' names ("Ana, Bo and 2 others"), else the other person's name.
+/// Someone's nickname in this chat, if one is set.
+fn nickname_of(t: &Thread, u: u64) -> Option<&str> {
+    t.nicknames.iter().find(|(who, _)| *who == u).map(|(_, n)| n.as_str())
+}
+
 fn thread_name(cx: &gpui_kit::App, t: &Thread) -> String {
     if let Some(title) = &t.title {
         return title.clone();
     }
-    let names: Vec<String> = t.members.iter().map(|&u| user(cx, u).name.clone().to_string()).collect();
+    let names: Vec<String> = t.members.iter().map(|&u| nickname_of(t, u).map(str::to_owned).unwrap_or_else(|| user(cx, u).name.to_string())).collect();
     match names.len() {
         0 => user(cx, t.user).name.to_string(),
         1 | 2 => names.join(" and "),
@@ -1288,7 +1293,7 @@ impl MessagesView {
     fn reply_to_note(&mut self, id: u64, text: String, _: &mut Window, cx: &mut Context<Self>) {
         let Some((user, ..)) = self.note_of(id) else { return };
         let thread = self.threads.iter().flatten().find(|t| t.id == id || (t.user == user && t.members.len() == 1 && t.title.is_none())).cloned().unwrap_or_else(|| Thread {
-            id: draft_id(user), user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None, read_at: None,
+            id: draft_id(user), user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None, read_at: None, nicknames: Vec::new(),
         });
         self.close_note(cx);
         let data = cx.global::<Data>().0.clone();
@@ -1761,7 +1766,8 @@ impl MessagesView {
                 let m = p.messages[ix].clone();
                 match k.key.as_str() {
                     "r" => {
-                        self.reply_to = Some(if m.from_me { "yourself".into() } else { crate::data::user(cx, m.sender).name.clone().into() });
+                        let name = nickname_of(&p.thread, m.sender).map(str::to_owned).unwrap_or_else(|| crate::data::user(cx, m.sender).name.to_string());
+                        self.reply_to = Some(if m.from_me { "yourself".into() } else { name.into() });
                         self.reply_msg = Some(m);
                         self.composer.update(cx, |c, cx| c.focus(window, cx));
                         cx.notify();
@@ -2554,7 +2560,7 @@ impl MessagesView {
                     None => {
                         let id = draft_id(user);
                         if !v.threads.iter().flatten().any(|t| t.id == id) {
-                            let draft = Thread { id, user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None, read_at: None };
+                            let draft = Thread { id, user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None, read_at: None, nicknames: Vec::new() };
                             let list = v.threads.get_or_insert_with(Vec::new);
                             list.insert(0, draft);
                             v.inbox.splice(0..0, 1);
@@ -2794,6 +2800,8 @@ impl MessagesView {
         let seen_at = p.thread.seen_at;
         // In groups each incoming message shows who sent it.
         let other = user(cx, if group && !mine { m.sender } else { p.thread.user }).clone();
+        // The chat's nickname for them beats Instagram's sender name and their username.
+        let sender_name = nickname_of(&p.thread, other.id).map(str::to_owned).or_else(|| m.nickname.clone()).unwrap_or_else(|| other.username.to_string());
 
         let (big, inner, outer) = (radius::BUBBLE, JOINED, radius::BUBBLE);
         // Corners facing the sender's side tighten inside a group.
@@ -3189,7 +3197,7 @@ impl MessagesView {
         });
 
         // React · Reply · More beside the bubble on hover.
-        let reply_name: SharedString = if mine { "yourself".into() } else { other.name.clone().into() };
+        let reply_name: SharedString = if mine { "yourself".into() } else { sender_name.clone().into() };
         let copy = match &m.body {
             MessageBody::Text(text) => Some(text.clone()),
             _ => None,
@@ -3321,7 +3329,7 @@ impl MessagesView {
                     .when(mine, |d| d.items_end()).when(!mine, |d| d.items_start())
                     .max_w(relative(0.7))
                     .when(group && !mine && first && m.reply.is_none(), |d| {
-                        let label = div().pl(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(m.nickname.clone().unwrap_or_else(|| other.username.to_string()));
+                        let label = div().pl(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(sender_name.clone());
                         d.child(crate::widgets::hover_card(ElementId::NamedInteger("msg-name-card".into(), m.id), other.id, crate::widgets::profile_link(ElementId::NamedInteger("msg-name".into(), m.id), other.id, label)))
                     })
                     // A reply to a story / repost / note: Instagram's line, then the thumbnail with the bar.
@@ -3336,7 +3344,7 @@ impl MessagesView {
                     })
                     // Instagram's reply: "X replied to Y" over a dimmed quote with a bar on the sender's side.
                     .when_some(m.reply.clone(), |d, (whose, quoted)| {
-                        let who = if mine { "You".to_string() } else { m.nickname.clone().unwrap_or_else(|| other.username.to_string()) };
+                        let who = if mine { "You".to_string() } else { sender_name.clone() };
                         let mine_quoted = whose == "you";
                         let whose = if whose.is_empty() { "a message".to_string() } else { whose };
                         let jump = quoted.clone();
@@ -4147,7 +4155,7 @@ fn story_face(id: (&'static str, u64), user: u64, side: f32, bg: gpui_kit::Hsla,
                 cx.stop_propagation();
                 let p = e.position();
                 let origin = gpui_kit::Bounds::new(gpui_kit::point(p.x - px(side / 2.), p.y - px(side / 2.)), gpui_kit::size(px(side), px(side)));
-                crate::shell::open_story(cx, crate::feed::OpenStory { stories: tray.clone(), index: ix, origin, origins: vec![] });
+                crate::shell::open_story(cx, crate::feed::OpenStory { segment: 0, stories: tray.clone(), index: ix, origin, origins: vec![] });
             })
             .child(ui::story_ring_on(face, inner, seen, bg, cx)),
     )
@@ -4606,7 +4614,7 @@ mod tests {
 
     #[test]
     fn only_newly_arrived_incoming_messages_notify() {
-        let t = |id: u64, last_at: i64, unread: bool, preview: &str| Thread { id, user: 0, members: vec![0], title: None, last_from_me: preview.starts_with("You: "), seen_at: None, preview: preview.into(), last_at, unread, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None, read_at: None };
+        let t = |id: u64, last_at: i64, unread: bool, preview: &str| Thread { id, user: 0, members: vec![0], title: None, last_from_me: preview.starts_with("You: "), seen_at: None, preview: preview.into(), last_at, unread, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None, read_at: None, nicknames: Vec::new() };
         let old = vec![t(1, 10, true, "hey"), t(2, 10, false, "ok"), t(3, 10, false, "x")];
         let new = vec![t(1, 10, true, "hey"), t(2, 20, true, "new!"), t(3, 20, false, "You: mine"), t(4, 5, true, "first")];
         let ids: Vec<u64> = new_incoming(&old, &new).iter().map(|t| t.id).collect();

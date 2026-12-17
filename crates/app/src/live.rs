@@ -183,6 +183,7 @@ impl InstagramDataSource {
         };
         reg.threads.insert(id, ids);
         let last_from_me = t.last_message.as_ref().is_some_and(|m| m.sender_fbid == t.viewer_fbid);
+        let nicknames = members.iter().zip(&t.nicknames).filter(|(_, n)| !n.is_empty()).map(|(u, n)| (*u, n.clone())).chain((!t.viewer_nickname.is_empty()).then(|| (0, t.viewer_nickname.clone()))).collect();
         Thread {
             id,
             user: other,
@@ -222,6 +223,7 @@ impl InstagramDataSource {
             pinned: t.pinned,
             read_at: (t.viewer_read_ms > 0).then(|| t.viewer_read_ms / 1000),
             icon: (t.is_group && !t.image_url.is_empty()).then(|| crate::images::url_seed(&t.image_url)),
+            nicknames,
         }
     }
 
@@ -495,6 +497,7 @@ impl DataSource for InstagramDataSource {
                 thumb: a.thumbnail_url.as_deref().map(url_seed),
                 following: a.following,
                 post: a.media_id.clone(),
+                story: a.story.clone(),
             })
             .collect()
     }
@@ -1003,6 +1006,19 @@ impl DataSource for InstagramDataSource {
             Vec::new()
         });
         posts.iter().filter_map(|p| Some(crate::data::ArchivedStory { id: p.id.clone(), image: image_seed(p.image.as_ref()?), at: p.taken_at, video: p.video_url.clone() })).collect()
+    }
+
+    fn story_frames(&self, reel: &str) -> Option<(u64, Vec<crate::data::ArchivedStory>)> {
+        let posts = self.client.story_reel(reel).map_err(|e| eprintln!("[live] story frames: {e}")).ok().filter(|p| !p.is_empty())?;
+        // Archive days are always yours, and their frames don't name an owner.
+        let owner = match &posts[0] {
+            _ if reel.starts_with("archiveDay:") => 0,
+            // No owner on the frames: a live reel's id is its owner's id.
+            p if p.username.is_empty() => self.reg.lock().unwrap().pks.iter().find(|(_, pk)| pk.as_str() == reel).map_or(0, |(u, _)| *u),
+            p => self.reg.lock().unwrap().user_pk(&p.username, "", &p.avatar_url, &p.user_id),
+        };
+        let frames = posts.iter().filter_map(|p| Some(crate::data::ArchivedStory { id: p.id.clone(), image: image_seed(p.image.as_ref()?), at: p.taken_at, video: p.video_url.clone() })).collect();
+        Some((owner, frames))
     }
 
     fn create_highlight(&self, title: &str, media_ids: &[String]) -> Result<(), String> {

@@ -562,7 +562,7 @@ fn open_highlight(owner: u64, key: String, origin: Bounds<gpui_kit::Pixels>, cx:
         let _ = cx.update(|cx| {
             let (segments, videos) = frames.into_iter().unzip();
             let story = mock::Story { user: owner, seen: true, segments, videos, liked: Vec::new() };
-            crate::shell::open_story(cx, crate::feed::OpenStory { stories: Arc::new(vec![story]), index: 0, origin, origins: vec![] });
+            crate::shell::open_story(cx, crate::feed::OpenStory { segment: 0, stories: Arc::new(vec![story]), index: 0, origin, origins: vec![] });
         });
     })
     .detach();
@@ -642,7 +642,7 @@ impl RenderOnce for Profile {
                 .on_click(move |e, _, cx| {
                     let pos = e.position();
                     let origin = avatar_rect.get().unwrap_or_else(|| Bounds::new(point(pos.x - px(75.), pos.y - px(75.)), size(px(150.), px(150.))));
-                    crate::shell::open_story(cx, crate::feed::OpenStory { stories: Arc::new(vec![st.clone()]), index: 0, origin, origins: vec![] });
+                    crate::shell::open_story(cx, crate::feed::OpenStory { segment: 0, stories: Arc::new(vec![st.clone()]), index: 0, origin, origins: vec![] });
                 })
                 .child(story_ring(user_avatar(&u, 150., window, cx), 150., seen_story, cx))
                 .child(avatar_tracker)

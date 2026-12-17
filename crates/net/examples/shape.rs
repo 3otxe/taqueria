@@ -233,6 +233,53 @@ fn main() {
             }
             return;
         }
+        // Where chats keep nicknames, and what the nickname's eimu_id matches (values masked).
+        "nicknames" => {
+            let mask = |v: &Value| v.to_string().chars().map(|ch| if ch.is_ascii_alphanumeric() { 'x' } else { ch }).collect::<String>();
+            if let Ok(v) = c.inbox_raw() {
+                let s = v.to_string();
+                println!("inbox mentions nicknames: {}", s.contains("\"nicknames\""));
+                fn find<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+                    match v {
+                        Value::Object(o) => {
+                            for (k, x) in o {
+                                if k == key { out.push(x) } else { find(x, key, out) }
+                            }
+                        }
+                        Value::Array(a) => a.iter().for_each(|x| find(x, key, out)),
+                        _ => {}
+                    }
+                }
+                let mut hits = Vec::new();
+                find(&v, "nicknames", &mut hits);
+                for h in hits.iter().filter(|h| h.as_array().is_some_and(|a| !a.is_empty())).take(3) {
+                    println!("nicknames {}", mask(h).chars().take(200).collect::<String>());
+                }
+                // A thread object's keys, to see participants and their ids.
+                let mut threads = Vec::new();
+                find(&v, "thread_key", &mut threads);
+                let mut users = Vec::new();
+                find(&v, "users", &mut users);
+                if let Some(u) = users.iter().find_map(|u| u.as_array().and_then(|a| a.first())) {
+                    println!("user keys {:?}", u.as_object().map(|o| o.keys().collect::<Vec<_>>()));
+                }
+                let mut eimu = Vec::new();
+                find(&v, "eimu_id", &mut eimu);
+                println!("eimu_id occurrences {}", eimu.len());
+                let mut iid = Vec::new();
+                find(&v, "interop_messaging_user_fbid", &mut iid);
+                println!("interop_messaging_user_fbid occurrences {}", iid.len());
+                if let (Some(n), true) = (hits.iter().find_map(|h| h.as_array().and_then(|a| a.first())), true) {
+                    let e = n["eimu_id"].to_string();
+                    for key in ["interop_messaging_user_fbid", "id", "pk", "fbid", "igid", "user_id"] {
+                        let mut f = Vec::new();
+                        find(&v, key, &mut f);
+                        println!("eimu matches {key}: {}", f.iter().filter(|x| x.to_string() == e).count());
+                    }
+                }
+            }
+            return;
+        }
         "archive-shape" => {
             match c.story_archive_raw(None) {
                 Ok(v) => {

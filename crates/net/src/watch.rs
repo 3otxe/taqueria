@@ -305,7 +305,7 @@ mod tests {
     }
 
     fn thread_(n: usize) -> InboxThread {
-        InboxThread { id: "t".into(), thread_key: "k".into(), title: String::new(), usernames: vec![], avatar_urls: vec![], user_ids: vec![], last_activity_ms: n as i64, unread: false, muted: false, viewer_fbid: String::new(), last_message: None, reaction_preview: None, is_group: false, pinned: false, viewer_read_ms: 0, seen_by_others_ms: 0, image_url: String::new() }
+        InboxThread { id: "t".into(), thread_key: "k".into(), title: String::new(), usernames: vec![], avatar_urls: vec![], user_ids: vec![], last_activity_ms: n as i64, unread: false, muted: false, viewer_fbid: String::new(), last_message: None, reaction_preview: None, is_group: false, pinned: false, viewer_read_ms: 0, seen_by_others_ms: 0, image_url: String::new() , nicknames: vec![], viewer_nickname: String::new()}
     }
 
     fn page(n: usize) -> Page<InboxThread> {

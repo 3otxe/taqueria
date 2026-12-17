@@ -404,8 +404,29 @@ fn follow_button(id: ElementId, user: u64, loaded: bool, back: bool, cx: &mut gp
         .into_any_element()
 }
 
-/// Open what a notification is about: its post when it names one, else the person's profile.
-pub fn open_activity(user: u64, post: Option<String>, cx: &mut gpui_kit::App) {
+/// Open what a notification is about: a story in the story viewer on its frame, a post in the post
+/// view, else the person's profile.
+pub fn open_activity(user: u64, post: Option<String>, story: Option<(String, String)>, cx: &mut gpui_kit::App) {
+    if let Some((reel, frame)) = story {
+        let data = cx.global::<crate::data::Data>().0.clone();
+        cx.spawn(async move |cx| {
+            let found = cx.background_spawn(async move { data.story_frames(&reel) }).await;
+            cx.update(|cx| match found {
+                Some((owner, frames)) => {
+                    crate::data::refresh_users(cx);
+                    let segment = frames.iter().position(|f| f.id == frame).unwrap_or(0);
+                    let story = mock::Story { user: owner, seen: true, segments: frames.iter().map(|f| f.image).collect(), videos: frames.iter().map(|f| f.video.clone()).collect(), liked: Vec::new() };
+                    // No avatar to fly out of: grow from the middle of the window.
+                    let origin = gpui_kit::Bounds::new(gpui_kit::point(gpui_kit::px(600.), gpui_kit::px(400.)), gpui_kit::size(gpui_kit::px(80.), gpui_kit::px(80.)));
+                    crate::shell::open_story(cx, crate::feed::OpenStory { segment, stories: std::sync::Arc::new(vec![story]), index: 0, origin, origins: vec![] });
+                }
+                // Expired and not archived: the person is the next best thing.
+                None => crate::shell::open_profile(cx, user),
+            });
+        })
+        .detach();
+        return;
+    }
     let Some(media) = post else { return crate::shell::open_profile(cx, user) };
     let data = cx.global::<crate::data::Data>().0.clone();
     cx.spawn(async move |cx| {
@@ -422,8 +443,8 @@ pub fn open_activity(user: u64, post: Option<String>, cx: &mut gpui_kit::App) {
     .detach();
 }
 
-/// A notification row: the whole row opens its post, or the person's profile.
-fn notif_row(id: ElementId, user: u64, post: Option<String>) -> Pressable {
+/// A notification row: the whole row opens its story or post, or the person's profile.
+fn notif_row(id: ElementId, user: u64, post: Option<String>, story: Option<(String, String)>) -> Pressable {
     Pressable::new(id)
         .radius(px(0.))
         .px(px(24.))
@@ -432,7 +453,7 @@ fn notif_row(id: ElementId, user: u64, post: Option<String>) -> Pressable {
         .flex_row()
         .items_center()
         .gap(px(12.))
-        .on_click(move |_, _, cx| open_activity(user, post.clone(), cx))
+        .on_click(move |_, _, cx| open_activity(user, post.clone(), story.clone(), cx))
 }
 
 /// Your real notifications, loaded once per app run when the panel first opens. It never marks
@@ -521,7 +542,7 @@ fn live_notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::
             (None, None) => None,
         };
         col = col.child(
-            notif_row(ElementId::NamedInteger("live-notif".into(), i as u64), a.user, a.post.clone())
+            notif_row(ElementId::NamedInteger("live-notif".into(), i as u64), a.user, a.post.clone(), a.story.clone())
                 .child(crate::widgets::profile_link(ElementId::NamedInteger("live-notif-avatar".into(), i as u64), a.user, user_avatar(&u, 44., window, cx)))
                 .child(div().flex_1().min_w_0().type_style(Type::Body).text_color(t.text).child(emoji_text(text).bold_prefix(bold)))
                 .children(trailing),

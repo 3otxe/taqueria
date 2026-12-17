@@ -98,7 +98,7 @@ impl Archive {
                 let s = &self.stories[i];
                 let story = mock::Story { user: 0, seen: true, segments: vec![s.image], videos: vec![s.video.clone()], liked: Vec::new() };
                 let origin = gpui_kit::Bounds::new(gpui_kit::point(at.x - px(TILE_W / 2.), at.y - px(TILE_H / 2.)), gpui_kit::size(px(TILE_W), px(TILE_H)));
-                crate::shell::open_story(cx, crate::feed::OpenStory { stories: Arc::new(vec![story]), index: 0, origin, origins: vec![] });
+                crate::shell::open_story(cx, crate::feed::OpenStory { segment: 0, stories: Arc::new(vec![story]), index: 0, origin, origins: vec![] });
             }
         }
         cx.notify();

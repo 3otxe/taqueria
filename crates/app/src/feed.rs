@@ -55,6 +55,8 @@ pub struct OpenStory {
     pub origin: Bounds<Pixels>,
     /// Avatar rects index-aligned with `stories` (empty: the viewer guesses).
     pub origins: Vec<Bounds<Pixels>>,
+    /// Frame of `stories[index]` to start on (a notification about one frame).
+    pub segment: usize,
 }
 
 /// Gap kept above a post that J/K scrolled into place.
@@ -710,7 +712,7 @@ impl FeedView {
         let origins = self.tray_avatars.borrow().clone();
         let origins = if origins.len() == self.stories.len() { origins } else { Vec::new() };
         let origin = origins.get(index).copied().unwrap_or(origin);
-        cx.emit(OpenStory { stories: self.stories.clone(), index, origin, origins });
+        cx.emit(OpenStory { segment: 0, stories: self.stories.clone(), index, origin, origins });
     }
 }
 

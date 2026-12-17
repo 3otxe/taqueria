@@ -218,6 +218,10 @@ pub trait DataSource: Send + Sync + 'static {
     fn archive_day(&self, _day: &str) -> Vec<ArchivedStory> {
         Vec::new()
     }
+    /// A story reel (a user id or `archiveDay:…`): whose it is and its frames.
+    fn story_frames(&self, _reel: &str) -> Option<(u64, Vec<ArchivedStory>)> {
+        None
+    }
     /// New highlight from archived stories (media ids; the first is the cover).
     fn create_highlight(&self, _title: &str, _media_ids: &[String]) -> Result<(), String> {
         Ok(())
@@ -606,6 +610,8 @@ pub struct ActivityItem {
     pub following: Option<bool>,
     /// The post it's about (Instagram media id), so a click can open it.
     pub post: Option<String>,
+    /// A story notification: its reel and the frame (media id) to start on.
+    pub story: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug)]

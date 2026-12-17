@@ -223,6 +223,9 @@ pub struct InboxThread {
     pub seen_by_others_ms: i64,
     /// A group's custom photo, if it has one.
     pub image_url: String,
+    /// Chat nicknames per entry of `usernames` ("" = none), and yours.
+    pub nicknames: Vec<String>,
+    pub viewer_nickname: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -370,6 +373,8 @@ pub struct Activity {
     pub following: Option<bool>,
     /// The post (or story frame) it's about, as `{pk}_{owner}`.
     pub media_id: Option<String>,
+    /// A story notification's reel (`archiveDay:…` or a user id) and the frame in it.
+    pub story: Option<(String, String)>,
     /// In Instagram's "new" section (unseen).
     pub is_new: bool,
 }
@@ -1614,6 +1619,13 @@ pub fn parse_highlights(v: &Value) -> Vec<Highlight> {
         .collect()
 }
 
+/// `story_fullscreen?reel_id=archiveDay%3A1&feeditem_id=2_3&…` → (reel id, frame id).
+fn story_destination(dest: &str) -> Option<(String, String)> {
+    let query = dest.strip_prefix("story_fullscreen?")?;
+    let param = |k: &str| query.split('&').find_map(|p| p.strip_prefix(k)?.strip_prefix('=')).map(|v| v.replace("%3A", ":").replace("%3a", ":"));
+    Some((param("reel_id").filter(|r| !r.is_empty())?, param("feeditem_id").unwrap_or_default()))
+}
+
 pub fn parse_activity(v: &Value) -> Vec<Activity> {
     let inbox = &v["data"]["xdt_activity_inbox"];
     let rows = |key: &str, is_new: bool| -> Vec<Activity> {
@@ -1636,6 +1648,7 @@ pub fn parse_activity(v: &Value) -> Vec<Activity> {
                     thumbnail_url: media["image"].as_str().or_else(|| media["image"]["url"].as_str()).map(str::to_owned),
                     following: a["inline_follow"].is_object().then(|| user["friendship_status"]["following"].as_bool().unwrap_or(false)),
                     media_id: media["id"].as_str().filter(|i| !i.is_empty()).map(str::to_owned),
+                    story: story_destination(a["destination"].as_str().unwrap_or("")),
                     is_new,
                 }
             })
@@ -1744,6 +1757,8 @@ pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
             // someone else newer than your own read watermark. No receipt of yours = treat as read.
             let my_wm = receipts.iter().find(|r| s(&r["participant_fbid"]) == me).and_then(|r| num(&r["watermark_timestamp_ms"]));
             let unseen = matches!((&last_message, my_wm), (Some(m), Some(wm)) if m.sender_fbid != me && m.timestamp_ms > wm);
+            // Nicknames name people by messaging id (`eimu_id`), the users' `interop_messaging_user_fbid`.
+            let nickname_of = |fbid: &str| t["nicknames"].as_array().into_iter().flatten().find(|n| s(&n["eimu_id"]) == fbid).map(|n| s(&n["nickname"])).unwrap_or_default();
             Some(InboxThread {
                 id: n["id"].as_str()?.to_owned(),
                 thread_key: s(&t["thread_key"]),
@@ -1760,6 +1775,8 @@ pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
                 is_group,
                 pinned: t["is_pin"].as_bool().unwrap_or(false),
                 image_url: ["thread_image", "image", "group_image", "thread_picture"].iter().find_map(|k| first_url(&t[*k])).unwrap_or_default(),
+                nicknames: t["users"].as_array().into_iter().flatten().map(|u| nickname_of(&s(&u["interop_messaging_user_fbid"]))).collect(),
+                viewer_nickname: nickname_of(&me),
                 viewer_read_ms: my_wm.unwrap_or(0),
                 seen_by_others_ms: {
                     receipts
@@ -2089,6 +2106,8 @@ mod tests {
         let rows = parse_activity(&v);
         assert_eq!((rows[0].media_id.as_deref(), rows[0].thumbnail_url.as_deref()), (Some("11_22"), Some("https://t")));
         assert_eq!((rows[1].media_id.as_deref(), rows[1].thumbnail_url.as_deref()), (Some("33_44"), Some("https://u")));
+        assert_eq!(story_destination("story_fullscreen?reel_id=archiveDay%3A17&feeditem_id=5_6&x=True"), Some(("archiveDay:17".into(), "5_6".into())));
+        assert_eq!(story_destination("comments_v2?media_id=1"), None);
     }
 
     #[test]
@@ -2115,7 +2134,7 @@ mod tests {
             "edges":[{"node":{"id":"fb1","as_ig_direct_thread":{"thread_key":"k1","thread_title":"T","users":[{"username":"a"}],"last_activity_timestamp_ms":"1700","marked_as_unread":true,"is_muted":false,"viewer":{"interop_messaging_user_fbid":"v9"}}}}],
             "page_info":{"has_next_page":false,"end_cursor":"z"}}}}});
         let p = parse_inbox(&inbox);
-        assert_eq!(p.items[0], InboxThread { id: "fb1".into(), thread_key: "k1".into(), title: "T".into(), usernames: vec!["a".into()], avatar_urls: vec![String::new()], user_ids: vec![String::new()], last_activity_ms: 1700, unread: true, muted: false, viewer_fbid: "v9".into(), last_message: None, reaction_preview: None, is_group: false, pinned: false, viewer_read_ms: 0, seen_by_others_ms: 0, image_url: String::new() });
+        assert_eq!(p.items[0], InboxThread { id: "fb1".into(), thread_key: "k1".into(), title: "T".into(), usernames: vec!["a".into()], avatar_urls: vec![String::new()], user_ids: vec![String::new()], last_activity_ms: 1700, unread: true, muted: false, viewer_fbid: "v9".into(), last_message: None, reaction_preview: None, is_group: false, pinned: false, viewer_read_ms: 0, seen_by_others_ms: 0, image_url: String::new(), nicknames: vec![String::new()], viewer_nickname: String::new() });
         // `has_next_page: false` isn't trusted (older chats load anyway): the cursor is kept.
         assert_eq!(p.next_cursor.as_deref(), Some("z"));
         let msgs = json!({"data":{"x":{"slide_messages":{"edges":[{"node":{"message_id":"m1","sender_fbid":"s","text_body":"yo","timestamp_ms":"9"}}]}}}});

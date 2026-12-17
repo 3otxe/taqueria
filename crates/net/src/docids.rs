@@ -44,6 +44,7 @@ pub const OPERATIONS: &[&str] = &[
     "PolarisProfilePageContentQuery",
     "PolarisProfilePostsQuery",
     "PolarisProfileRepostsTabContentQuery",
+    "PolarisProfileRepostsTabContentRefetchQuery",
     "PolarisProfileStoryHighlightsTrayContentQuery",
     "PolarisProfileTaggedTabContentQuery",
     "PolarisSavedCollectionPickerQuery",

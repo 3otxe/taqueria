@@ -53,6 +53,8 @@ pub struct Thread {
     pub note: Option<String>,
     /// A group's custom photo (image seed), if it has one.
     pub icon: Option<u64>,
+    /// Chat nicknames: (person, nickname); person 0 is you.
+    pub nicknames: Vec<(u64, String)>,
     /// A music note's 30 s preview.
     pub note_audio: Option<String>,
     /// Pinned to the top of the chat list.

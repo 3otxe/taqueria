@@ -732,7 +732,7 @@ impl AppView {
             }
         });
         // Tag → what that notification opens (its person and post).
-        let targets: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, (u64, Option<String>)>>> = Default::default();
+        let targets: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, (u64, Option<String>, Option<(String, String)>)>>> = Default::default();
         let open_targets = targets.clone();
         self._activity_clicks = Some(cx.spawn(async move |_, cx| {
             loop {
@@ -748,9 +748,9 @@ impl AppView {
                 .await;
                 cx.update(|cx| {
                     for tag in tags {
-                        let Some((user, post)) = open_targets.borrow().get(&tag).cloned() else { continue };
+                        let Some((user, post, story)) = open_targets.borrow().get(&tag).cloned() else { continue };
                         bring_to_front(cx);
-                        crate::panels::open_activity(user, post, cx);
+                        crate::panels::open_activity(user, post, story, cx);
                     }
                 });
             }
@@ -774,7 +774,7 @@ impl AppView {
                                     let name = crate::data::user(cx, a.user).username.to_string();
                                     let line = if a.text.starts_with(&name) { a.text.clone() } else { format!("{name} {}", a.text) };
                                     let tag = format!("activity-{}-{}", a.user, a.at);
-                                    targets.borrow_mut().insert(tag.clone(), (a.user, a.post.clone()));
+                                    targets.borrow_mut().insert(tag.clone(), (a.user, a.post.clone(), a.story.clone()));
                                     toasts.show_plain(&tag, "Instagram", &line);
                                 }
                             }

@@ -173,12 +173,13 @@ impl StoryViewer {
             }
             cx.notify();
         });
+        let segment = ev.segment.min(ev.stories.get(ev.index).map_or(0, |s| s.segments.len().saturating_sub(1)));
         Self {
             liked: ev.stories.iter().map(|s| (0..s.segments.len()).map(|i| s.liked.get(i).copied().unwrap_or(false)).collect()).collect(),
             rail: Animated::new(ev.index as f32, RAIL),
             stories: ev.stories,
             index: ev.index,
-            segment: 0,
+            segment,
             progress: 0.0,
             video_tried: None,
             close_at: None,
