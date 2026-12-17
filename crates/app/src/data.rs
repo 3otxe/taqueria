@@ -604,6 +604,8 @@ pub struct ActivityItem {
     pub thumb: Option<u64>,
     /// Follow notifications: whether you follow them back.
     pub following: Option<bool>,
+    /// The post it's about (Instagram media id), so a click can open it.
+    pub post: Option<String>,
 }
 
 #[derive(Clone, Debug)]

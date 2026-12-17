@@ -368,6 +368,8 @@ pub struct Activity {
     pub thumbnail_url: Option<String>,
     /// For follow notifications: whether you follow them back.
     pub following: Option<bool>,
+    /// The post (or story frame) it's about, as `{pk}_{owner}`.
+    pub media_id: Option<String>,
     /// In Instagram's "new" section (unseen).
     pub is_new: bool,
 }
@@ -1622,6 +1624,8 @@ pub fn parse_activity(v: &Value) -> Vec<Activity> {
             .map(|n| {
                 let a = &n["args"];
                 let user = &a["users"][0];
+                // `media` is one object today; older answers had a list.
+                let media = if a["media"].is_array() { &a["media"][0] } else { &a["media"] };
                 Activity {
                     id: s(&n["pk"]),
                     username: a["profile_name"].as_str().map(str::to_owned).unwrap_or_else(|| s(&user["username"])),
@@ -1629,8 +1633,9 @@ pub fn parse_activity(v: &Value) -> Vec<Activity> {
                     avatar_url: a["profile_image"].as_str().map(str::to_owned).unwrap_or_else(|| s(&user["profile_pic_url"])),
                     text: s(&a["text"]),
                     timestamp: a["timestamp"].as_f64().map(|t| t as i64).unwrap_or(0),
-                    thumbnail_url: a["media"].get(0).and_then(|m| m["image"].as_str()).map(str::to_owned),
+                    thumbnail_url: media["image"].as_str().or_else(|| media["image"]["url"].as_str()).map(str::to_owned),
                     following: a["inline_follow"].is_object().then(|| user["friendship_status"]["following"].as_bool().unwrap_or(false)),
+                    media_id: media["id"].as_str().filter(|i| !i.is_empty()).map(str::to_owned),
                     is_new,
                 }
             })
@@ -2074,6 +2079,16 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].username.as_str(), c[0].likes, c[0].replies, c[0].created_at), ("ravi", 2, 1, 1700));
         assert!(parse_comments(&json!({"data":{}})).is_empty());
+    }
+
+    #[test]
+    fn activity_media_is_an_object() {
+        let v = json!({"data":{"xdt_activity_inbox":{"new_stories":[
+            {"pk":"n1","args":{"text":"x liked your comment","timestamp":5,"users":[{"pk":"1","username":"x"}],"media":{"id":"11_22","image":{"url":"https://t"}}}},
+            {"pk":"n2","args":{"text":"y","timestamp":6,"users":[],"media":[{"id":"33_44","image":"https://u"}]}}]}}});
+        let rows = parse_activity(&v);
+        assert_eq!((rows[0].media_id.as_deref(), rows[0].thumbnail_url.as_deref()), (Some("11_22"), Some("https://t")));
+        assert_eq!((rows[1].media_id.as_deref(), rows[1].thumbnail_url.as_deref()), (Some("33_44"), Some("https://u")));
     }
 
     #[test]

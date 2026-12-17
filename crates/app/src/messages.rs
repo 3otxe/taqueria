@@ -936,7 +936,8 @@ impl MessagesView {
                 eprintln!("[dm] new message shown {:?}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 100_000).unwrap_or(0));
                 let name = thread_name(cx, t);
                 if self.focused {
-                    crate::shell::toast(cx, name, t.preview.clone(), 2);
+                    let id = t.id;
+                    crate::shell::toast_open(cx, name, t.preview.clone(), 2, move |cx| crate::shell::open_thread(cx, id));
                 } else {
                     net::taskbar::flash();
                     // Game mode: the badge and flash only, no pop-up over the game.

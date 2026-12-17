@@ -404,8 +404,26 @@ fn follow_button(id: ElementId, user: u64, loaded: bool, back: bool, cx: &mut gp
         .into_any_element()
 }
 
-/// A notification row: the whole row opens the person's profile (there's no post lookup by id).
-fn notif_row(id: ElementId, user: u64) -> Pressable {
+/// Open what a notification is about: its post when it names one, else the person's profile.
+pub fn open_activity(user: u64, post: Option<String>, cx: &mut gpui_kit::App) {
+    let Some(media) = post else { return crate::shell::open_profile(cx, user) };
+    let data = cx.global::<crate::data::Data>().0.clone();
+    cx.spawn(async move |cx| {
+        let found = cx.background_spawn(async move { data.media_post(&media) }).await;
+        cx.update(|cx| match found {
+            Some(p) => {
+                crate::data::refresh_users(cx);
+                crate::shell::open_post(cx, p);
+            }
+            // Deleted, or private now: the person is the next best thing.
+            None => crate::shell::open_profile(cx, user),
+        });
+    })
+    .detach();
+}
+
+/// A notification row: the whole row opens its post, or the person's profile.
+fn notif_row(id: ElementId, user: u64, post: Option<String>) -> Pressable {
     Pressable::new(id)
         .radius(px(0.))
         .px(px(24.))
@@ -414,7 +432,7 @@ fn notif_row(id: ElementId, user: u64) -> Pressable {
         .flex_row()
         .items_center()
         .gap(px(12.))
-        .on_click(move |_, _, cx| crate::shell::open_profile(cx, user))
+        .on_click(move |_, _, cx| open_activity(user, post.clone(), cx))
 }
 
 /// Your real notifications, loaded once per app run when the panel first opens. It never marks
@@ -503,7 +521,7 @@ fn live_notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::
             (None, None) => None,
         };
         col = col.child(
-            notif_row(ElementId::NamedInteger("live-notif".into(), i as u64), a.user)
+            notif_row(ElementId::NamedInteger("live-notif".into(), i as u64), a.user, a.post.clone())
                 .child(crate::widgets::profile_link(ElementId::NamedInteger("live-notif-avatar".into(), i as u64), a.user, user_avatar(&u, 44., window, cx)))
                 .child(div().flex_1().min_w_0().type_style(Type::Body).text_color(t.text).child(emoji_text(text).bold_prefix(bold)))
                 .children(trailing),

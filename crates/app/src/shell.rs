@@ -205,8 +205,9 @@ pub fn open_thread(cx: &mut gpui_kit::App, thread: u64) {
     }); });
 }
 
-/// Restore and focus Lumen's window (from a Windows notification click).
+/// Restore and focus Lumen's window (from a Windows notification click), out of the tray too.
 pub fn bring_to_front(cx: &mut gpui_kit::App) {
+    net::tray::show_main_window();
     let Some(window) = cx.try_global::<Navigator>().map(|n| n.window) else { return };
     cx.defer(move |cx| {
         let _ = window.update(cx, |_, window, _| window.activate_window());
@@ -245,6 +246,16 @@ pub fn move_cache(pick: bool, cx: &mut gpui_kit::App) {
         });
     })
     .detach();
+}
+
+/// A toast that runs `f` when clicked (a new message opens its chat).
+pub fn toast_open(cx: &mut gpui_kit::App, title: impl Into<SharedString>, body: impl Into<SharedString>, kind: usize, f: impl Fn(&mut gpui_kit::App) + 'static) {
+    let Some(app) = cx.try_global::<Navigator>().map(|n| n.app.clone()) else { return };
+    let (title, body) = (title.into(), body.into());
+    let f: std::rc::Rc<dyn Fn(&mut gpui_kit::App)> = std::rc::Rc::new(f);
+    cx.defer(move |cx| {
+        let _ = app.update(cx, |a, cx| a.toasts.update(cx, |t, cx| t.push_open(title, body, kind, f, cx)));
+    });
 }
 
 /// A toast with a button (e.g. "Retry") that runs `f`.
@@ -396,6 +407,7 @@ pub struct AppView {
     pub(crate) onboard: Option<u8>,
     /// Likes / follows / comments: polled in the background, Windows notifications when away.
     _activity: Option<gpui_kit::Task<()>>,
+    _activity_clicks: Option<gpui_kit::Task<()>>,
     /// Network / session state as the last requests saw it, polled once a second.
     health: net::health::Health,
     /// Last non-online state: the banner keeps its words while it slides away.
@@ -405,8 +417,8 @@ pub struct AppView {
     _health: Option<gpui_kit::Task<()>>,
     /// Why the open collection came back empty.
     collection_err: Option<String>,
-    /// A downloaded, verified update: its version and installer. Shown as a title-bar pill.
-    update_ready: Option<(String, std::path::PathBuf)>,
+    /// A downloaded, verified update: its version, installer and what changed. Shown as a title-bar pill.
+    update_ready: Option<(String, std::path::PathBuf, Vec<String>)>,
     /// The "update ready" popup is up; Later hides it and leaves the title-bar pill.
     update_prompt: bool,
     /// Settings is waiting for the push-to-talk key.
@@ -487,6 +499,7 @@ impl AppView {
             fwd: Vec::new(),
             navigating: false,
             _activity: None,
+            _activity_clicks: None,
             health: net::health::Health::Online,
             banner_kind: net::health::Health::Offline,
             banner: Animated::fade(0.0, Spring::SMOOTH),
@@ -706,7 +719,42 @@ impl AppView {
     /// notification.
     fn start_activity_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = window.window_handle();
-        let toasts = net::toast::Toasts::start(|_| {});
+        // Clicks arrive on a Windows thread as the toast's tag; hand them to the app here.
+        let clicked: std::sync::Arc<std::sync::Mutex<(Vec<String>, Option<std::task::Waker>)>> = Default::default();
+        let inbox = clicked.clone();
+        let toasts = net::toast::Toasts::start(move |a| {
+            if let net::toast::Action::Open { tag } = a {
+                let mut c = inbox.lock().unwrap();
+                c.0.push(tag);
+                if let Some(w) = c.1.take() {
+                    w.wake();
+                }
+            }
+        });
+        // Tag → what that notification opens (its person and post).
+        let targets: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, (u64, Option<String>)>>> = Default::default();
+        let open_targets = targets.clone();
+        self._activity_clicks = Some(cx.spawn(async move |_, cx| {
+            loop {
+                let tags = std::future::poll_fn(|w| {
+                    let mut c = clicked.lock().unwrap();
+                    if c.0.is_empty() {
+                        c.1 = Some(w.waker().clone());
+                        std::task::Poll::Pending
+                    } else {
+                        std::task::Poll::Ready(std::mem::take(&mut c.0))
+                    }
+                })
+                .await;
+                cx.update(|cx| {
+                    for tag in tags {
+                        let Some((user, post)) = open_targets.borrow().get(&tag).cloned() else { continue };
+                        bring_to_front(cx);
+                        crate::panels::open_activity(user, post, cx);
+                    }
+                });
+            }
+        }));
         let data = cx.global::<crate::data::Data>().0.clone();
         self._activity = Some(cx.spawn(async move |this, cx| {
             let mut seen: Option<std::collections::HashSet<(u64, String, i64)>> = None;
@@ -725,7 +773,9 @@ impl AppView {
                                 for a in fresh.iter().take(3) {
                                     let name = crate::data::user(cx, a.user).username.to_string();
                                     let line = if a.text.starts_with(&name) { a.text.clone() } else { format!("{name} {}", a.text) };
-                                    toasts.show_plain("activity", "Instagram", &line);
+                                    let tag = format!("activity-{}-{}", a.user, a.at);
+                                    targets.borrow_mut().insert(tag.clone(), (a.user, a.post.clone()));
+                                    toasts.show_plain(&tag, "Instagram", &line);
                                 }
                             }
                         });
@@ -750,7 +800,7 @@ impl AppView {
             cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
             loop {
                 let got = cx
-                    .background_spawn(async { net::update::check().and_then(|r| r.map(|r| net::update::download(&r).map(|p| (r.version.clone(), p))).transpose()) })
+                    .background_spawn(async { net::update::check().and_then(|r| r.map(|r| net::update::download(&r).map(|p| (r.version.clone(), p, r.notes.clone()))).transpose()) })
                     .await;
                 match got {
                     Ok(Some(ready)) => {
@@ -1283,7 +1333,7 @@ impl AppView {
     /// Keyboard shortcuts dialog: the bindings registered in main.rs.
     /// "Update ready" popup: shown once the new version is downloaded and verified.
     fn update_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (version, setup) = self.update_ready.clone().filter(|_| self.update_prompt)?;
+        let (version, setup, notes) = self.update_ready.clone().filter(|_| self.update_prompt)?;
         let t = theme(cx).clone();
         let p = crate::widgets::enter("update-dialog", Spring::SMOOTH, window, cx);
         let button = |id: &'static str, label: &'static str, fill: gpui_kit::Hsla, text: gpui_kit::Hsla| {
@@ -1318,7 +1368,28 @@ impl AppView {
                         .gap(px(8.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(div().type_style(Type::Headline).text_color(t.text).child(format!("taqueria {version} is ready")))
-                        .child(div().type_style(Type::Body).text_color(t.text_secondary).child("It's downloaded and verified. Restart to install it; your sign-ins and settings stay."))
+                        .when(!notes.is_empty(), |d| {
+                            d.child(div().mt(px(4.)).type_style(Type::CalloutStrong).text_color(t.text).child("What's new")).child(
+                                div()
+                                    .id("update-notes")
+                                    .max_h(px(220.))
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .children(notes.iter().map(|line| {
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(8.))
+                                            .type_style(Type::Body)
+                                            .text_color(t.text)
+                                            .child(div().text_color(t.accent).child("•"))
+                                            .child(div().flex_1().min_w_0().child(line.clone()))
+                                    })),
+                            )
+                        })
+                        .child(div().mt(px(4.)).type_style(Type::Body).text_color(t.text_secondary).child("It's downloaded and verified. Restart to install it; your sign-ins and settings stay."))
                         .child(
                             div()
                                 .mt(px(12.))
@@ -1668,7 +1739,7 @@ impl AppView {
                         d.child(div().ml_3().type_style(Type::Caption).text_color(t.warning).child("0.2× motion"))
                     }),
             )
-            .when_some(self.update_ready.clone(), |d, (version, setup)| {
+            .when_some(self.update_ready.clone(), |d, (version, _, _)| {
                 let p = crate::widgets::enter("update-pill", Spring::SMOOTH, window, cx);
                 d.child(
                     Pressable::new("update-pill")
@@ -1680,8 +1751,12 @@ impl AppView {
                         .opacity(p.clamp(0., 1.))
                         .flex()
                         .items_center()
-                        .child(div().type_style(Type::Caption).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent_fill).child(format!("Update to {version} · Restart")))
-                        .on_click(move |_, _, cx| restart_to_update(&setup, cx)),
+                        .child(div().type_style(Type::Caption).font_weight(FontWeight::SEMIBOLD).text_color(t.on_accent_fill).child(format!("Update to {version}")))
+                        // Back to the popup: what changed, then Restart or Later again.
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_prompt = true;
+                            cx.notify();
+                        })),
                 )
             })
             .child(caption("min", "\u{E921}", "Minimize", WindowControlArea::Min, false))
@@ -2009,7 +2084,7 @@ impl AppView {
             })))
             .child(row("set-update", "Preview the update popup", "What shows when a new version is ready").on_click(cx.listener(|this, _, _, cx| {
                 // A dummy setup path: "Restart now" just fails with a toast here.
-                this.update_ready.get_or_insert_with(|| ("0.0.0".into(), std::path::PathBuf::from("preview")));
+                this.update_ready.get_or_insert_with(|| ("0.0.0".into(), std::path::PathBuf::from("preview"), vec!["clicking a notification opens the chat or post it's about".into(), "this list is what the release notes say".into()]));
                 this.update_prompt = true;
                 cx.notify();
             })))

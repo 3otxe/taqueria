@@ -494,6 +494,7 @@ impl DataSource for InstagramDataSource {
                 at: a.timestamp,
                 thumb: a.thumbnail_url.as_deref().map(url_seed),
                 following: a.following,
+                post: a.media_id.clone(),
             })
             .collect()
     }

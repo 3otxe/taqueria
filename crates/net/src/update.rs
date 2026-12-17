@@ -17,6 +17,8 @@ pub struct Release {
     pub version: String,
     pub url: String,
     pub sha256: String,
+    /// What changed: the release notes' lines, without the build footer.
+    pub notes: Vec<String>,
 }
 
 /// The release's version and its setup download. `None` without a setup or a published digest
@@ -26,7 +28,16 @@ pub fn parse_latest(v: &Value) -> Option<Release> {
     let asset = v["assets"].as_array()?.iter().find(|a| a["name"] == ASSET)?;
     let url = asset["browser_download_url"].as_str()?.to_owned();
     let sha256 = asset["digest"].as_str()?.strip_prefix("sha256:")?.to_ascii_lowercase();
-    Some(Release { version, url, sha256 })
+    Some(Release { version, url, sha256, notes: notes(v["body"].as_str().unwrap_or("")) })
+}
+
+/// The notes' own lines: the Actions footer (build log, sha256, verify command) is for GitHub only.
+fn notes(body: &str) -> Vec<String> {
+    body.lines()
+        .take_while(|l| !l.starts_with("built by github actions"))
+        .map(|l| l.trim().trim_start_matches(['-', '*']).trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect()
 }
 
 /// `remote` is a later version than `local` ("0.1.10" > "0.1.9").
@@ -76,7 +87,8 @@ mod tests {
         let v = serde_json::json!({"tag_name": "v0.1.2", "assets": [
             {"name": "other.zip", "browser_download_url": "https://github.com/x", "digest": "sha256:aa"},
             {"name": "taqueria-setup.exe", "browser_download_url": "https://github.com/3otxe/taqueria/releases/download/v0.1.2/taqueria-setup.exe", "digest": "sha256:AB12"}]});
-        assert_eq!(parse_latest(&v), Some(Release { version: "0.1.2".into(), url: "https://github.com/3otxe/taqueria/releases/download/v0.1.2/taqueria-setup.exe".into(), sha256: "ab12".into() }));
+        assert_eq!(parse_latest(&v), Some(Release { version: "0.1.2".into(), url: "https://github.com/3otxe/taqueria/releases/download/v0.1.2/taqueria-setup.exe".into(), sha256: "ab12".into(), notes: vec![] }));
+        assert_eq!(notes("- clicks work now\n\nreadme\n\n\nbuilt by github actions from abc\n\nsha256 `x`"), ["clicks work now", "readme"]);
         let no_digest = serde_json::json!({"tag_name": "v9", "assets": [{"name": "taqueria-setup.exe", "browser_download_url": "https://github.com/x"}]});
         assert_eq!(parse_latest(&no_digest), None, "nothing unverifiable");
     }

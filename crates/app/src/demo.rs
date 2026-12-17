@@ -233,8 +233,8 @@ impl DataSource for DemoSource {
 
     fn activity(&self) -> Vec<ActivityItem> {
         vec![
-            ActivityItem { user: 1, text: "mila.renz liked your photo.".into(), at: ago(600), thumb: Some(1000), following: None },
-            ActivityItem { user: 4, text: "theo.vance started following you.".into(), at: ago(3_600), thumb: None, following: Some(false) },
+            ActivityItem { user: 1, text: "mila.renz liked your photo.".into(), at: ago(600), thumb: Some(1000), following: None, post: None },
+            ActivityItem { user: 4, text: "theo.vance started following you.".into(), at: ago(3_600), thumb: None, following: Some(false), post: None },
         ]
     }
 

@@ -1142,6 +1142,8 @@ struct Toast {
     kind: usize,
     /// A button on the toast ("Retry"): its label and what it does.
     action: Option<(SharedString, std::rc::Rc<dyn Fn(&mut gpui_kit::App)>)>,
+    /// Clicking the toast itself (a new message opens its chat).
+    open: Option<std::rc::Rc<dyn Fn(&mut gpui_kit::App)>>,
     y: Animated<f32>,
     x: Animated<f32>,
     appear: Animated<f32>,
@@ -1176,6 +1178,15 @@ impl Toasts {
 
     /// A toast with a button; it stays a little longer so there's time to press it.
     pub fn push_with(&mut self, title: SharedString, body: SharedString, kind: usize, action: Option<(SharedString, std::rc::Rc<dyn Fn(&mut gpui_kit::App)>)>, cx: &mut Context<Self>) {
+        self.push_full(title, body, kind, action, None, cx);
+    }
+
+    /// A toast that does `open` when clicked.
+    pub fn push_open(&mut self, title: SharedString, body: SharedString, kind: usize, open: std::rc::Rc<dyn Fn(&mut gpui_kit::App)>, cx: &mut Context<Self>) {
+        self.push_full(title, body, kind, None, Some(open), cx);
+    }
+
+    fn push_full(&mut self, title: SharedString, body: SharedString, kind: usize, action: Option<(SharedString, std::rc::Rc<dyn Fn(&mut gpui_kit::App)>)>, open: Option<std::rc::Rc<dyn Fn(&mut gpui_kit::App)>>, cx: &mut Context<Self>) {
         let id = self.next_id;
         let stay = if action.is_some() { 7000 } else { 4200 };
         self.next_id += 1;
@@ -1186,7 +1197,7 @@ impl Toasts {
             this.update(cx, |t, cx| t.dismiss(id, 0.0, cx)).ok();
         });
         // New toasts enter at the bottom (index 0) from slightly below.
-        self.items.insert(0, Toast { id, title, body, kind, action, y: Animated::new(TOAST_H * 0.5, Spring::SMOOTH), x: Animated::new(0.0, Spring::SMOOTH), appear, leaving: false, _timer: timer });
+        self.items.insert(0, Toast { id, title, body, kind, action, open, y: Animated::new(TOAST_H * 0.5, Spring::SMOOTH), x: Animated::new(0.0, Spring::SMOOTH), appear, leaving: false, _timer: timer });
         self.relayout();
         cx.notify();
     }
@@ -1272,7 +1283,10 @@ impl Render for Toasts {
                     .cursor_pointer()
                     .bg(gpui_kit::Hsla { a: th.overlay_hover.a * x_hover, ..th.overlay_hover })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| this.dismiss(id, 1200.0, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.dismiss(id, 1200.0, cx);
+                    }))
                     .child(icon("x", 14., th.text_secondary));
                 div()
                     .id(ElementId::NamedInteger("toast".into(), id))
@@ -1294,6 +1308,16 @@ impl Render for Toasts {
                         this.drag.begin(e.position);
                         this.dragging = Some(id);
                     }))
+                    .when_some(t.open.clone(), |d, f| {
+                        let swiped = t.x.value().abs() > 4.;
+                        d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            // A swipe ends in a click too; only a still press opens.
+                            if !swiped {
+                                f(cx);
+                                this.dismiss(id, 0.0, cx);
+                            }
+                        }))
+                    })
                     .child(icon(glyph, 18., color))
                     .child(
                         div()
@@ -1314,6 +1338,7 @@ impl Render for Toasts {
                                 .items_center()
                                 .child(div().type_style(Type::CalloutStrong).text_color(th.text).child(label))
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
                                     f(cx);
                                     this.dismiss(id, 1200.0, cx);
                                 })),

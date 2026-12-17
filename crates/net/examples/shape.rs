@@ -215,6 +215,24 @@ fn main() {
             }
             return;
         }
+        // What a notification about a post carries to find that post (keys only, no values).
+        "activity-media" => {
+            if let Ok(v) = c.activity_raw() {
+                for key in ["new_stories", "old_stories"] {
+                    for n in v["data"]["xdt_activity_inbox"][key].as_array().into_iter().flatten().filter(|n| !n["args"]["media"].is_null()).take(4) {
+                        let m = &n["args"]["media"][0];
+                        let keys: Vec<&String> = m.as_object().map(|o| o.keys().collect()).unwrap_or_default();
+                        let args: Vec<&String> = n["args"].as_object().map(|o| o.keys().collect()).unwrap_or_default();
+                        let _ = (keys, args);
+                        // Parameter names only, values masked to their shape.
+                        let dest = n["args"]["destination"].as_str().unwrap_or("").to_owned();
+                        let masked: String = dest.chars().map(|ch| if ch.is_ascii_digit() { '9' } else { ch }).collect();
+                        println!("media {} | destination {masked}", n["args"]["media"].to_string().chars().map(|ch| if ch.is_ascii_digit() { '9' } else { ch }).take(200).collect::<String>());
+                    }
+                }
+            }
+            return;
+        }
         "archive-shape" => {
             match c.story_archive_raw(None) {
                 Ok(v) => {
