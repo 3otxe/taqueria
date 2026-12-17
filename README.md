@@ -20,7 +20,7 @@
 
 if taqueria saves ur ram a star helps more ppl find it
 
-[download](https://github.com/3otxe/taqueria/releases/latest) · [preview](#preview) · [features](#features) · [getting started](#getting-started) · [how it works](#how-it-works) · [keys](#keys) · [disclaimer](#disclaimer)
+[website](https://taqueria.fly.dev) · [download](https://github.com/3otxe/taqueria/releases/latest) · [preview](#preview) · [features](#features) · [getting started](#getting-started) · [how it works](#how-it-works) · [keys](#keys) · [disclaimer](#disclaimer)
 
 <br/>
 
