@@ -35,6 +35,16 @@ fn main() {
             net.debug_open(url);
             print_events(&rx, Duration::from_secs(600));
         }
+        Some("dm") => {
+            // A chat whose newest message is yours, so opening it marks nothing as read. Then
+            // call_probe.js reports bubble layout (numbers only) and typing/presence socket words.
+            let c = Client::new(net.clone());
+            let Some(t) = c.inbox().ok().and_then(|p| p.items.into_iter().find(|t| !t.is_group && t.last_message.as_ref().is_some_and(|m| m.sender_fbid == t.viewer_fbid))) else {
+                return println!("no chat where your message is the newest");
+            };
+            net.debug_open(&format!("https://www.instagram.com/direct/t/{}/", t.thread_key));
+            print_events(&rx, Duration::from_secs(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(90)));
+        }
         Some("listen") => {
             println!("listening for call events for 10 min (call this account from another one)…");
             print_events(&rx, Duration::from_secs(600));

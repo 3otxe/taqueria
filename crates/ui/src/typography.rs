@@ -36,7 +36,8 @@ impl Type {
             Headline => (16., 22., FontWeight::SEMIBOLD),
             Body => (14., 20., FontWeight::NORMAL),
             BodyStrong => (14., 20., FontWeight::MEDIUM),
-            Message => (15., 21., FontWeight::NORMAL),
+            // Instagram's bubble text: 15 / 20.
+            Message => (15., 20., FontWeight::NORMAL),
             Callout => (13., 18., FontWeight::NORMAL),
             CalloutStrong => (13., 18., FontWeight::MEDIUM),
             Caption => (12., 16., FontWeight::MEDIUM),

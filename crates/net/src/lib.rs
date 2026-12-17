@@ -79,6 +79,11 @@ pub enum Event {
     Probe(String),
     /// Something happened in a call (see `CallEvent`).
     Call(CallEvent),
+    /// Someone started (`on`) or stopped typing. `thread` is the chat's `thread_id`, `sender` their user pk.
+    Typing { thread: String, sender: String, on: bool },
+    /// Activity status Instagram knows, per messaging id (`interop_messaging_user_fbid`):
+    /// (id, active now, last active unix s). Empty while your own activity status is off.
+    Presence(Vec<(String, bool, i64)>),
 }
 
 /// Calls run Instagram's own call page in a hidden webview.
@@ -153,6 +158,8 @@ pub(crate) enum Command {
     CallClose,
     /// Answer (`true`) or decline the ring dialog on the realtime page.
     CallAnswer(bool),
+    /// Tell a 1:1 chat (its thread fbid) you're typing or stopped.
+    Typing { thread: String, on: bool },
     Shutdown,
 }
 
@@ -232,6 +239,13 @@ impl Net {
     /// Join (`true`) or decline the incoming call.
     pub fn call_answer(&self, join: bool) {
         self.send(Command::CallAnswer(join));
+    }
+
+    /// Typing indicator for the chat whose fbid (`InboxThread::id`) is `thread_fbid`.
+    pub fn typing(&self, thread_fbid: &str, on: bool) {
+        if !thread_fbid.is_empty() && thread_fbid.bytes().all(|b| b.is_ascii_digit()) {
+            self.send(Command::Typing { thread: thread_fbid.to_owned(), on });
+        }
     }
 
     /// Development probe: show the webview window on `url`. Breaks API requests until restart.

@@ -322,6 +322,12 @@ fn handle(cmd: Command) -> bool {
             }
         }
         Command::CallClose => close_call(h),
+        Command::Typing { thread, on } => {
+            // Digits only (checked in `Net::typing`), so it can sit in the script as a string.
+            if let Some(c) = &h.realtime {
+                run_js(c, &format!("window.__lumenTyping&&window.__lumenTyping(\"{thread}\",{on})"));
+            }
+        }
         Command::CallAnswer(join) => {
             if let Some(c) = &h.realtime {
                 run_js(c, &format!("window.__lumenAnswer&&window.__lumenAnswer({join})"));
@@ -672,6 +678,19 @@ unsafe fn setup_realtime(c: &ICoreWebView2Controller, env: &ICoreWebView2Environ
                         Some("probe") => {
                             let text = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["text"].as_str().map(str::to_owned)).unwrap_or_default();
                             with_host(|h| (h.on_event)(Event::Probe(format!("[inbox] {text}"))));
+                        }
+                        Some("typing") => {
+                            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+                            let (thread, sender) = (v["thread"].as_str().unwrap_or_default(), v["sender"].as_str().unwrap_or_default());
+                            if !thread.is_empty() && !sender.is_empty() {
+                                let on = v["on"].as_bool().unwrap_or(false);
+                                with_host(|h| (h.on_event)(Event::Typing { thread: thread.to_owned(), sender: sender.to_owned(), on }));
+                            }
+                        }
+                        Some("presence") => {
+                            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+                            let people = v["people"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_str()?.to_owned(), p[1].as_bool().unwrap_or(false), p[2].as_i64().unwrap_or(0)))).collect();
+                            with_host(|h| (h.on_event)(Event::Presence(people)));
                         }
                         Some("rt-open") => {
                             eprintln!("[net] realtime socket open");

@@ -78,9 +78,73 @@
   }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["aria-label"] });
   setInterval(scan, 3000);
 
+  // DM thread layout: the computed style of text bubbles (numbers and keywords, never the text).
+  const bubbles = () => {
+    if (!location.pathname.startsWith("/direct/t/")) return;
+    const cs = (el, keys) => keys.map((k) => `${k}=${getComputedStyle(el)[k]}`).join(" ");
+    const texts = [...document.querySelectorAll('div[dir="auto"], span[dir="auto"]')].filter((el) => el.textContent.length > 25 && el.closest('[role="row"], [data-scope="messages_table"], main'));
+    texts.slice(-6).forEach((el, i) => {
+      let b = el;
+      while (b && b.parentElement && getComputedStyle(b).backgroundColor === "rgba(0, 0, 0, 0)") b = b.parentElement;
+      const row = el.closest('[role="row"]') || b.parentElement;
+      const lh = parseFloat(getComputedStyle(el).lineHeight) || 1;
+      once(`b:${i}:${Math.round(b.getBoundingClientRect().width)}`, `bubble ${i}: text ${el.textContent.length} chars, ${Math.round(el.getBoundingClientRect().height / lh)} lines, bubble w ${Math.round(b.getBoundingClientRect().width)} of row w ${Math.round(row.getBoundingClientRect().width)}, window ${innerWidth}`);
+      once(`bs:${i}`, `bubble ${i} style: ${cs(b, ["maxWidth", "paddingTop", "paddingLeft", "borderTopLeftRadius", "borderBottomRightRadius"])}`);
+      once(`ts:${i}`, `text ${i} style: ${cs(el, ["fontSize", "lineHeight", "fontWeight", "whiteSpace", "wordBreak", "overflowWrap", "textWrap", "maxWidth", "letterSpacing"])}`);
+      // Every ancestor that caps width, up to the row.
+      let a = el, caps = [];
+      while (a && a !== row) {
+        const m = getComputedStyle(a).maxWidth;
+        if (m !== "none") caps.push(`${a.tagName.toLowerCase()}:${m}`);
+        a = a.parentElement;
+      }
+      once(`c:${i}`, `bubble ${i} max-width chain: ${caps.join(" > ") || "none"}`);
+    });
+  };
+  setInterval(bubbles, 4000);
+
+  // Can taqueria use Instagram's own typing and presence clients on the inbox page? Ids only.
+  setTimeout(() => {
+    if (!location.pathname.startsWith("/direct/inbox")) return;
+    const req = window.require;
+    post(`require: ${typeof req}`);
+    for (const m of ["IGDTypingIndicatorTransformer", "IGDMAPISendTypingIndicator", "IGDDesktopPresenceUnifiedClientSingleton", "IGDTypingIndicatorTypes"]) {
+      try {
+        const x = req(m);
+        post(`${m}: ${Object.keys(x || {}).join(",")}`);
+      } catch (e) {
+        post(`${m}: not loaded (${e.message.slice(0, 60)})`);
+      }
+    }
+    try {
+      const T = req("IGDTypingIndicatorTransformer");
+      const orig = T.transformIGDTypingPayload;
+      T.transformIGDTypingPayload = (e) => {
+        const r = orig(e);
+        post(`typing event: status ${r && r.activityStatus} ttl ${r && r.ttl} thread ${r ? String(r.threadIgId).length : 0} digits`);
+        return r;
+      };
+      post("typing hook installed");
+    } catch (e) {
+      post(`typing hook failed: ${e.message.slice(0, 80)}`);
+    }
+    try {
+      const P = req("IGDDesktopPresenceUnifiedClientSingleton").IGDDesktopPresenceUnifiedClientSingleton;
+      const show = () => {
+        const m = P.getPresenceMap();
+        const v = [...m.values()];
+        post(`presence map ${m.size} entries, active ${v.filter((x) => x && x.presenceStatus === 2).length}, statuses ${[...new Set(v.map((x) => x && x.presenceStatus))].join("/")}, keys ${v[0] ? Object.keys(v[0]).join(",") : "-"}`);
+      };
+      show();
+      P.registerListener(show);
+    } catch (e) {
+      post(`presence failed: ${e.message.slice(0, 80)}`);
+    }
+  }, 9000);
+
   // Chat socket: only call-ish identifiers (topic and field names), never payload text.
   const WS = window.WebSocket;
-  const words = (s) => [...new Set(s.match(/[A-Za-z_/]*(?:rtc|call|ring|zenon|voip)[A-Za-z_]*/gi) || [])].slice(0, 12);
+  const words = (s) => [...new Set(s.match(/[A-Za-z_/]*(?:rtc|call|ring|zenon|voip|typing|presence|activ)[A-Za-z_]*/gi) || [])].slice(0, 12);
   const Hooked = function (url, protocols) {
     const ws = protocols === undefined ? new WS(url) : new WS(url, protocols);
     if (String(url).includes("edge-chat")) {

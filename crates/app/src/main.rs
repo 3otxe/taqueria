@@ -29,6 +29,7 @@ mod media_view;
 mod messages;
 mod onboarding;
 mod overlays;
+mod presence;
 mod profile;
 mod panels;
 mod post_view;
@@ -79,6 +80,9 @@ fn start_live() -> live::InstagramDataSource {
         }
         if let net::Event::Call(e) = event {
             return crate::call::push(e);
+        }
+        if matches!(event, net::Event::Typing { .. } | net::Event::Presence(_)) {
+            return crate::presence::push(event);
         }
         eprintln!("[net] {event:?}");
         if let net::Event::LoggedIn { .. } = event {
@@ -236,6 +240,7 @@ fn main() {
         media::init(cx);
         emoji_picker::init(cx);
         call::init(cx);
+        presence::init(cx);
         budget::start(cx);
         // gpui-base read Windows "Animation effects" into App::reduce_motion during init.
         motion::set_reduced_motion(cx.reduce_motion());

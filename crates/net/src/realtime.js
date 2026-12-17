@@ -1,6 +1,8 @@
 // Injected into the hidden realtime page (instagram.com/direct/inbox/). Instagram's own code opens
-// its own chat socket (wss://edge-chat.instagram.com/chat); this only notices traffic on it and tells
-// Lumen "something happened", throttled. It never reads, sends or changes what goes over the socket.
+// its own chat socket (wss://edge-chat.instagram.com/chat); this notices traffic on it and tells
+// Lumen "something happened", throttled. Typing and activity status come from Instagram's own
+// clients on this page, and your typing goes out through Instagram's own function. Nothing here
+// touches the socket itself.
 (() => {
   if (window.__lumenRt) return;
   window.__lumenRt = true;
@@ -104,6 +106,56 @@
     // The label sits on an <svg>; a bubbling click reaches Instagram's handler on its button.
     if (b) (b.closest('[role="button"],button') || b).dispatchEvent(new MouseEvent("click", { bubbles: true }));
   };
+  // Typing and activity status. Instagram's modules load after this script, so keep trying until
+  // each one is there; each hook installs once.
+  const req = (m) => window.require(m);
+  let typingHooked = false;
+  let presenceHooked = false;
+  const hookTyping = () => {
+    // Instagram parses every typing event here (`{activityStatus 1|0, senderIgId, threadIgId}`).
+    const T = req("IGDTypingIndicatorTransformer");
+    const parse = T.transformIGDTypingPayload;
+    T.transformIGDTypingPayload = (e) => {
+      const r = parse(e);
+      try {
+        if (r && r.threadIgId != null && r.senderIgId != null) post({ type: "typing", thread: String(r.threadIgId), sender: String(r.senderIgId), on: r.activityStatus === 1 });
+      } catch {}
+      return r;
+    };
+    typingHooked = true;
+  };
+  const hookPresence = () => {
+    const P = req("IGDDesktopPresenceUnifiedClientSingleton").IGDDesktopPresenceUnifiedClientSingleton;
+    let t = null;
+    // Status 2 is Instagram's PresenceStatus.Active. Batched: the map can change many times a second.
+    const send = () => {
+      clearTimeout(t);
+      t = setTimeout(() => {
+        const people = [...P.getPresenceMap()].map(([id, v]) => [String(id), !!v && v.presenceStatus === 2, Math.floor(Number(v && v.lastActiveTimeSeconds) || 0)]);
+        post({ type: "presence", people });
+      }, 500);
+    };
+    P.registerListener(send);
+    send();
+    presenceHooked = true;
+  };
+  const hooks = setInterval(() => {
+    if (typeof window.require !== "function") return;
+    try {
+      if (!typingHooked) hookTyping();
+    } catch {}
+    try {
+      if (!presenceHooked) hookPresence();
+    } catch {}
+    if (typingHooked && presenceHooked) clearInterval(hooks);
+  }, 2000);
+  // Instagram's composer calls this with the thread fbid; it only ever does it in 1:1 chats.
+  window.__lumenTyping = (thread, on) => {
+    try {
+      req("IGDMAPISendTypingIndicator")(thread, on);
+    } catch {}
+  };
+
   // Joining opens the call in a new tab: hand its URL to taqueria's hidden call webview instead.
   const nativeOpen = window.open;
   window.open = function (url, ...rest) {

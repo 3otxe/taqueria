@@ -41,6 +41,10 @@ struct Registry {
     pks: HashMap<u64, String>,
     /// Lumen post id → Instagram media pk, needed for comments and actions.
     media: HashMap<u64, String>,
+    /// A chat's `thread_id` (what typing events name) → Lumen thread id.
+    ig_threads: HashMap<String, u64>,
+    /// Messaging id (what activity status names) → Lumen user id.
+    fbids: HashMap<String, u64>,
     /// Lumen post id → shortcode, for the post's link.
     codes: HashMap<u64, String>,
     /// Lumen message id → attachment id (forwarding photos / videos).
@@ -182,6 +186,12 @@ impl InstagramDataSource {
             one_to_one: (!t.is_group && t.usernames.len() == 1).then_some(other),
         };
         reg.threads.insert(id, ids);
+        if !t.thread_id.is_empty() {
+            reg.ig_threads.insert(t.thread_id.clone(), id);
+        }
+        for (u, fbid) in members.iter().zip(&t.user_fbids).filter(|(_, f)| !f.is_empty()) {
+            reg.fbids.insert(fbid.clone(), *u);
+        }
         let last_from_me = t.last_message.as_ref().is_some_and(|m| m.sender_fbid == t.viewer_fbid);
         let nicknames = members.iter().zip(&t.nicknames).filter(|(_, n)| !n.is_empty()).map(|(u, n)| (*u, n.clone())).chain((!t.viewer_nickname.is_empty()).then(|| (0, t.viewer_nickname.clone()))).collect();
         Thread {
@@ -717,6 +727,25 @@ impl DataSource for InstagramDataSource {
         let (fbid, _) = self.thread_ids(thread.id).ok_or("chat not loaded from Instagram")?;
         self.client.net().call_start(&fbid, video);
         Ok(())
+    }
+
+    fn typing_match(&self, thread: &str, sender: &str) -> Option<(u64, u64)> {
+        let reg = self.reg.lock().unwrap();
+        let t = *reg.ig_threads.get(thread)?;
+        let u = reg.pks.iter().find(|(_, pk)| pk.as_str() == sender).map(|(u, _)| *u)?;
+        Some((t, u))
+    }
+
+    fn user_by_fbid(&self, fbid: &str) -> Option<u64> {
+        self.reg.lock().unwrap().fbids.get(fbid).copied()
+    }
+
+    fn send_typing(&self, thread: &Thread, on: bool) {
+        // Instagram's web composer only sends typing in 1:1 chats.
+        let ids = self.reg.lock().unwrap().threads.get(&thread.id).filter(|i| i.one_to_one.is_some()).map(|i| i.fbid.clone());
+        if let Some(fbid) = ids {
+            self.client.net().typing(&fbid, on);
+        }
     }
 
     fn call_cmd(&self, cmd: &str) {

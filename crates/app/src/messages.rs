@@ -78,7 +78,6 @@ struct Pane {
     scroll: Option<(Animated<f32>, f32)>,
     /// Message briefly outlined after jumping to it from a reply.
     flash: Option<u64>,
-    dots: [Animated<f32>; 3],
     /// Row hovered for the React · Reply · More actions, and their appearance.
     hovered: Option<usize>,
     bar: Animated<f32>,
@@ -125,7 +124,6 @@ impl Pane {
             typing_h: Animated::new(0.0, Spring::MORPH),
             scroll: None,
             flash: None,
-            dots: std::array::from_fn(|_| Animated::new(0.0, Spring::BOUNCY)),
             hovered: None,
             bar: Animated::fade(0.0, Spring::SNAPPY),
             picker: None,
@@ -252,6 +250,74 @@ impl Pane {
 }
 
 /// A group's name, else its members' names ("Ana, Bo and 2 others"), else the other person's name.
+/// Instagram's bubble cap (measured on instagram.com: `max-width: 564px`, 12 px side padding).
+const BUBBLE_MAX: f32 = 564.;
+const BUBBLE_PAD_X: f32 = 12.;
+
+/// (lines, widest line, last line) of `text` wrapped at `w` layout px, in layout px.
+fn wrapped(text: &str, w: f32, window: &Window) -> (usize, f32, f32) {
+    let z = ui::zoom::zoom();
+    let (size, _, weight) = Type::Message.metrics();
+    let font = gpui_kit::Font { weight, ..gpui_kit::font(ui::FONT) };
+    let run = gpui_kit::TextRun { len: text.len(), font, color: gpui_kit::black(), background_color: None, underline: None, strikethrough: None };
+    let Ok(lines) = window.text_system().shape_text(text.to_owned().into(), gpui_kit::px(size * z), &[run], Some(gpui_kit::px(w * z)), None) else { return (1, w, w) };
+    let (mut count, mut widest, mut last) = (0, 0f32, 0f32);
+    for l in &lines {
+        // A wrapped line starts at its boundary glyph; the last one ends at the text's width.
+        let starts: Vec<f32> = std::iter::once(0.).chain(l.wrap_boundaries.iter().filter_map(|b| Some(l.unwrapped_layout.runs.get(b.run_ix)?.glyphs.get(b.glyph_ix)?.position.x.as_f32()))).collect();
+        let end = l.unwrapped_layout.width.as_f32();
+        for (i, s) in starts.iter().enumerate() {
+            last = starts.get(i + 1).copied().unwrap_or(end) - s;
+            widest = widest.max(last);
+        }
+        count += starts.len();
+    }
+    (count, widest / z, last / z)
+}
+
+/// The width a message's text gets, at most `max` layout px. The bubble hugs its widest line
+/// instead of filling the column, and when a short last line would dangle (one or two words under
+/// a long line) the text is balanced: the narrowest width that keeps the same number of lines, so
+/// the lines come out even. Cached per text and width, since shaping is the expensive part.
+fn fit_width(text: &str, max: f32, window: &Window) -> f32 {
+    thread_local!(static FIT: std::cell::RefCell<HashMap<(u64, u32, u32), f32>> = Default::default());
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        (h.finish(), max.round() as u32, (ui::zoom::zoom() * 100.) as u32)
+    };
+    if let Some(w) = FIT.with(|f| f.borrow().get(&key).copied()) {
+        return w;
+    }
+    let (n, widest, last) = wrapped(text, max, window);
+    let w = if (2..=4).contains(&n) && last < widest * 0.3 {
+        let (mut lo, mut hi) = (max * 0.4, max);
+        for _ in 0..7 {
+            let mid = (lo + hi) / 2.;
+            if wrapped(text, mid, window).0 == n { hi = mid } else { lo = mid }
+        }
+        wrapped(text, hi, window).1
+    } else {
+        widest
+    };
+    // +1: the text element must wrap at the same places it was measured at.
+    let w = (w.ceil() + 1.).min(max);
+    FIT.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.len() > 4096 {
+            f.clear();
+        }
+        f.insert(key, w);
+    });
+    w
+}
+
+/// Minutes since the other person in a 1:1 was active (0 = now): Instagram's live activity status.
+fn active_of(cx: &gpui_kit::App, t: &Thread) -> Option<i64> {
+    (t.members.len() <= 1).then(|| crate::presence::active_ago(cx, t.user)).flatten().or(t.active_ago)
+}
+
 /// Someone's nickname in this chat, if one is set.
 fn nickname_of(t: &Thread, u: u64) -> Option<&str> {
     t.nicknames.iter().find(|(who, _)| *who == u).map(|(_, n)| n.as_str())
@@ -577,6 +643,10 @@ impl MessagesView {
             InputEvent::Change => {
                 let has = !input.read(cx).value().trim().is_empty();
                 this.set_has_text(has, cx);
+                // Only your keystrokes say "typing", not a draft or a cleared box after sending.
+                if let Some(p) = this.pane.as_ref().filter(|_| gpui_kit::Focusable::focus_handle(input.read(cx), cx).is_focused(window)) {
+                    crate::presence::typed(cx, &p.thread.clone(), !has);
+                }
             }
             InputEvent::PressEnter { shift: false, .. } => this.send_message(window, cx),
             _ => {}
@@ -752,6 +822,7 @@ impl MessagesView {
     }
 
     pub fn open_thread(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        crate::presence::stop_typing(cx);
         if self.pane.as_ref().is_some_and(|p| p.thread.id == id) {
             return;
         }
@@ -1060,6 +1131,7 @@ impl MessagesView {
     }
 
     fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::presence::stop_typing(cx);
         let text = self.composer.read(cx).value().trim().to_string();
         if !self.attachments.is_empty() {
             self.send_attachments(cx);
@@ -2587,13 +2659,14 @@ impl MessagesView {
             return div().into_any_element();
         };
         let open = self.pane.as_ref().filter(|p| p.thread.id == thread.id);
-        let (selected, typing) = (open.is_some(), open.is_some_and(|p| p.typing));
+        let (selected, typing) = (open.is_some(), crate::presence::typing_in(cx, thread.id).is_some());
         let u = user(cx, thread.user).clone();
         let face = if thread.members.len() <= 1 { story_face(("inbox-story", thread.id), thread.user, 56., t.surface1, |s, cx| user_avatar(&u, s, window, cx).into_any_element(), cx) } else { group_face(&thread, 56., t.surface1, window, cx) };
-        let avatar = presence(face, 56., thread.active_ago == Some(0), t.surface1, &t);
+        let active = active_of(cx, &thread);
+        let avatar = presence(face, 56., active == Some(0), t.surface1, &t);
         let id = thread.id;
         // Instagram's snippet priority; the "· 19m" stamp only follows real message snippets.
-        let (snippet, stamp) = match thread.active_ago {
+        let (snippet, stamp) = match active {
             _ if typing => ("Typing...".to_string(), false),
             Some(a) if !thread.unread => (active_label(a), false),
             _ if thread.unread_count > 1 => (format!("{} new messages", thread.unread_count), true),
@@ -2754,8 +2827,13 @@ impl MessagesView {
         let t = theme(cx).clone();
         let p = self.pane.as_ref().expect("pane");
         let h = p.typing_h.value().max(0.0);
-        let other = user(cx, p.thread.user).clone();
-        let dots: Vec<f32> = p.dots.iter().map(|d| d.value()).collect();
+        let other = user(cx, crate::presence::typing_in(cx, p.thread.id).unwrap_or(p.thread.user)).clone();
+        // Instagram's wave: each dot lifts in turn, 1.2 s a cycle, 0.15 s apart.
+        let t0 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0., |d| d.as_secs_f32() % 1.2);
+        let dots: Vec<f32> = (0..3).map(|i| {
+            let ph = ((t0 - i as f32 * 0.15).rem_euclid(1.2)) / 0.6;
+            if ph < 1. { -3. * (ph * std::f32::consts::PI).sin() } else { 0. }
+        }).collect();
         div()
             .h(px(36. * h))
             .opacity(h.min(1.0))
@@ -2785,6 +2863,9 @@ impl MessagesView {
     #[allow(clippy::too_many_arguments)]
     fn render_message(&mut self, row_ix: usize, ix: usize, first: bool, last: bool, seen: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
+        // Widest a text bubble's text may be: Instagram's cap, or 70% of the chat pane.
+        let pane_w = ui::zoom::viewport(window).width - crate::shell::SIDEBAR_W - self.inbox_w - if self.details_shown(window) { 300. } else { 0. };
+        let text_max = (BUBBLE_MAX.min((pane_w - 32.) * 0.7) - 2. * BUBBLE_PAD_X).max(80.);
         let p = self.pane.as_mut().expect("pane");
         let m = p.messages[ix].clone();
         let mine = m.from_me;
@@ -2815,8 +2896,14 @@ impl MessagesView {
             MessageBody::Text(text) => match emoji_only(text) {
                 Some(chars) => big_emoji(&chars, cx),
                 None => div()
-                    .px(px(12.))
-                    .py(px(7.))
+                    // Capped at the column so long text wraps instead of running off the pane.
+                    .max_w_full()
+                    // Plain text gets a measured width (emoji and @mentions wrap word by word).
+                    .when(!crate::widgets::has_emoji(text) && ui::emoji_text::mention_spans(text).is_empty(), |d| {
+                        d.w(px(fit_width(text, text_max, window) + 2. * BUBBLE_PAD_X))
+                    })
+                    .px(px(BUBBLE_PAD_X))
+                    .py(px(8.))
                     .rounded_tl(tl)
                     .rounded_tr(tr)
                     .rounded_bl(bl)
@@ -3327,6 +3414,7 @@ impl MessagesView {
                     .flex()
                     .flex_col()
                     .when(mine, |d| d.items_end()).when(!mine, |d| d.items_start())
+                    .min_w_0()
                     .max_w(relative(0.7))
                     .when(group && !mine && first && m.reply.is_none(), |d| {
                         let label = div().pl(px(12.)).pb(px(2.)).type_style(Type::Caption).text_color(t.text_secondary).child(sender_name.clone());
@@ -3434,7 +3522,7 @@ impl MessagesView {
         let loading = p.loading;
         let list_state = p.list.clone();
         let group = is_group(&p.thread);
-        let active = p.thread.active_ago.filter(|_| !group);
+        let active = active_of(cx, &p.thread).filter(|_| !group);
         let subtitle = if group { format!("{} members", p.people().len() + 1) } else { active.map_or_else(|| u.username.to_string(), active_label) };
         let header = div()
             .min_h(px(44.))
@@ -4276,9 +4364,17 @@ impl Render for MessagesView {
         }
         if let Some(p) = self.pane.as_mut() {
             moving |= p.appear.tick() | p.bar.tick();
-            for d in &mut p.dots {
-                moving |= d.tick();
+            // Typing comes from Instagram (presence.rs); the row grows in and out with it.
+            let typing = crate::presence::typing_in(cx, p.thread.id).is_some();
+            if typing != p.typing {
+                p.typing = typing;
+                p.typing_h.animate_to(if typing { 1.0 } else { 0.0 });
+                if typing {
+                    p.rebuild_rows();
+                }
             }
+            // The dots wave is drawn from the clock, so keep frames coming while it shows.
+            moving |= p.typing;
             p.pops.retain(|_, a| {
                 let m = a.tick();
                 moving |= m;

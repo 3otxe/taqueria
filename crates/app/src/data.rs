@@ -214,6 +214,16 @@ pub trait DataSource: Send + Sync + 'static {
     fn archive_days(&self) -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
+    /// A typing event's chat and person (from Instagram's `thread_id` and user pk), if both are known.
+    fn typing_match(&self, _thread: &str, _sender: &str) -> Option<(u64, u64)> {
+        None
+    }
+    /// The person behind a messaging id (activity status).
+    fn user_by_fbid(&self, _fbid: &str) -> Option<u64> {
+        None
+    }
+    /// Tell a chat you're typing (`on`) or stopped. 1:1 chats only, like Instagram's web app.
+    fn send_typing(&self, _thread: &Thread, _on: bool) {}
     /// One archive day's stories.
     fn archive_day(&self, _day: &str) -> Vec<ArchivedStory> {
         Vec::new()
