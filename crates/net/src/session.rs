@@ -60,6 +60,11 @@ impl Tokens {
         .filter(|t| !t.fb_dtsg.is_empty() && !t.lsd.is_empty() && t.actor_id != "0")
     }
 
+    /// `WebBloksVersioningID`: web Bloks screens are refused (HTTP 500) without it as `__bkv`.
+    pub fn bloks_version(&self) -> Option<String> {
+        after(&self.page, r#""WebBloksVersioningID",[],{"versioningID":""#).filter(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
     /// `r("gkx")("<id>")`: a gate missing from the page is off.
     pub fn gate(&self, id: &str) -> bool {
         self.page.contains(&format!(r#""{id}":{{"result":true"#))

@@ -729,6 +729,14 @@ impl DataSource for InstagramDataSource {
         Ok(())
     }
 
+    fn my_comments(&self) -> Vec<(Post, String, String)> {
+        let rows = self.client.my_comments().unwrap_or_else(|e| {
+            eprintln!("[live] my comments: {e}");
+            Vec::new()
+        });
+        rows.iter().filter_map(|c| Some((self.post(&c.post)?, c.text.clone(), c.ago.clone()))).collect()
+    }
+
     fn typing_match(&self, thread: &str, sender: &str) -> Option<(u64, u64)> {
         let reg = self.reg.lock().unwrap();
         let t = *reg.ig_threads.get(thread)?;
@@ -927,6 +935,8 @@ impl DataSource for InstagramDataSource {
         let r = match key {
             CollectionKey::Hashtag(tag) => self.client.keyword_posts(&format!("#{tag}")),
             CollectionKey::Place { id, .. } => self.client.location_posts(id),
+            CollectionKey::Liked => self.client.liked(),
+            CollectionKey::Commented => return self.my_comments().into_iter().map(|(p, ..)| p).collect(),
         };
         self.posts_or_log("collection", r)
     }

@@ -371,6 +371,8 @@ pub struct AppView {
     profile_user: u64,
     /// What `Section::Collection` shows; posts `None` while loading.
     collection: Option<(crate::data::CollectionKey, Option<Vec<mock::Post>>)>,
+    /// Your comments page: (comment, "17h") per post in `collection`.
+    my_comments: Vec<(String, String)>,
     /// A post opened on its own (comments dialog), drawn over everything but the palette.
     post_view: Option<Entity<crate::post_view::PostView>>,
     /// Appearance progress of the current screen (0 → 1) for the switch crossfade.
@@ -512,6 +514,7 @@ impl AppView {
             _update: None,
             profile_user: 0,
             collection: None,
+            my_comments: Vec::new(),
             post_view: None,
             appear: Animated::fade(1.0, Spring::QUICK),
             panel: None,
@@ -574,13 +577,22 @@ impl AppView {
         let data = cx.global::<crate::data::Data>().0.clone();
         cx.spawn(async move |this, cx| {
             let k = key.clone();
-            let (posts, err) = cx.background_spawn(async move { net::health::track(|| data.collection(&k)) }).await;
+            // Comments carry their text; every other page is just posts.
+            let ((posts, texts), err) = cx
+                .background_spawn(async move {
+                    net::health::track(|| match k {
+                        crate::data::CollectionKey::Commented => data.my_comments().into_iter().map(|(p, text, ago)| (p, (text, ago))).unzip(),
+                        _ => (data.collection(&k), Vec::new()),
+                    })
+                })
+                .await;
             this.update(cx, |a, cx| {
                 crate::data::refresh_users(cx);
                 if let Some((shown, slot)) = a.collection.as_mut().filter(|(shown, _)| *shown == key) {
                     let _ = shown;
                     a.collection_err = err.filter(|_| posts.is_empty());
                     *slot = Some(posts);
+                    a.my_comments = texts;
                 }
                 cx.notify();
             })
@@ -688,11 +700,58 @@ impl AppView {
                 }
                 None => ui::empty_state("bookmark", "No posts here", "", None, cx),
             },
+            // Your comments: the post's thumbnail, what you wrote, whose post and when.
+            Some(p) if key == crate::data::CollectionKey::Commented => {
+                let list = std::sync::Arc::new(p.clone());
+                let rows = p.iter().zip(&self.my_comments).enumerate().map(|(i, (post, (text, ago)))| {
+                    let (list, author) = (list.clone(), crate::data::user(cx, post.user).username.to_string());
+                    let on = if author.is_empty() { format!("on a post · {ago}") } else { format!("on {author}'s post · {ago}") };
+                    Pressable::new(gpui_kit::ElementId::NamedInteger("my-comment".into(), i as u64))
+                        .radius(radius::MD)
+                        .px(px(12.))
+                        .py(px(10.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.))
+                        .on_click(move |_, _, cx| crate::shell::open_post_in(cx, list.clone(), i))
+                        .child(crate::widgets::photo(gpui_kit::ElementId::NamedInteger("my-comment-img".into(), i as u64), post.image_seed, 48., 48.).radius(radius::MD))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().type_style(Type::Body).text_color(t.text).child(ui::emoji_text(text.clone())))
+                                .child(div().type_style(Type::Callout).text_color(t.text_secondary).truncate().child(on)),
+                        )
+                });
+                crate::widgets::fade_in("collection-comments", div().flex().justify_center().child(div().w(px(grid_w)).flex().flex_col().children(rows.collect::<Vec<_>>())), window, cx)
+            }
             Some(p) => {
                 let grid = crate::profile::post_grid("collection", p, tile_w, tile_h, window, cx);
                 crate::widgets::fade_in("collection-grid", div().flex().justify_center().child(grid), window, cx)
             }
         };
+        // Your activity: Likes and Comments, like Instagram's own page.
+        let activity = matches!(key, crate::data::CollectionKey::Liked | crate::data::CollectionKey::Commented);
+        let tab = |label: &'static str, k: crate::data::CollectionKey| {
+            let on = key == k;
+            Pressable::new(SharedString::from(format!("activity-{label}")))
+                .radius(radius::FULL)
+                .fill(if on { t.text } else { t.surface3 })
+                .h(px(32.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .when(!on, |d| d.on_click(move |_, _, cx| open_collection(cx, k.clone())))
+                .child(div().type_style(Type::BodyStrong).text_color(if on { t.surface1 } else { t.text }).child(label))
+        };
+        let count = posts.as_ref().filter(|p| !p.is_empty()).map(|p| match key {
+            crate::data::CollectionKey::Liked => format!("{} posts you liked", p.len()),
+            crate::data::CollectionKey::Commented => format!("{} of your comments", p.len()),
+            _ => format!("Top {} posts", p.len()),
+        });
         div()
             .id("collection")
             .size_full()
@@ -709,7 +768,8 @@ impl AppView {
                     .flex_col()
                     .gap_1()
                     .child(div().type_style(Type::Title1).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(key.title()))
-                    .when_some(posts.as_ref().filter(|p| !p.is_empty()), |d, p| d.child(div().type_style(Type::Callout).text_color(t.text_secondary).child(format!("Top {} posts", p.len())))),
+                    .when(activity, |d| d.child(div().mt_3().mb_2().flex().flex_row().gap_2().child(tab("Likes", crate::data::CollectionKey::Liked)).child(tab("Comments", crate::data::CollectionKey::Commented))))
+                    .when_some(count, |d, c| d.child(div().type_style(Type::Callout).text_color(t.text_secondary).child(c))),
             )
             .child(body)
             .into_any_element()
@@ -1623,7 +1683,7 @@ impl AppView {
                             crate::profile::show_saved_tab(cx);
                             this.show_profile(0, window, cx);
                         }
-                        "Your activity" => this.set_panel(Some(Panel::Notifications), window, cx),
+                        "Your activity" => open_collection(cx, crate::data::CollectionKey::Liked),
                         "Replay onboarding" => {
                             crate::settings::set_onboard_step(Some(0));
                             this.onboard = Some(0);

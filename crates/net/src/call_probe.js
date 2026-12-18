@@ -78,6 +78,40 @@
   }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["aria-label"] });
   setInterval(scan, 3000);
 
+  // Which requests a page makes: path plus the GraphQL operation or Bloks app name, nothing else.
+  if (location.pathname.startsWith("/your_activity")) {
+    const name = (body) => {
+      const s = typeof body === "string" ? body : body instanceof URLSearchParams ? body.toString() : "";
+      const m = s.match(/fb_api_req_friendly_name=([^&]+)/) || s.match(/bk_client_context|app_id=([^&]+)/);
+      return m ? decodeURIComponent(m[1] || m[0]) : "";
+    };
+    const XO = XMLHttpRequest.prototype.open, XS = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__u = `${method} ${String(url).split("?")[0]}`;
+      return XO.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function (body) {
+      post(`xhr ${this.__u} ${name(body)}`);
+      return XS.apply(this, arguments);
+    };
+    const F = window.fetch;
+    window.fetch = function (input, init) {
+      const full = String(input && input.url ? input.url : input);
+      const u = full.split("?")[0];
+      post(`fetch ${u.replace(location.origin, "")} ${name(init && init.body)}`);
+      // Bloks: the app id and parameter names (values of params masked to their length).
+      if (u.includes("wbloks")) {
+        post(`wbloks query ${full.split("?")[1] || ""}`);
+        const b = init && init.body;
+        const s = typeof b === "string" ? b : b instanceof URLSearchParams ? b.toString() : b instanceof FormData ? [...b.keys()].join("&") : String(b);
+        post(`wbloks body keys ${s.split("&").map((kv) => kv.split("=")[0]).join(",")}`);
+        const params = new URLSearchParams(s).get("params");
+        if (params) post(`wbloks params ${params.replace(/[0-9]{6,}/g, "N").slice(0, 380)}`);
+      }
+      return F.apply(this, arguments);
+    };
+  }
+
   // DM thread layout: the computed style of text bubbles (numbers and keywords, never the text).
   const bubbles = () => {
     if (!location.pathname.startsWith("/direct/t/")) return;

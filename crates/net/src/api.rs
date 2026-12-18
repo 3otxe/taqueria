@@ -1012,9 +1012,16 @@ impl Client {
     /// GET like the web's `cometAsyncFetch`: session tokens ride in the query and the answer is
     /// `for (;;);`-guarded. Some endpoints answer the plain `apiGet` form with an empty body.
     fn comet_get(&self, path: &str) -> Result<Value, String> {
+        self.comet_post(path, &[])
+    }
+
+    /// `comet_get` with more form fields (a Bloks app's `params`).
+    fn comet_post(&self, path: &str, extra: &[(&str, &str)]) -> Result<Value, String> {
         let t = self.tokens()?;
         let jazoest = t.jazoest();
-        let q = form(&[("__a", "1"), ("__comet_req", "7"), ("__user", "0"), ("fb_dtsg", &t.fb_dtsg), ("jazoest", &jazoest), ("lsd", &t.lsd)]);
+        let mut fields = vec![("__a", "1"), ("__comet_req", "7"), ("__user", "0"), ("fb_dtsg", t.fb_dtsg.as_str()), ("jazoest", jazoest.as_str()), ("lsd", t.lsd.as_str())];
+        fields.extend_from_slice(extra);
+        let q = form(&fields);
         let r = recv(self.net.request(crate::Method::Post, path, Some(q), &[("x-ig-app-id", crate::IG_APP_ID), ("x-fb-lsd", t.lsd.as_str()), ("x-asbd-id", ASBD_ID), ("content-type", "application/x-www-form-urlencoded")]))?;
         if r.status != 200 {
             return Err(format!("{path}: HTTP {}", r.status));
@@ -1023,6 +1030,38 @@ impl Client {
             .map_err(|_| format!("{path}: non-JSON body starting {:?}", r.body.chars().take(40).collect::<String>()))?;
         // Comet wraps the answer in `payload`.
         Ok(if v["payload"].is_object() { v["payload"].clone() } else { v })
+    }
+
+    /// A "Your activity" web Bloks screen (`liked_media_screen`, `comments_screen`): its first page.
+    pub fn activity_screen_raw(&self, screen: &str) -> Result<Value, String> {
+        let bkv = self.tokens()?.bloks_version().ok_or("no Bloks version on the home page")?;
+        self.comet_post(&format!("/async/wbloks/fetch/?appid=com.instagram.privacy.activity_center.{screen}&type=app&__bkv={bkv}"), &[("params", "{}")])
+    }
+
+    /// Posts you liked, newest first: Instagram's "Your activity → Likes".
+    pub fn liked_raw(&self) -> Result<Value, String> {
+        self.activity_screen_raw("liked_media_screen")
+    }
+
+    /// Your liked posts, newest first (the first page Instagram's Likes screen shows), as thin posts:
+    /// id, shortcode and a 240 px thumbnail. Opening one loads the rest.
+    pub fn liked(&self) -> Result<Vec<Post>, String> {
+        let v = self.liked_raw()?;
+        let mut out = Vec::new();
+        strings(&v, &mut |s| out.extend(parse_liked_bloks(s)));
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|p: &Post| seen.insert(p.id.clone()));
+        Ok(out)
+    }
+
+    /// Your comments, newest first (the first page of Instagram's "Your activity → Comments").
+    pub fn my_comments(&self) -> Result<Vec<MyComment>, String> {
+        let v = self.activity_screen_raw("comments_screen")?;
+        let mut out = Vec::new();
+        strings(&v, &mut |s| out.extend(parse_comments_bloks(s)));
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|c: &MyComment| seen.insert((c.post.id.clone(), c.text.clone(), c.ago.clone())));
+        Ok(out)
     }
 
     /// Every archived story day's reel id (`archiveDay:…`), newest first, at most `limit`.
@@ -1363,6 +1402,140 @@ fn best_image(m: &Value) -> Option<Image> {
 
 fn video_url(m: &Value) -> Option<String> {
     m["video_versions"].get(0)?["url"].as_str().filter(|u| !u.is_empty()).map(str::to_owned)
+}
+
+/// Every string anywhere in `v`.
+fn strings(v: &Value, f: &mut impl FnMut(&str)) {
+    match v {
+        Value::String(s) => f(s),
+        Value::Array(a) => a.iter().for_each(|x| strings(x, f)),
+        Value::Object(o) => o.values().for_each(|x| strings(x, f)),
+        _ => {}
+    }
+}
+
+/// Name/value bindings in a web Bloks expression, in order:
+/// `(f4i, (dkc, "a", "b", "c"), (dkc, "x", (ety, 8), null))` → `[a=x, b=8, c=""]`. Only strings and
+/// `(ety, n)` numbers have values; anything else binds to "".
+fn bloks_bindings(s: &str) -> Vec<std::collections::HashMap<String, String>> {
+    // A quoted Bloks string at the start of `s`, unescaped, and the rest after it.
+    fn quoted(s: &str) -> Option<(String, &str)> {
+        let s = s.strip_prefix('"')?;
+        let (mut out, mut chars) = (String::new(), s.char_indices());
+        // `\uXXXX` code units, kept until a surrogate pair is complete (emoji are two).
+        let mut units: Vec<u16> = Vec::new();
+        while let Some((i, c)) = chars.next() {
+            if c == '\\' && chars.clone().next().map(|(_, c)| c) == Some('u') {
+                chars.next();
+                let hex: String = (0..4).filter_map(|_| chars.next().map(|(_, c)| c)).collect();
+                units.extend(u16::from_str_radix(&hex, 16).ok());
+                continue;
+            }
+            if !units.is_empty() {
+                out.push_str(&String::from_utf16_lossy(&std::mem::take(&mut units)));
+            }
+            match c {
+                '\\' => out.extend(chars.next().map(|(_, c)| c)),
+                '"' => return Some((out, &s[i + 1..])),
+                c => out.push(c),
+            }
+        }
+        None
+    }
+    // `(…)` at the start of `s` with nesting and quoted strings: its inside and the rest.
+    fn group(s: &str) -> Option<(&str, &str)> {
+        let (mut depth, mut in_str, mut esc) = (0, false, false);
+        for (i, c) in s.char_indices() {
+            match c {
+                _ if esc => esc = false,
+                '\\' if in_str => esc = true,
+                '"' => in_str = !in_str,
+                '(' if !in_str => depth += 1,
+                ')' if !in_str => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((&s[1..i], &s[i + 1..]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    // The items of a `(dkc, …)` tuple's inside (after "dkc, ").
+    fn items(mut s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        loop {
+            s = s.trim_start_matches([' ', ',']);
+            if s.is_empty() {
+                return out;
+            }
+            if s.starts_with('"') {
+                let Some((v, rest)) = quoted(s) else { return out };
+                out.push(v);
+                s = rest;
+            } else if s.starts_with('(') {
+                let Some((inner, rest)) = group(s) else { return out };
+                out.push(inner.strip_prefix("ety, ").unwrap_or("").to_owned());
+                s = rest;
+            } else {
+                let end = s.find(',').unwrap_or(s.len());
+                out.push(String::new());
+                s = &s[end..];
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (at, _) in s.match_indices("(f4i, (dkc, ") {
+        let Some((inner, _)) = group(&s[at..]) else { continue };
+        let inner = inner.trim_start_matches("f4i, ");
+        let Some((names, rest)) = group(inner) else { continue };
+        let Some((values, _)) = group(rest.trim_start_matches([' ', ','])) else { continue };
+        let (names, values) = (items(names.trim_start_matches("dkc, ")), items(values.trim_start_matches("dkc, ")));
+        if names.len() == values.len() && names.iter().all(|n| !n.is_empty()) {
+            out.push(names.into_iter().zip(values).collect());
+        }
+    }
+    out
+}
+
+/// A thin post (id, shortcode, a thumbnail, its author's username) for grids and lists; opening one
+/// loads the rest.
+fn thin_post(id: &str, code: &str, image: &str, username: &str) -> Option<Post> {
+    let pk = id.split('_').next()?;
+    (pk.bytes().all(|b| b.is_ascii_digit()) && !pk.is_empty() && image.starts_with("https://"))
+        .then(|| json!({"id": id, "pk": pk, "code": code, "user": {"username": username}, "image_versions2": {"candidates": [{"url": image, "width": 240, "height": 240}]}}))
+        .as_ref()
+        .and_then(parse_post)
+}
+
+/// Liked posts on the Likes screen (`media_id`, `media_code`, `media_image_url`).
+fn parse_liked_bloks(s: &str) -> Vec<Post> {
+    bloks_bindings(s).iter().filter_map(|b| thin_post(b.get("media_id")?, b.get("media_code")?, b.get("media_image_url")?, "")).collect()
+}
+
+/// One of your comments from the Comments screen, with the post it's on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MyComment {
+    pub text: String,
+    /// Instagram's own relative time ("17h").
+    pub ago: String,
+    pub post: Post,
+}
+
+/// Your comments on the Comments screen: `comments_info` items, each matched to its post's
+/// `post_info` (which carries the thumbnail) by `post_id`.
+fn parse_comments_bloks(s: &str) -> Vec<MyComment> {
+    let b = bloks_bindings(s);
+    let image_of = |post: &str| b.iter().find(|x| x.contains_key("post_image_url") && x.get("post_id").map(String::as_str) == Some(post)).and_then(|x| x.get("post_image_url").cloned());
+    b.iter()
+        .filter(|x| x.contains_key("comment_text") && x.get("user_created_this_comment").is_some())
+        .filter_map(|x| {
+            let post_id = x.get("post_id")?;
+            let post = thin_post(post_id, x.get("post_media_code")?, &image_of(post_id)?, x.get("post_author_username").map_or("", String::as_str))?;
+            Some(MyComment { text: x.get("comment_text")?.clone(), ago: x.get("comment_time").cloned().unwrap_or_default(), post })
+        })
+        .collect()
 }
 
 pub fn parse_post(m: &Value) -> Option<Post> {
@@ -2102,6 +2275,28 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].username.as_str(), c[0].likes, c[0].replies, c[0].created_at), ("ravi", 2, 1, 1700));
         assert!(parse_comments(&json!({"data":{}})).is_empty());
+    }
+
+    #[test]
+    fn liked_bloks_items() {
+        let s = r#"(f4i, (dkc, "media_id", "media_code", "media_product_type", "media_type", "media_image_url", "location_name"), (dkc, "11_22", "AbC", "carousel_container", (ety, 8), "https:\/\/x.fbcdn.net\/v\/a.jpg?stp=s240", null))"#;
+        let p = parse_liked_bloks(s);
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].id.as_str(), p[0].pk.as_str(), p[0].code.as_str()), ("11_22", "11", "AbC"));
+        assert_eq!(p[0].image.as_ref().map(|i| i.url.as_str()), Some("https://x.fbcdn.net/v/a.jpg?stp=s240"));
+        assert!(parse_liked_bloks("nothing here").is_empty());
+    }
+
+    #[test]
+    fn comments_bloks_items() {
+        let s = r#"(f4i, (dkc, "post_author_username", "post_text", "post_image_url", "post_id", "post_media_code"), (dkc, "ana", "hi", "https:\/\/x.fbcdn.net\/p.jpg", "5_6", "Cd")) (f4i, (dkc, "comment_id", "comment_text", "comment_time", "user_image_url", "is_self_media", "user_created_this_comment", "post_author_username", "post_media_code", "post_id"), (dkc, "9", "nice, \"really\"", "17h", "https:\/\/u", (ety, 0), (ety, 1), "ana", "Cd", "5_6"))"#;
+        let c = parse_comments_bloks(s);
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].text.as_str(), c[0].ago.as_str(), c[0].post.id.as_str(), c[0].post.username.as_str()), ("nice, \"really\"", "17h", "5_6", "ana"));
+        assert_eq!(c[0].post.image.as_ref().map(|i| i.url.as_str()), Some("https://x.fbcdn.net/p.jpg"));
+        // Non-ASCII comes \u-escaped, emoji as surrogate pairs.
+        let e = parse_comments_bloks(&s.replace("nice, \\\"really\\\"", "\\u10d4 \\ud83d\\ude4c"));
+        assert_eq!(e[0].text, "\u{10d4} \u{1f64c}");
     }
 
     #[test]

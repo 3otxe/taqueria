@@ -280,6 +280,54 @@ fn main() {
             }
             return;
         }
+        // Does the liked-posts feed answer a web session? Status and keys only.
+        "liked-shape" => {
+            for path in ["/api/v1/feed/liked/", "/api/v1/feed/liked/?max_id="] {
+                match net.api_get(path).recv().unwrap() {
+                    Ok(r) => {
+                        let v: Value = serde_json::from_str(&r.body).unwrap_or_default();
+                        let keys: Vec<&String> = v.as_object().map(|o| o.keys().collect()).unwrap_or_default();
+                        println!("{path}: {} len {} keys {keys:?} items {}", r.status, r.body.len(), v["items"].as_array().map_or(0, |a| a.len()));
+                    }
+                    Err(e) => println!("{path}: err {e}"),
+                }
+            }
+            return;
+        }
+        // What the "Your activity → Likes" Bloks answer holds: media ids and image URLs, counted.
+        "liked-bloks" => {
+            match c.liked_raw() {
+                Ok(v) => {
+                    let s = v.to_string();
+                    let ids: std::collections::BTreeSet<&str> = s.match_indices("_").filter_map(|(i, _)| {
+                        let l = s[..i].rfind(|ch: char| !ch.is_ascii_digit()).map_or(0, |p| p + 1);
+                        let r = s[i + 1..].find(|ch: char| !ch.is_ascii_digit()).map_or(s.len(), |p| i + 1 + p);
+                        (i - l >= 15 && r - i - 1 >= 5).then(|| &s[l..r])
+                    }).collect();
+                    println!("bytes {} top keys {:?}", s.len(), v.as_object().map(|o| o.keys().collect::<Vec<_>>()));
+                    if let Ok(path) = std::env::var("LUMEN_DUMP") {
+                        let _ = std::fs::write(path, &s);
+                    }
+                    println!("media-like ids {} e.g. shape {:?}", ids.len(), ids.iter().next().map(|x| x.len()));
+                    println!("cdn urls {}", s.matches("cdninstagram.com").count() + s.matches("fbcdn.net").count());
+                    for k in ["media_id", "\\\"pk\\\"", "thumbnail", "image_url", "uri", "liked_next", "cursor", "comment"] {
+                        println!("  {k}: {}", s.matches(k).count());
+                    }
+                }
+                Err(e) => println!("error: {e}"),
+            }
+            return;
+        }
+        "comments-dump" => {
+            match c.activity_screen_raw("comments_screen") {
+                Ok(v) => {
+                    let _ = std::fs::write(std::env::var("LUMEN_DUMP").unwrap_or("target/c.json".into()), v.to_string());
+                    println!("ok {} bytes", v.to_string().len());
+                }
+                Err(e) => println!("error: {e}"),
+            }
+            return;
+        }
         "archive-shape" => {
             match c.story_archive_raw(None) {
                 Ok(v) => {

@@ -224,6 +224,10 @@ pub trait DataSource: Send + Sync + 'static {
     }
     /// Tell a chat you're typing (`on`) or stopped. 1:1 chats only, like Instagram's web app.
     fn send_typing(&self, _thread: &Thread, _on: bool) {}
+    /// Your comments, newest first: (the post, your comment, Instagram's "17h").
+    fn my_comments(&self) -> Vec<(Post, String, String)> {
+        Vec::new()
+    }
     /// One archive day's stories.
     fn archive_day(&self, _day: &str) -> Vec<ArchivedStory> {
         Vec::new()
@@ -342,11 +346,14 @@ pub struct SearchHits {
     pub places: Vec<(String, String, String)>,
 }
 
-/// A grid of posts opened from search.
+/// A grid of posts opened from search, or your liked posts (More → Your activity).
 #[derive(Clone, Debug, PartialEq)]
 pub enum CollectionKey {
     Hashtag(String),
     Place { id: String, title: String },
+    Liked,
+    /// Your comments (More → Your activity → Comments).
+    Commented,
 }
 
 impl CollectionKey {
@@ -354,6 +361,7 @@ impl CollectionKey {
         match self {
             CollectionKey::Hashtag(t) => format!("#{t}"),
             CollectionKey::Place { title, .. } => title.clone(),
+            CollectionKey::Liked | CollectionKey::Commented => "Your activity".into(),
         }
     }
 }
