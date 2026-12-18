@@ -1183,6 +1183,8 @@ impl MessagesView {
             t.preview = format!("You: {text}");
             t.last_at = mock::now();
             list.insert(0, t);
+            // Top of the unpinned ones: pinned chats stay above (the sort is stable).
+            pin_sort(list);
         }
         self.reply_to = None;
         let reply = self.reply_msg.take();
@@ -2491,6 +2493,7 @@ impl MessagesView {
         let list = self.threads.get_or_insert_with(Vec::new);
         if !list.iter().any(|t| t.id == thread.id) {
             list.insert(0, thread.clone());
+            pin_sort(list);
             self.inbox.splice(0..0, 1);
         }
         self.requests = false;
@@ -2635,6 +2638,7 @@ impl MessagesView {
                             let draft = Thread { id, user, members: vec![user], title: None, last_from_me: false, seen_at: None, preview: String::new(), last_at: mock::now(), unread: false, message_count: 0, muted: false, active_ago: None, unread_count: 0, note: None, note_audio: None, pinned: false, icon: None, read_at: None, nicknames: Vec::new() };
                             let list = v.threads.get_or_insert_with(Vec::new);
                             list.insert(0, draft);
+                            pin_sort(list);
                             v.inbox.splice(0..0, 1);
                         }
                         v.requests = false;
