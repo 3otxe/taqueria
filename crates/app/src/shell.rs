@@ -1278,6 +1278,9 @@ impl AppView {
             m.update(cx, |m, cx| m.close(cx));
             window.focus(&self.focus, cx);
         } else if let Some(post) = self.post_view.as_ref().filter(|p| !p.read(cx).is_closed()) {
+            // Centralized media cleanup before closing the post view.
+            eprintln!("[shell] dismiss: resetting media player for post_view close");
+            crate::media::reset_player(cx);
             post.update(cx, |p, cx| p.close(cx));
             window.focus(&self.focus, cx);
         } else if let Some(story) = &self.story {
