@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::App;
 
-const TRIM_AT: u64 = 220 * 1024 * 1024;
+const TRIM_AT: u64 = 400 * 1024 * 1024;
 /// Don't trim again within this: redecoding what's on screen every 10 s would cost more than it saves.
 const COOLDOWN: Duration = Duration::from_secs(30);
 const STARTUP: Duration = Duration::from_secs(60);
-const BOOT_TRIM_AT: u64 = 180 * 1024 * 1024;
+const BOOT_TRIM_AT: u64 = 300 * 1024 * 1024;
 const BOOT_COOLDOWN: Duration = Duration::from_secs(5);
 
 pub fn start(cx: &mut App) {

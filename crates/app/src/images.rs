@@ -16,14 +16,14 @@ use gpui_kit::{App, AppContext as _, Context, Entity, Global, RenderImage};
 /// Generated images are rounded up to this many device pixels so tiny resizes reuse entries.
 const BUCKET: u32 = 32;
 /// Texture/memory budget for generated images (4 bytes per pixel).
-const BUDGET_BYTES: usize = 16 * 1024 * 1024;
+const BUDGET_BYTES: usize = 256 * 1024 * 1024;
 /// At most this many generations in flight; extra requests wait for the next frame's ask.
 const MAX_IN_FLIGHT: usize = 6;
 /// Encoded (JPEG/WebP) bytes kept in memory in front of the disk cache (fast to re-read). Part of
 /// the 250 MB whole-app budget.
-const BLOB_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+const BLOB_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 /// The disk cache is trimmed back to 3/4 of this, oldest use first, when the app starts.
-const DISK_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+const DISK_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ImageKey {

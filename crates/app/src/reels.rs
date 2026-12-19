@@ -107,7 +107,9 @@ impl ReelsView {
         if next == self.index {
             return;
         }
-        crate::media::stop(cx);
+        // Centralized media cleanup — pause, mute, clear state before switching reels.
+        eprintln!("[reels] step: resetting media player before switching from index={} to {}", self.index, next);
+        crate::media::reset_player(cx);
         self.index = next;
         self.rail.animate_to(next as f32);
         self.started = None;
@@ -596,6 +598,14 @@ impl Render for ReelsView {
                 .child(arrow("reel-up", true).on_click(cx.listener(|this, _, _, cx| this.step(-1, cx))))
                 .child(arrow("reel-down", false).on_click(cx.listener(|this, _, _, cx| this.step(1, cx)))),
         )
+        // Close reel button: visible over light/dark videos, accessible, stops playback.
+        .child(div()
+            .absolute()
+            .top(px(8.))
+            .right(px(8.))
+            .cursor_pointer()
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|_, _, _, cx| crate::media::reset_player(cx)))
+            .child(IconButton::new(ElementId::NamedInteger("reel-close".into(), 0), "x").side(24.).color(t.text).tooltip("Close reel")))
         .children(self.sheet.clone().map(|s| div().absolute().inset_0().child(s)))
         .into_any_element()
     }

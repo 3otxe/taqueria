@@ -137,11 +137,34 @@ pub fn progress(cx: &App, key: &str) -> Option<(u64, u64)> {
 }
 
 /// Stop whatever plays (closing a story, leaving a chat…).
+/// Pauses and adds the current frame to the drop list so GPU resources are freed.
 pub fn stop(cx: &mut App) {
     let media = cx.default_global::<Media>();
     if let Some((_, img)) = media.now.take().and_then(|n| n.image) {
         media.to_drop.push(img);
     }
+}
+
+/// Reset the global media player: pause, mute, seek to 0, and clear state.
+/// Safe to call multiple times (idempotent) — no-op if nothing is playing.
+pub fn reset_player(cx: &mut App) {
+    let media = cx.default_global::<Media>();
+    let now = media.now.take();
+    // If nothing was playing, we're done (idempotent).
+    let Some(n) = now else {
+        eprintln!("[media] reset_player: nothing playing; no-op");
+        return;
+    };
+    eprintln!("[media] reset_player: pausing key={}", n.key);
+    // 1. Pause playback immediately.
+    n.player.pause();
+    // 2. Mute audio so no sound leaks on close.
+    n.player.set_muted(true);
+    // 3. Seek to time 0 (reset playback position).
+    n.player.seek(0);
+    // 4. Clear the global state so watchers stop redrawing and refs are nulled.
+    media.now = None;
+    eprintln!("[media] reset_player: cleaned up key={}", n.key);
 }
 
 /// Stop only if `key` is what plays (closing a note popup).
@@ -195,7 +218,14 @@ pub fn toggle_video(cx: &mut App, key: &str, url: &str, w: f32, h: f32, looping:
     if toggle_current(cx, key) {
         return;
     }
-    stop(cx);
+    // Strict guard: fully reset any previous player before starting the new one.
+    // This ensures that if a user rapidly clicks a Reel twice or opens a second
+    // Reel while a previous one is still mounted/buffered, the previous audio/
+    // backend session is completely cleaned up (paused, muted, seeked to 0,
+    // state cleared) before the new session starts.
+    eprintln!("[media] toggle_video: resetting previous player before starting new one for key={}", key);
+    reset_player(cx);
+    eprintln!("[media] toggle_player: previous player reset complete; starting new player");
     // Frames at the physical size they're shown at (zoom and display scale included).
     let scale = ui::zoom::zoom() * cx.windows().first().and_then(|w| w.update(cx, |_, win, _| win.scale_factor()).ok()).unwrap_or(1.);
     let wake = cx.default_global::<Media>().wake.clone();

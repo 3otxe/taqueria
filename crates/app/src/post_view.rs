@@ -199,6 +199,9 @@ impl PostView {
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        // Centralized media cleanup — stops playback, mutes, clears state.
+        eprintln!("[post_view] close: resetting media player before close");
+        crate::media::reset_player(cx);
         self.closing = true;
         self.appear.animate_to(0.0);
         cx.notify();
