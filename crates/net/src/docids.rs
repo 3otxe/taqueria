@@ -30,6 +30,7 @@ pub const OPERATIONS: &[&str] = &[
     "IGDInboxTrayQuery",
     "IGDThreadListOffMsysPaginationQuery",
     "IGDMessageListOffMsysQuery",
+    "IGDThreadDetailQuery",
     "IGDMessageRequestLeftRailStandaloneQuery",
     "PolarisActivityFeedStoriesViewQuery",
     "PolarisClipsTabDesktopPaginationQuery",

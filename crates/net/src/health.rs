@@ -43,6 +43,12 @@ pub(crate) fn note(status: u16, body: &str) {
     }
 }
 
+/// Instagram is rate limiting one of its queries for this account.
+pub(crate) fn rate_limited(wait: std::time::Duration) {
+    let mins = wait.as_secs().div_ceil(60).max(1);
+    LAST.with(|l| *l.borrow_mut() = Some(format!("Instagram is limiting this account for a bit. Trying again in {mins} min.")));
+}
+
 /// The home page came back without session tokens: signed out.
 pub(crate) fn signed_out() {
     set(Health::LoggedOut, "You've been logged out.".into());

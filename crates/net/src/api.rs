@@ -22,6 +22,9 @@ pub const INBOX: Op = ("PolarisDirectInboxQuery", "28881837051457834", false);
 /// Older chats: the inbox's own query ignores `after`; the web pages with this one on the mailbox node.
 pub const INBOX_PAGE: Op = ("IGDThreadListOffMsysPaginationQuery", "29461858216751557", false);
 pub const THREAD_MESSAGES: Op = ("IGDMessageListOffMsysQuery", "29008944932098151", false);
+/// What instagram.com runs when a chat opens; its answer carries the newest messages. The message
+/// list above gets rate limited per account long before this does, so the newest page comes from here.
+pub const THREAD_DETAIL: Op = ("IGDThreadDetailQuery", "29373939912287140", false);
 pub const PROFILE_POSTS: Op = ("PolarisProfilePostsQuery", "29193435673644836", false);
 /// Someone's note (`variables: {user_id}` → `xdt_get_inbox_tray_items`), from the profile's note bubble.
 pub const NOTE: Op = ("PolarisProfileNoteBubbleQuery", "29225111580494134", false);
@@ -402,11 +405,13 @@ pub struct Client {
     /// Held while the home page is fetched for tokens, so parallel first calls fetch it once.
     refreshing: Mutex<()>,
     doc_ids: std::sync::Arc<crate::docids::DocIds>,
+    /// Queries Instagram answered "Rate limit exceeded": not sent again until then, and the next wait.
+    cooldown: Mutex<std::collections::HashMap<&'static str, (std::time::Instant, std::time::Duration)>>,
 }
 
 impl Client {
     pub fn new(net: Net) -> Self {
-        Client { net, tokens: Mutex::new(None), refreshing: Mutex::new(()), doc_ids: Default::default() }
+        Client { net, tokens: Mutex::new(None), refreshing: Mutex::new(()), doc_ids: Default::default(), cooldown: Default::default() }
     }
 
     pub fn net(&self) -> &Net {
@@ -448,6 +453,33 @@ impl Client {
 
     /// One GraphQL operation. On an auth-looking failure the tokens are refreshed and it retries once.
     pub fn call(&self, op: Op, variables: &Value) -> Result<Value, String> {
+        // Rate limited: answer from here instead of asking again. Polling, hover preloads and
+        // retries would otherwise keep the limit going.
+        let now = std::time::Instant::now();
+        if let Some((until, _)) = self.cooldown.lock().unwrap().get(op.0).filter(|(until, _)| *until > now) {
+            crate::health::rate_limited(*until - now);
+            return Err(format!("{}: rate limited", op.0));
+        }
+        let r = self.call_inner(op, variables);
+        let mut cd = self.cooldown.lock().unwrap();
+        match &r {
+            // 1 min, doubling up to 15 min while it keeps happening.
+            // A request that was already in flight when the pause began doesn't double it.
+            Err(e) if e.contains("Rate limit") && cd.get(op.0).is_none_or(|(until, _)| *until <= now) => {
+                let wait = cd.get(op.0).map_or(std::time::Duration::from_secs(60), |(_, w)| (*w * 2).min(std::time::Duration::from_secs(900)));
+                cd.insert(op.0, (now + wait, wait));
+                crate::health::rate_limited(wait);
+                eprintln!("[api] {} rate limited; pausing it {}s", op.0, wait.as_secs());
+            }
+            Ok(_) => {
+                cd.remove(op.0);
+            }
+            Err(_) => {}
+        }
+        r
+    }
+
+    fn call_inner(&self, op: Op, variables: &Value) -> Result<Value, String> {
         match self.call_once(op, variables, &self.tokens()?) {
             Err(e) if e.starts_with("auth:") => self.call_once(op, variables, &self.refresh_tokens()?),
             // Instagram just shipped a build and its new variables are still being resolved:
@@ -1281,10 +1313,20 @@ impl Client {
     /// One page of a chat, newest first: the newest page (`after` = `None`), or the page older than
     /// a cursor this returned. The page size is Instagram's own (20), whatever `first` says.
     pub fn messages_page(&self, thread_id: &str, after: Option<&str>) -> Result<(Vec<DirectMessage>, Option<String>), String> {
-        let mut vars = json!({ "id": thread_id, "first": 20, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 });
-        if let Some(a) = after {
-            vars["after"] = a.into();
-        }
+        let Some(a) = after else {
+            // The newest page, exactly as the website asks for it (captured from instagram.com).
+            let vars = json!({
+                "min_uq_seq_id": null,
+                "thread_fbid": thread_id,
+                "__relay_internal__pv__IGDEnableOffMsysChatThemesQErelayprovider": false,
+                "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20,
+                "__relay_internal__pv__IGDStoryReplyGroupingEnabledrelayprovider": false,
+                "__relay_internal__pv__IGDHideSeenWhenReadReceiptsOffGKrelayprovider": false,
+                "__relay_internal__pv__IGDSafetyNoticesWebEnabledrelayprovider": true,
+            });
+            return Ok(parse_messages_page(&self.call(THREAD_DETAIL, &vars)?));
+        };
+        let vars = json!({ "id": thread_id, "first": 20, "after": a, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 });
         let v = self.call(THREAD_MESSAGES, &vars)?;
         Ok(parse_messages_page(&v))
     }

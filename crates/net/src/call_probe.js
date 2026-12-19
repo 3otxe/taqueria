@@ -79,7 +79,7 @@
   setInterval(scan, 3000);
 
   // Which requests a page makes: path plus the GraphQL operation or Bloks app name, nothing else.
-  if (location.pathname.startsWith("/your_activity")) {
+  if (location.pathname.startsWith("/your_activity") || location.pathname.startsWith("/direct/t/")) {
     const name = (body) => {
       const s = typeof body === "string" ? body : body instanceof URLSearchParams ? body.toString() : "";
       const m = s.match(/fb_api_req_friendly_name=([^&]+)/) || s.match(/bk_client_context|app_id=([^&]+)/);
@@ -92,6 +92,13 @@
     };
     XMLHttpRequest.prototype.send = function (body) {
       post(`xhr ${this.__u} ${name(body)}`);
+      // The chat query's exact variables and doc id (digits masked).
+      const b = typeof body === "string" ? body : body instanceof URLSearchParams ? body.toString() : "";
+      if (b.includes("IGDThreadDetailQuery")) {
+        const q = new URLSearchParams(b);
+        const v = JSON.parse(q.get("variables") || "{}");
+        Object.entries(v).forEach(([k, x]) => post(`detail var ${k.replace("__relay_internal__pv__", "pv:")}=${JSON.stringify(x).replace(/[0-9]{5,}/g, "N")}`));
+      }
       return XS.apply(this, arguments);
     };
     const F = window.fetch;

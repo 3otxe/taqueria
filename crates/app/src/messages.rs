@@ -109,6 +109,8 @@ struct Pane {
     older_retry: Option<std::time::Instant>,
     /// The first message you hadn't read when you opened the chat (the divider goes above it).
     unread_from: Option<u64>,
+    /// Why the messages didn't load (rate limited, offline); shown while the chat is empty.
+    load_err: Option<String>,
 }
 
 impl Pane {
@@ -142,6 +144,7 @@ impl Pane {
             loading_older: false,
             older_retry: None,
             unread_from: None,
+            load_err: None,
         }
     }
 
@@ -397,6 +400,9 @@ pub struct MessagesView {
     /// The inbox row under the mouse, and chats being fetched ahead because of it.
     hovered: Option<u64>,
     prefetching: std::collections::HashSet<u64>,
+    /// When the last hover preload went out: sweeping the mouse over the inbox mustn't fire one
+    /// message-list query per row (Instagram rate limits that query).
+    last_prefetch: Option<std::time::Instant>,
     composer: Entity<TextareaState>,
     send: Animated<f32>,
     has_text: bool,
@@ -711,6 +717,7 @@ impl MessagesView {
             offline: Vec::new(),
             hovered: None,
             prefetching: Default::default(),
+            last_prefetch: None,
             composer,
             send: Animated::new(0.0, Spring::MORPH),
             has_text: false,
@@ -877,17 +884,23 @@ impl MessagesView {
         let data = cx.global::<Data>().0.clone();
         let (was_unread, read_at) = (thread.unread, thread.read_at);
         cx.spawn_in(window, async move |this, cx| {
-            let (messages, older) = cx
+            let ((messages, older), err) = cx
                 .background_spawn(async move {
-                    let m = data.messages_page(&thread);
-                    // Live needs the newest message id, known only once messages have loaded.
-                    if thread.unread {
-                        data.mark_thread_read(&thread);
-                    }
-                    m
+                    net::health::track(|| {
+                        let m = data.messages_page(&thread);
+                        // Live needs the newest message id, known only once messages have loaded.
+                        if thread.unread {
+                            data.mark_thread_read(&thread);
+                        }
+                        m
+                    })
                 })
                 .await;
             this.update(cx, |v, cx| {
+                // An empty chat with a reason is a failed load, not an empty chat: say so in the chat.
+                if let Some(p) = v.pane.as_mut().filter(|p| p.thread.id == id) {
+                    p.load_err = err.filter(|_| messages.is_empty());
+                }
                 let unread_from = read_at.filter(|_| was_unread).and_then(|r| messages.iter().find(|m| !m.from_me && m.sent_at > r).map(|m| m.id));
                 if was_cached {
                     // Already on screen from memory: merge the fresh page in without moving you.
@@ -934,7 +947,16 @@ impl MessagesView {
         let data = cx.global::<Data>().0.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(80)).await;
-            let go = this.update(cx, |v, _| v.hovered == Some(id) && v.prefetching.insert(id)).unwrap_or(false);
+            let go = this
+                .update(cx, |v, _| {
+                    let spaced = v.last_prefetch.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+                    let go = spaced && v.hovered == Some(id) && v.prefetching.insert(id);
+                    if go {
+                        v.last_prefetch = Some(std::time::Instant::now());
+                    }
+                    go
+                })
+                .unwrap_or(false);
             if !go {
                 return;
             }
@@ -2803,6 +2825,9 @@ impl MessagesView {
                     .child(user_avatar(&u, 96., window, cx))
                     .child(div().mt_3().type_style(Type::Title2).text_color(t.text).child(thread_name(cx, &p.thread)))
                     .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(if is_group(&p.thread) { format!("{} members", p.people().len() + 1) } else { format!("{} · taqueria", u.username) }))
+                    .when_some(p.load_err.clone().filter(|_| p.messages.is_empty()), |d, why| {
+                        d.child(div().mt_3().max_w(px(360.)).text_center().type_style(Type::Callout).text_color(t.warning).child(format!("Couldn't load the messages. {why}")))
+                    })
                     .child(
                         // Placeholder: Lumen has no profile route for chat partners yet; press state only.
                         Pressable::new("view-profile")

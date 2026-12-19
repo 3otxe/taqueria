@@ -353,7 +353,9 @@ impl InstagramDataSource {
                 if after.is_none() {
                     save_cache("inbox", &v);
                 }
-                self.threads_from_raw(&v, true)
+                // No per-person note fetches: the notes tray (one query) already has them, and ~36
+                // note queries per inbox load counted toward Instagram's rate limit.
+                self.threads_from_raw(&v, false)
             }
             Err(e) => {
                 eprintln!("[live] inbox: {e}");

@@ -41,6 +41,10 @@ pub struct Timing {
     pub max_backoff: Duration,
     /// First re-check of an unchanged thread after a poke (then ×2, ×4).
     pub settle_every: Duration,
+    /// Request budgets (burst, then one more every…): Instagram rate limits accounts that query its
+    /// inbox and message list too often, whatever pokes or timers ask for.
+    pub inbox_budget: (f32, Duration),
+    pub thread_budget: (f32, Duration),
 }
 
 impl Default for Timing {
@@ -51,9 +55,14 @@ impl Default for Timing {
             inbox_every: Duration::from_secs(5),
             thread_every: Duration::from_millis(2500),
             background_every: Duration::from_secs(10),
-            socket_every: Duration::from_secs(5),
+            // The socket pokes on every change; this is only the net for anything it missed.
+            socket_every: Duration::from_secs(120),
             max_backoff: Duration::from_secs(120),
             settle_every: Duration::from_millis(600),
+            // About 15 inbox and 10 chat fetches a minute at most, with bursts of 4 so a live
+            // conversation still updates the moment the socket says so.
+            inbox_budget: (4., Duration::from_secs(4)),
+            thread_budget: (4., Duration::from_secs(6)),
         }
     }
 }
@@ -66,7 +75,36 @@ impl Timing {
     }
 
     fn thread(&self, socket: bool) -> Duration {
-        if socket { self.thread_every.max(self.socket_every / 2) } else { self.thread_every }
+        // With the socket up, every change pokes us anyway: polling the open chat every 2.5 s on top
+        // of that got accounts rate limited on Instagram's message query. A slow safety net is enough.
+        if socket { self.socket_every } else { self.thread_every }
+    }
+}
+
+/// A request budget: `cap` at once, then one more every `per`. Over budget a fetch waits for its
+/// turn instead of going out: Instagram rate limits accounts that query too often.
+struct Bucket {
+    tokens: f32,
+    cap: f32,
+    per: Duration,
+    at: Instant,
+}
+
+impl Bucket {
+    fn new(cap: f32, per: Duration) -> Bucket {
+        Bucket { tokens: cap, cap, per, at: Instant::now() }
+    }
+
+    /// Spend one now, or say when one will be there.
+    fn take(&mut self, now: Instant) -> Result<(), Instant> {
+        self.tokens = (self.tokens + now.saturating_duration_since(self.at).as_secs_f32() / self.per.as_secs_f32()).min(self.cap);
+        self.at = now;
+        if self.tokens >= 1. {
+            self.tokens -= 1.;
+            Ok(())
+        } else {
+            Err(now + self.per.mul_f32(1. - self.tokens))
+        }
     }
 }
 
@@ -103,6 +141,7 @@ impl Watch {
                 // Starts unfocused: the first background check waits a full interval (the app loads the inbox itself).
                 let (mut next_inbox, mut next_thread) = (Instant::now() + timing.inbox(false, socket), Instant::now());
                 let mut backoff = Duration::ZERO;
+                let (mut inbox_budget, mut thread_budget) = (Bucket::new(timing.inbox_budget.0, timing.inbox_budget.1), Bucket::new(timing.thread_budget.0, timing.thread_budget.1));
                 // Re-checks left of the open thread after a poke (it can lag the inbox).
                 const SETTLE_TRIES: u8 = 3;
                 let mut settle = 0u8;
@@ -141,11 +180,11 @@ impl Watch {
                             open = t;
                             continue;
                         }
-                        // While backing off after errors, pokes wait for the backoff too.
+                        // While backing off after errors, pokes wait for the backoff too. A poke only
+                        // re-checks the inbox: most socket traffic is typing, presence or other chats,
+                        // and the open chat is fetched only once the inbox shows it changed.
                         Ok(Ctl::Poke) if backoff.is_zero() => {
                             next_inbox = Instant::now();
-                            next_thread = Instant::now();
-                            settle = SETTLE_TRIES;
                             continue;
                         }
                         Ok(Ctl::Poke) => continue,
@@ -153,16 +192,21 @@ impl Watch {
                     }
                     let now = Instant::now();
                     let mut failed = None;
-                    if now >= next_inbox {
+                    if now >= next_inbox
+                        && let Err(when) = inbox_budget.take(now)
+                    {
+                        next_inbox = when;
+                    } else if now >= next_inbox {
                         match inbox() {
                             Ok(p) => {
                                 if last_inbox.as_ref() != Some(&p) {
                                     last_inbox = Some(p.clone());
                                     on_update(Update::Inbox(p));
-                                    // Something moved in the inbox: the open chat may be what changed.
+                                    // Something moved in the inbox: the open chat may be what changed
+                                    // (its own query can lag the inbox, hence the re-checks).
                                     if open.is_some() {
                                         next_thread = now;
-                                        settle = settle.max(1);
+                                        settle = SETTLE_TRIES;
                                     }
                                 }
                                 next_inbox = now + timing.inbox(focused, socket);
@@ -170,7 +214,16 @@ impl Watch {
                             Err(e) => failed = Some(e),
                         }
                     }
-                    if let Some(id) = open.clone().filter(|_| (focused || settle > 0) && failed.is_none() && now >= next_thread) {
+                    let thread_due = open.clone().filter(|_| (focused || settle > 0) && failed.is_none() && now >= next_thread);
+                    let thread_due = match thread_due.map(|id| (id, thread_budget.take(now))) {
+                        Some((_, Err(when))) => {
+                            next_thread = when;
+                            None
+                        }
+                        Some((id, Ok(()))) => Some(id),
+                        None => None,
+                    };
+                    if let Some(id) = thread_due {
                         match thread(&id) {
                             Ok(m) => {
                                 if last_thread.as_ref() != Some(&m) {
@@ -257,6 +310,8 @@ mod tests {
         socket_every: Duration::from_millis(1000),
         max_backoff: Duration::from_millis(200),
         settle_every: Duration::from_millis(20),
+        inbox_budget: (1000., Duration::from_millis(1)),
+        thread_budget: (1000., Duration::from_millis(1)),
     };
 
     #[test]
@@ -284,13 +339,14 @@ mod tests {
 
     #[test]
     fn poke_rechecks_a_lagging_thread_even_unfocused() {
-        // The thread query lags: the first fetch after a poke is still the old list.
+        // A message lands: the inbox shows it, but the thread query lags (first fetch still old).
         let calls = Arc::new(AtomicUsize::new(0));
         let fresh_from = Arc::new(AtomicUsize::new(usize::MAX));
         let updates = Arc::new(Mutex::new(Vec::new()));
         let (c, f, u) = (calls.clone(), fresh_from.clone(), updates.clone());
+        let f2 = fresh_from.clone();
         let msg = |id: &str| vec![DirectMessage { id: id.into(), ..Default::default() }];
-        let w = Watch::start(T, || Ok(page(0)), move |_| Ok(msg(if c.fetch_add(1, Ordering::SeqCst) >= f.load(Ordering::SeqCst) { "new" } else { "old" })), move |x| u.lock().unwrap().push(x));
+        let w = Watch::start(T, move || Ok(page(usize::from(f2.load(Ordering::SeqCst) != usize::MAX))), move |_| Ok(msg(if c.fetch_add(1, Ordering::SeqCst) >= f.load(Ordering::SeqCst) { "new" } else { "old" })), move |x| u.lock().unwrap().push(x));
         w.tx.send(Ctl::Socket(true)).unwrap();
         w.set_thread(Some("t".into()));
         w.set_focused(true);
@@ -335,6 +391,40 @@ mod tests {
     }
 
     #[test]
+    fn poke_without_an_inbox_change_leaves_the_chat_alone() {
+        // Typing, presence, other chats: the socket pokes, the inbox is unchanged, no chat fetch.
+        let thread_calls = Arc::new(AtomicUsize::new(0));
+        let tc = thread_calls.clone();
+        let slow = Timing { thread_every: Duration::from_secs(60), ..T };
+        let w = Watch::start(slow, || Ok(page(0)), move |_| { tc.fetch_add(1, Ordering::SeqCst); Ok(vec![]) }, |_| {});
+        w.set_thread(Some("t".into()));
+        w.set_focused(true);
+        std::thread::sleep(Duration::from_millis(50));
+        let before = thread_calls.load(Ordering::SeqCst);
+        for _ in 0..5 {
+            w.poke();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(thread_calls.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn budget_caps_a_poke_storm() {
+        let inbox_calls = Arc::new(AtomicUsize::new(0));
+        let ic = inbox_calls.clone();
+        let tight = Timing { inbox_every: Duration::from_secs(60), inbox_budget: (3., Duration::from_secs(60)), ..T };
+        let w = Watch::start(tight, move || { ic.fetch_add(1, Ordering::SeqCst); Ok(page(0)) }, |_| Ok(vec![]), |_| {});
+        w.set_focused(true);
+        for _ in 0..20 {
+            w.poke();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(inbox_calls.load(Ordering::SeqCst), 3, "20 pokes, a burst of 3, the rest wait their turn");
+    }
+
+    #[test]
     fn poke_checks_immediately() {
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
@@ -368,5 +458,23 @@ mod tests {
         // Without backoff a 60 ms interval would fail ~7 times in 400 ms; doubling from 30 ms allows ~4.
         let n = errs.load(Ordering::SeqCst);
         assert!((2..=5).contains(&n), "backs off on errors, got {n}");
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn bucket_bursts_then_paces() {
+        let t0 = Instant::now();
+        let mut b = Bucket::new(4., Duration::from_secs(6));
+        for _ in 0..4 {
+            assert!(b.take(t0).is_ok());
+        }
+        let wait = b.take(t0).unwrap_err();
+        assert!(wait > t0 + Duration::from_secs(5) && wait <= t0 + Duration::from_secs(6));
+        assert!(b.take(t0 + Duration::from_secs(6)).is_ok());
+        assert!(b.take(t0 + Duration::from_secs(6)).is_err());
     }
 }
