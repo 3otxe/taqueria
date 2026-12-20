@@ -582,18 +582,37 @@ pub fn story_ring(child: AnyElement, side: f32, seen: bool, gap_bg: Hsla) -> Any
 
 thread_local! {
     static LOOP_PENDING: Cell<bool> = const { Cell::new(false) };
+    /// Views drawing a loop this frame: each is told to redraw (a window refresh alone reuses a
+    /// cached view's last frame, which froze the typing dots).
+    static LOOP_VIEWS: std::cell::RefCell<Vec<gpui_kit::EntityId>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Ambient loops redraw at 30 fps (one timer for all of them) and stop under reduced motion.
 pub fn loop_frame(window: &Window, cx: &mut App) {
-    if motion::reduced_motion() || LOOP_PENDING.with(|p| p.replace(true)) {
+    if motion::reduced_motion() {
+        return;
+    }
+    let view = window.current_view();
+    LOOP_VIEWS.with(|v| {
+        let mut v = v.borrow_mut();
+        if !v.contains(&view) {
+            v.push(view);
+        }
+    });
+    if LOOP_PENDING.with(|p| p.replace(true)) {
         return;
     }
     window
         .spawn(cx, async move |cx| {
             cx.background_executor().timer(Duration::from_millis(33)).await;
             LOOP_PENDING.with(|p| p.set(false));
-            let _ = cx.update(|w, _| w.refresh());
+            let views = LOOP_VIEWS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+            let _ = cx.update(|w, cx| {
+                for id in views {
+                    cx.notify(id);
+                }
+                w.refresh();
+            });
         })
         .detach();
 }
@@ -630,9 +649,11 @@ pub fn typing_dots(color: Hsla, window: &Window, cx: &mut App) -> AnyElement {
         .items_center()
         .gap(px(3.))
         .children((0..3).map(|k| {
-            let t = ((now - k as f32 * 0.12).rem_euclid(0.8)) / 0.8;
-            let lift = if motion::reduced_motion() { 0.6 } else { 0.35 + 0.65 * (1. - (t * 2. - 1.).abs()) };
-            div().size(px(5.)).rounded(px(radius::FULL)).bg(color.opacity(lift))
+            // Each dot rises 2 px and brightens in turn, a wave every 0.9 s (still under reduced motion).
+            let t = ((now - k as f32 * 0.15).rem_euclid(0.9)) / 0.9;
+            let wave = (1. - (t * 2. - 1.).abs()).powf(1.6);
+            let (lift, rise) = if motion::reduced_motion() { (0.6, 0.) } else { (0.35 + 0.65 * wave, 2. * wave) };
+            div().relative().top(px(-rise)).size(px(5.)).rounded(px(radius::FULL)).bg(color.opacity(lift))
         }))
         .into_any_element()
 }

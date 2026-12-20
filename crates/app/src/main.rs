@@ -29,7 +29,7 @@ mod settings;
 use std::sync::Arc;
 
 use gpui_kit::{
-    App, AppContext as _, AssetSource, Bounds, Context, Entity, IntoElement, Render, Result, SharedString,
+    App, AppContext as _, AssetSource, InteractiveElement as _, ParentElement as _, Styled as _, Bounds, Context, Entity, IntoElement, Render, Result, SharedString,
     TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
 };
 
@@ -83,11 +83,31 @@ impl Root {
 }
 
 impl Render for Root {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        match &self.ui {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = match &self.ui {
             Ui::Classic(v) => v.clone().into_any_element(),
             Ui::New(v) => v.clone().into_any_element(),
-        }
+        };
+        // Every key passes here first. If focus is on something that's gone (the page it was on
+        // was swapped away), no shortcut would hear the key: give focus back to the page and
+        // replay the key there, so shortcuts work whatever had focus.
+        gpui_kit::div()
+            .size_full()
+            .capture_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
+                let lost = match &this.ui {
+                    Ui::Classic(v) => v.read(cx).focus_lost(window, cx).then(|| v.read(cx).page_focus()),
+                    Ui::New(v) => v.read(cx).focus_lost(window, cx).then(|| v.read(cx).page_focus(cx)),
+                };
+                if let Some(fh) = lost {
+                    window.focus(&fh, cx);
+                    cx.stop_propagation();
+                    let ks = e.keystroke.clone();
+                    window.defer(cx, move |window, cx| {
+                        window.dispatch_keystroke(ks, cx);
+                    });
+                }
+            }))
+            .child(view)
     }
 }
 

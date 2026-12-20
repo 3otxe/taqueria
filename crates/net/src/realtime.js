@@ -136,6 +136,11 @@
       }, 500);
     };
     P.registerListener(send);
+    // Instagram's inbox UI starts the presence stream; on this hidden page nothing may have, and
+    // without it the map stays empty (nobody shows active). Starting it is a no-op when it's open.
+    try {
+      P.startStream();
+    } catch {}
     send();
     presenceHooked = true;
   };

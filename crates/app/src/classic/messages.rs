@@ -317,8 +317,11 @@ pub(crate) fn fit_width(text: &str, max: f32, window: &Window) -> f32 {
 }
 
 /// Minutes since the other person in a 1:1 was active (0 = now): Instagram's live activity status.
+/// Minutes since the chat was active (0 = now). A group counts its most recently active member,
+/// like Instagram ("Active now" while anyone in it is).
 pub(crate) fn active_of(cx: &gpui_kit::App, t: &Thread) -> Option<i64> {
-    (t.members.len() <= 1).then(|| crate::classic::presence::active_ago(cx, t.user)).flatten().or(t.active_ago)
+    let live = if t.members.len() <= 1 { crate::classic::presence::active_ago(cx, t.user) } else { t.members.iter().filter_map(|&u| crate::classic::presence::active_ago(cx, u)).min() };
+    live.or(t.active_ago)
 }
 
 /// Someone's nickname in this chat, if one is set.
@@ -1061,12 +1064,14 @@ impl MessagesView {
                 }
                 if self.focused {
                     let id = t.id;
-                    crate::classic::shell::toast_open(cx, name, t.preview.clone(), 2, move |cx| crate::classic::shell::open_thread(cx, id));
+                    crate::classic::shell::toast_open(cx, name, t.preview.clone(), 2, Some(t.user), move |cx| crate::classic::shell::open_thread(cx, id));
                 } else {
                     net::taskbar::flash();
                     // Game mode: the badge and flash only, no pop-up over the game.
                     if let Some(l) = self.live.as_ref().filter(|_| !net::taskbar::game_running()) {
-                        l.toasts.show(&t.id.to_string(), &name, &t.preview);
+                        // With the sender's picture: made off the UI thread (it may download).
+                        let (toasts, tag, preview, seed) = (l.toasts.clone(), t.id.to_string(), t.preview.clone(), user(cx, t.user).avatar_seed);
+                        cx.background_spawn(async move { toasts.show(&tag, &name, &preview, crate::images::avatar_file(seed).as_deref()) }).detach();
                     }
                 }
             }
@@ -1125,7 +1130,7 @@ impl MessagesView {
                     eprintln!("[action] notification reply: {e}");
                     let name = thread_name(cx, &thread);
                     match (&v.live, v.focused) {
-                        (Some(l), false) => l.toasts.show(&thread.id.to_string(), &format!("Couldn't send to {name}"), &text),
+                        (Some(l), false) => l.toasts.show(&thread.id.to_string(), &format!("Couldn't send to {name}"), &text, None),
                         _ => crate::classic::shell::toast(cx, "Couldn't send message", format!("Your reply to {name} wasn't sent."), 3),
                     }
                 }
@@ -3013,7 +3018,10 @@ impl MessagesView {
                 let time_w = wrapped(&clock, 999., window).1 * (12. / 14.) + 6.;
                 // Emoji / @mentions aren't measured exactly; a single line of them still keeps the
                 // time beside it, with room reserved on the right.
-                let (lines, widest, lastw) = wrapped(text, text_max, window);
+                // Balanced wrap: the narrowest width that keeps the line count, so a long line never
+                // leaves one or two words dangling under it (classic's `fit_width`).
+                let fit = fit_width(text, text_max, window);
+                let (lines, widest, lastw) = wrapped(text, fit, window);
                 let short = !plain && lines == 1 && widest + time_w <= text_max;
                 // Past 12 lines it folds: a fade over the cut and "Show more" (remembered per message).
                 let long = lines > 12;
@@ -3046,7 +3054,9 @@ impl MessagesView {
                 div()
                     .relative()
                     .max_w_full()
-                    .when(plain, |d| d.w(px(inner_w + 2. * BUBBLE_PAD_X)))
+                    // Every bubble gets its width (text with emoji too, or its words never wrap and
+                    // the line runs off the chat); emoji draw a little wider than the font's.
+                    .w(px((inner_w + if plain { 0. } else { 6. * ui::emoji::segments(text).iter().filter(|(_, k)| k.is_some()).count().min(8) as f32 }).min(text_max) + 2. * BUBBLE_PAD_X))
                     .px(px(BUBBLE_PAD_X))
                     .py(px(8.))
                     .rounded_tl(tl)

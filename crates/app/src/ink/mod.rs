@@ -315,16 +315,27 @@ impl Shell {
             });
         }
         self.place = to;
-        self.focus_page(window, cx);
+        // Always: the old page's text box can still be on screen this frame, then vanish.
+        let fh = self.page_focus(cx);
+        window.focus(&fh, cx);
     }
 
     /// Keys go to the page: classic's handlers (J / K, F1, Ctrl N…) sit on its root, under this
     /// shell's, so focusing there reaches both.
     fn focus_page(&self, window: &mut Window, cx: &mut App) {
-        let fh = self.classic.as_ref().map_or_else(|| self.focus.clone(), |c| c.read(cx).page_focus());
+        let fh = self.page_focus(cx);
         if !fh.contains_focused(window, cx) {
             window.focus(&fh, cx);
         }
+    }
+
+    pub(crate) fn page_focus(&self, cx: &App) -> FocusHandle {
+        self.classic.as_ref().map_or_else(|| self.focus.clone(), |c| c.read(cx).page_focus())
+    }
+
+    /// Focus is on nothing on screen (what had it was drawn away), and no popup of ours holds it.
+    pub(crate) fn focus_lost(&self, window: &Window, cx: &App) -> bool {
+        self.palette.is_none() && self.menu.is_none() && self.dialog.is_none() && !self.focus.contains_focused(window, cx)
     }
 
     /// After a click on the title bar or rail, unless that click opened something holding focus.

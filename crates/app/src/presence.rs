@@ -70,8 +70,12 @@ pub fn init(cx: &mut App) {
                             }
                         }
                         net::Event::Presence(people) => {
-                            let active = people.iter().filter_map(|(fbid, on, at)| Some((data.user_by_fbid(fbid)?, (*on, *at)))).collect();
-                            cx.global_mut::<Presence>().active = active;
+                            let active: HashMap<u64, (bool, i64)> = people.iter().filter_map(|(fbid, on, at)| Some((data.user_by_fbid(fbid)?, (*on, *at)))).collect();
+                            let p = cx.global_mut::<Presence>();
+                            if active.len() != p.active.len() {
+                                eprintln!("[presence] {} from instagram, {} known, {} active now", people.len(), active.len(), active.values().filter(|(on, _)| *on).count());
+                            }
+                            p.active = active;
                         }
                         _ => {}
                     }

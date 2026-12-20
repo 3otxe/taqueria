@@ -601,16 +601,17 @@ impl MessagesView {
         let thread = p.thread.clone();
         let u = user(cx, thread.user).clone();
         let group = is_group(&thread);
-        let active = active_of(cx, &thread).filter(|_| !group);
+        let active = active_of(cx, &thread);
         let typing = crate::classic::presence::typing_in(cx, thread.id).is_some();
         let status: AnyElement = if typing {
             div().flex().items_center().gap(px(6.)).text_color(i.accent).child("typing").child(typing_dots(i.accent, window, cx)).into_any_element()
         } else if group {
-            div().child(format!("{} members", p.people().len() + 1)).into_any_element()
+            // A group: when someone in it was last active, else how many are in it.
+            div().child(active.map_or_else(|| format!("{} members", p.people().len() + 1), active_label)).into_any_element()
         } else {
             div().child(active.map_or_else(|| format!("@{}", u.username), active_label)).into_any_element()
         };
-        let face = if group { group_face(&thread, 36., i.page, window, cx).into_any_element() } else { presence(story_face(("header-story", u.id), u.id, 36., i.page, |s, cx| crate::classic::widgets::profile_link("thread-header-avatar", u.id, user_avatar(&u, s, window, cx)).into_any_element(), cx), 36., active == Some(0), i.page, &t).into_any_element() };
+        let face = if group { presence(group_face(&thread, 36., i.page, window, cx), 36., active == Some(0), i.page, &t).into_any_element() } else { presence(story_face(("header-story", u.id), u.id, 36., i.page, |s, cx| crate::classic::widgets::profile_link("thread-header-avatar", u.id, user_avatar(&u, s, window, cx)).into_any_element(), cx), 36., active == Some(0), i.page, &t).into_any_element() };
         // A call that started here and hasn't ended (on your phone, say): calling joins it.
         let ongoing = !crate::classic::call::is_active(cx)
             && p.messages.iter().rev().find(|m| matches!(m.body, MessageBody::Call { .. })).is_some_and(|m| matches!(m.body, MessageBody::Call { ended: false, missed: false, .. }) && mock::now() - m.sent_at < 4 * 3600);
@@ -626,7 +627,25 @@ impl MessagesView {
             .border_b_1()
             .border_color(i.edge)
             .child(face)
-            .child(div().flex_1().min_w_0().flex().flex_col().child(div().truncate().ink(T::Lg).text_color(i.text).child(thread_name(cx, &thread))).child(div().ink(T::Sm).text_color(i.text2).child(status)))
+            .child({
+                // The name opens their profile (a group's: its details).
+                let names = div().min_w_0().flex().flex_col().child(div().truncate().ink(T::Lg).text_color(i.text).hover(|s| s.underline()).child(thread_name(cx, &thread))).child(div().ink(T::Sm).text_color(i.text2).child(status));
+                let link: AnyElement = if group {
+                    div()
+                        .id("header-names")
+                        .cursor_pointer()
+                        .min_w_0()
+                        .child(names)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.details = Some(!this.details_shown(window));
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                } else {
+                    crate::classic::widgets::profile_link("header-names", u.id, names).into_any_element()
+                };
+                div().flex_1().min_w_0().flex().child(link)
+            })
             .when(!is_draft(thread.id) && ongoing, |d| d.child(Button::new("call-join", "Join call").icon("phone").size(28.).primary().on_click(move |_, _, cx| crate::classic::call::start(cx, &t1))))
             .when(!is_draft(thread.id) && !ongoing, |d| d.child(IconButton::new("call-start", "phone").size(32.).tooltip("Start voice call").on_click(move |_, _, cx| crate::classic::call::start(cx, &t2))))
             .child(IconButton::new("info", "info").size(32.).selected(details_open).tooltip("Details").on_click(cx.listener(|this, _, window, cx| {

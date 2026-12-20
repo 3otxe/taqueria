@@ -255,12 +255,13 @@ pub fn move_cache(pick: bool, cx: &mut gpui_kit::App) {
 }
 
 /// A toast that runs `f` when clicked (a new message opens its chat).
-pub fn toast_open(cx: &mut gpui_kit::App, title: impl Into<SharedString>, body: impl Into<SharedString>, kind: usize, f: impl Fn(&mut gpui_kit::App) + 'static) {
+/// `face`: whose profile picture the toast shows (a new message's sender).
+pub fn toast_open(cx: &mut gpui_kit::App, title: impl Into<SharedString>, body: impl Into<SharedString>, kind: usize, face: Option<u64>, f: impl Fn(&mut gpui_kit::App) + 'static) {
     let Some(app) = cx.try_global::<Navigator>().map(|n| n.app.clone()) else { return };
     let (title, body) = (title.into(), body.into());
     let f: std::rc::Rc<dyn Fn(&mut gpui_kit::App)> = std::rc::Rc::new(f);
     cx.defer(move |cx| {
-        let _ = app.update(cx, |a, cx| a.toasts.update(cx, |t, cx| t.push_open(title, body, kind, f, cx)));
+        let _ = app.update(cx, |a, cx| a.toasts.update(cx, |t, cx| t.push_open(title, body, kind, face, f, cx)));
     });
 }
 
@@ -621,6 +622,11 @@ impl AppView {
         self.focus.clone()
     }
 
+    /// Focus is on nothing on screen (what had it was drawn away), so no key reaches a handler.
+    pub fn focus_lost(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        !self.focus.contains_focused(window, cx)
+    }
+
     pub fn select(&mut self, section: Section, cx: &mut Context<Self>) {
         if section == self.section {
             return;
@@ -913,7 +919,9 @@ impl AppView {
                                     let line = if a.text.starts_with(&name) { a.text.clone() } else { format!("{name} {}", a.text) };
                                     let tag = format!("activity-{}-{}", a.user, a.at);
                                     targets.borrow_mut().insert(tag.clone(), (a.user, a.post.clone(), a.story.clone()));
-                                    toasts.show_plain(&tag, "Instagram", &line);
+                                    // With their picture: made off the UI thread (it may download).
+                                    let (toasts, seed) = (toasts.clone(), crate::classic::data::user(cx, a.user).avatar_seed);
+                                    cx.background_executor().spawn(async move { toasts.show_plain(&tag, "Instagram", &line, crate::images::avatar_file(seed).as_deref()) }).detach();
                                 }
                             }
                         });

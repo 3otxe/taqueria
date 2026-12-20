@@ -48,7 +48,8 @@ enum Kind {
 }
 
 enum Cmd {
-    Show { tag: String, title: String, body: String, kind: Kind },
+    /// `icon`: a picture file shown round beside the text (the sender's profile picture).
+    Show { tag: String, title: String, body: String, kind: Kind, icon: Option<String> },
     /// Take a notification down (a ring that ended).
     Hide { tag: String },
 }
@@ -78,8 +79,8 @@ impl Toasts {
                 // Activated only fires while the ToastNotification object is alive; keep recent ones.
                 let mut alive: Vec<ToastNotification> = Vec::new();
                 while let Ok(cmd) = rx.recv() {
-                    let (tag, title, body, kind) = match cmd {
-                        Cmd::Show { tag, title, body, kind } => (tag, title, body, kind),
+                    let (tag, title, body, kind, icon) = match cmd {
+                        Cmd::Show { tag, title, body, kind, icon } => (tag, title, body, kind, icon),
                         Cmd::Hide { tag } => {
                             let tag = HSTRING::from(tag.chars().take(64).collect::<String>());
                             alive.retain(|t| {
@@ -94,7 +95,7 @@ impl Toasts {
                     };
                     let shown = (|| -> windows_core::Result<ToastNotification> {
                         let doc = XmlDocument::new()?;
-                        doc.LoadXml(&HSTRING::from(toast_xml(&title, &body, kind)))?;
+                        doc.LoadXml(&HSTRING::from(toast_xml(&title, &body, kind, icon.as_deref())))?;
                         let toast = ToastNotification::CreateToastNotification(&doc)?;
                         // Same conversation: replace the previous notification instead of stacking.
                         toast.SetTag(&HSTRING::from(tag.chars().take(64).collect::<String>()))?;
@@ -123,20 +124,21 @@ impl Toasts {
         Toasts { tx }
     }
 
-    /// Show (or replace, per `tag`) a message notification with a Reply box.
-    pub fn show(&self, tag: &str, title: &str, body: &str) {
-        let _ = self.tx.send(Cmd::Show { tag: tag.into(), title: title.into(), body: body.into(), kind: Kind::Reply });
+    /// Show (or replace, per `tag`) a message notification with a Reply box. `icon`: a picture
+    /// file (the sender's profile picture), shown round.
+    pub fn show(&self, tag: &str, title: &str, body: &str, icon: Option<&std::path::Path>) {
+        let _ = self.tx.send(Cmd::Show { tag: tag.into(), title: title.into(), body: body.into(), kind: Kind::Reply, icon: icon.map(|p| p.to_string_lossy().into_owned()) });
     }
 
     /// A notification without a Reply box (likes, follows, comments).
-    pub fn show_plain(&self, tag: &str, title: &str, body: &str) {
-        let _ = self.tx.send(Cmd::Show { tag: tag.into(), title: title.into(), body: body.into(), kind: Kind::Plain });
+    pub fn show_plain(&self, tag: &str, title: &str, body: &str, icon: Option<&std::path::Path>) {
+        let _ = self.tx.send(Cmd::Show { tag: tag.into(), title: title.into(), body: body.into(), kind: Kind::Plain, icon: icon.map(|p| p.to_string_lossy().into_owned()) });
     }
 
     /// Ringing notification for an incoming call (tag "call"); `hide_call` takes it down.
     pub fn show_call(&self, caller: &str, video: bool) {
         let body = if video { "Incoming video call" } else { "Incoming audio call" };
-        let _ = self.tx.send(Cmd::Show { tag: "call".into(), title: caller.into(), body: body.into(), kind: Kind::Call });
+        let _ = self.tx.send(Cmd::Show { tag: "call".into(), title: caller.into(), body: body.into(), kind: Kind::Call, icon: None });
     }
 
     pub fn hide_call(&self) {
@@ -184,7 +186,9 @@ fn register_aumid() {
 }
 
 /// Toast XML; the sender name and message text come from other people, so they're escaped.
-fn toast_xml(title: &str, body: &str, kind: Kind) -> String {
+fn toast_xml(title: &str, body: &str, kind: Kind, icon: Option<&str>) -> String {
+    // Windows draws the picture round in the toast's corner (`appLogoOverride`).
+    let image = icon.map(|p| format!(r#"<image placement="appLogoOverride" hint-crop="circle" src="{}"/>"#, escape(&format!("file:///{}", p.replace('\\', "/"))))).unwrap_or_default();
     let (scenario, actions, audio) = match kind {
         Kind::Reply => (
             "",
@@ -201,7 +205,7 @@ fn toast_xml(title: &str, body: &str, kind: Kind) -> String {
         ),
     };
     format!(
-        r#"<toast launch="open"{scenario}><visual><binding template="ToastGeneric"><text hint-maxLines="1">{}</text><text>{}</text></binding></visual>{actions}{audio}</toast>"#,
+        r#"<toast launch="open"{scenario}><visual><binding template="ToastGeneric"><text hint-maxLines="1">{}</text><text>{}</text>{image}</binding></visual>{actions}{audio}</toast>"#,
         escape(title),
         escape(body)
     )
@@ -230,8 +234,8 @@ mod tests {
 
     #[test]
     fn xml_escapes_untrusted_text() {
-        assert!(!toast_xml("a", "b", Kind::Plain).contains("<input"));
-        let x = toast_xml("a<b>", "x\"&'</text><action/>\u{1}", Kind::Reply);
+        assert!(!toast_xml("a", "b", Kind::Plain, None).contains("<input"));
+        let x = toast_xml("a<b>", "x\"&'</text><action/>\u{1}", Kind::Reply, None);
         assert!(x.contains("a&lt;b&gt;"));
         assert!(x.contains("x&quot;&amp;&apos;&lt;/text&gt;&lt;action/&gt;</text>"));
         assert_eq!(x.matches("<action ").count(), 1);

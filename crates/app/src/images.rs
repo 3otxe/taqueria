@@ -132,6 +132,20 @@ pub fn original(seed: u64) -> Option<String> {
     source(seed, u32::MAX, u32::MAX)
 }
 
+/// A profile picture as a small PNG file (Windows notifications want a file to show it). Made
+/// once per picture in the temp folder; blocking (a download on a miss): call off the UI thread.
+pub fn avatar_file(seed: u64) -> Option<PathBuf> {
+    let url = source(seed, 96, 96)?;
+    let path = std::env::temp_dir().join("taqueria-avatars").join(format!("{:016x}.png", blob_key(&url)));
+    if path.exists() {
+        return Some(path);
+    }
+    let img = image::load_from_memory(&fetch(&url)?).ok()?.thumbnail(96, 96);
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    img.save_with_format(&path, image::ImageFormat::Png).ok()?;
+    Some(path)
+}
+
 /// In-memory LRU of encoded image bytes, keyed by [`blob_key`].
 #[derive(Default)]
 struct Blobs {

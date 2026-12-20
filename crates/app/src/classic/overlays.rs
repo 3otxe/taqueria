@@ -1142,6 +1142,8 @@ struct Toast {
     action: Option<(SharedString, std::rc::Rc<dyn Fn(&mut gpui_kit::App)>)>,
     /// Clicking the toast itself (a new message opens its chat).
     open: Option<std::rc::Rc<dyn Fn(&mut gpui_kit::App)>>,
+    /// Whose profile picture to show instead of the icon (a new message's sender).
+    face: Option<u64>,
     y: Animated<f32>,
     x: Animated<f32>,
     appear: Animated<f32>,
@@ -1180,8 +1182,11 @@ impl Toasts {
     }
 
     /// A toast that does `open` when clicked.
-    pub fn push_open(&mut self, title: SharedString, body: SharedString, kind: usize, open: std::rc::Rc<dyn Fn(&mut gpui_kit::App)>, cx: &mut Context<Self>) {
+    pub fn push_open(&mut self, title: SharedString, body: SharedString, kind: usize, face: Option<u64>, open: std::rc::Rc<dyn Fn(&mut gpui_kit::App)>, cx: &mut Context<Self>) {
         self.push_full(title, body, kind, None, Some(open), cx);
+        if let Some(t) = self.items.first_mut() {
+            t.face = face;
+        }
     }
 
     fn push_full(&mut self, title: SharedString, body: SharedString, kind: usize, action: Option<(SharedString, std::rc::Rc<dyn Fn(&mut gpui_kit::App)>)>, open: Option<std::rc::Rc<dyn Fn(&mut gpui_kit::App)>>, cx: &mut Context<Self>) {
@@ -1195,7 +1200,7 @@ impl Toasts {
             this.update(cx, |t, cx| t.dismiss(id, 0.0, cx)).ok();
         });
         // New toasts enter at the bottom (index 0) from slightly below.
-        self.items.insert(0, Toast { id, title, body, kind, action, open, y: Animated::new(TOAST_H * 0.5, Spring::SMOOTH), x: Animated::new(0.0, Spring::SMOOTH), appear, leaving: false, _timer: timer });
+        self.items.insert(0, Toast { id, title, body, kind, action, open, face: None, y: Animated::new(TOAST_H * 0.5, Spring::SMOOTH), x: Animated::new(0.0, Spring::SMOOTH), appear, leaving: false, _timer: timer });
         self.relayout();
         cx.notify();
     }
@@ -1316,7 +1321,10 @@ impl Render for Toasts {
                             }
                         }))
                     })
-                    .child(icon(glyph, 18., color))
+                    .child(match t.face {
+                        Some(uid) => user_avatar(&crate::classic::data::user(cx, uid).clone(), 32., window, cx).into_any_element(),
+                        None => icon(glyph, 18., color).into_any_element(),
+                    })
                     .child(
                         div()
                             .flex_1()
