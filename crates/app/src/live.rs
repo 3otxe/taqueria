@@ -888,12 +888,12 @@ impl DataSource for InstagramDataSource {
         self.client.accept_request(&self.thread(thread.id)?.fbid)
     }
 
-    fn requests(&self) -> Vec<Thread> {
+    fn requests(&self) -> (Vec<Thread>, Vec<Thread>) {
         match self.client.requests() {
-            Ok(p) => p.items.iter().map(|t| self.thread_from(t)).collect(),
+            Ok((pending, hidden)) => (pending.items.iter().map(|t| self.thread_from(t)).collect(), hidden.items.iter().map(|t| self.thread_from(t)).collect()),
             Err(e) => {
                 eprintln!("[live] requests: {e}");
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         }
     }
@@ -985,6 +985,7 @@ impl DataSource for InstagramDataSource {
             segments: shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(),
             videos: shown.iter().map(|p| p.video_url.clone()).collect(),
             liked: shown.iter().map(|p| p.has_liked).collect(),
+            close: false,
         })
     }
 
@@ -1223,7 +1224,7 @@ impl DataSource for InstagramDataSource {
                     }
                     None => (vec![reg.users[user as usize].avatar_seed], Vec::new(), Vec::new()),
                 };
-                Story { user, seen: r.seen, segments, videos, liked }
+                Story { user, seen: r.seen, segments, videos, liked, close: r.close }
             })
             .collect()
     }

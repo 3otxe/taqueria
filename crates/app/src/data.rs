@@ -133,8 +133,9 @@ pub trait DataSource: Send + Sync + 'static {
         (Vec::new(), None)
     }
     /// The "Requests" folder of Messages.
-    fn requests(&self) -> Vec<Thread> {
-        Vec::new()
+    /// Message requests, then the hidden ones (Instagram's "Hidden requests").
+    fn requests(&self) -> (Vec<Thread>, Vec<Thread>) {
+        (Vec::new(), Vec::new())
     }
 
     // ---- Account actions. Real Instagram requests in live mode. The UI applies them
@@ -437,8 +438,8 @@ fn act_or_retry(
                 }
                 revert(cx);
                 match retry {
-                    Some(r) => crate::shell::toast_with(cx, format!("Couldn't {what}"), "Instagram didn't take it.", 3, "Retry", move |cx| r(cx)),
-                    None => crate::shell::toast(cx, format!("Couldn't {what}"), "Try again in a moment.", 3),
+                    Some(r) => crate::nav::toast_with(cx, format!("Couldn't {what}"), "Instagram didn't take it.", 3, "Retry", move |cx| r(cx)),
+                    None => crate::nav::toast(cx, format!("Couldn't {what}"), "Try again in a moment.", 3),
                 }
                 cx.refresh_windows();
             });
@@ -499,7 +500,7 @@ pub fn set_following_hint(cx: &mut App, user: u64, on: bool, private: bool) {
                         Some(b) => drop(o.requested.insert(user, b)),
                         None => drop(o.requested.remove(&user)),
                     }
-                    crate::shell::toast_with(cx, if on { "Couldn't follow" } else { "Couldn't unfollow" }, "Instagram didn't take it.", 3, "Retry", move |cx| set_following_hint(cx, user, on, private));
+                    crate::nav::toast_with(cx, if on { "Couldn't follow" } else { "Couldn't unfollow" }, "Instagram didn't take it.", 3, "Retry", move |cx| set_following_hint(cx, user, on, private));
                 }
             }
             cx.refresh_windows();
@@ -517,9 +518,9 @@ pub fn set_reposted(cx: &mut App, post: &Post, on: bool) {
     let (id, p) = (post.id, post.clone());
     let before = overrides(cx).reposted.get(&id).copied();
     cx.global_mut::<Overrides>().reposted.insert(id, on);
-    crate::shell::toast(cx, if on { "Reposted" } else { "Repost removed" }, "", 0);
+    crate::nav::toast(cx, if on { "Reposted" } else { "Repost removed" }, "", 0);
     // The Reposts tab was cached when first opened.
-    crate::profile::reload(cx);
+    crate::nav::reload_profile(cx);
     cx.refresh_windows();
     let again = p.clone();
     act_or_retry(
@@ -659,4 +660,83 @@ pub fn refresh_users(cx: &mut App) {
 pub fn user(cx: &App, id: u64) -> &User {
     let users = &cx.global::<Users>().0;
     &users[id as usize % users.len()]
+}
+
+// ---------- notifications and follow requests (shared by both interfaces) ----------
+
+use gpui_kit::AppContext as _;
+
+/// Your notifications: (items once loaded, why it came back empty). Loaded once per run when
+/// first shown; never marks anything seen on Instagram.
+pub struct Notifications(pub Option<Vec<ActivityItem>>, pub Option<String>);
+impl gpui_kit::Global for Notifications {}
+
+/// Start loading notifications (again, after a failure: `cx.remove_global` first).
+pub fn ensure_notifications(cx: &mut App) {
+    if cx.try_global::<Notifications>().is_some() {
+        return;
+    }
+    cx.set_global(Notifications(None, None));
+    let data = cx.global::<Data>().0.clone();
+    cx.spawn(async move |cx| {
+        let (items, err) = cx.background_spawn(async move { net::health::track(|| data.activity()) }).await;
+        let _ = cx.update(|cx| {
+            refresh_users(cx);
+            let err = err.filter(|_| items.is_empty());
+            cx.set_global(Notifications(Some(items), err));
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+/// People asking to follow you; `open` = the classic "Follow requests" row is expanded.
+#[derive(Default)]
+pub struct FollowRequests {
+    pub ids: Vec<u64>,
+    pub open: bool,
+}
+impl gpui_kit::Global for FollowRequests {}
+
+/// Start loading follow requests once per app run.
+pub fn ensure_follow_requests(cx: &mut App) {
+    if cx.try_global::<FollowRequests>().is_some() {
+        return;
+    }
+    cx.set_global(FollowRequests::default());
+    let data = cx.global::<Data>().0.clone();
+    cx.spawn(async move |cx| {
+        let ids = cx.background_spawn(async move { data.follow_requests() }).await;
+        let _ = cx.update(|cx| {
+            refresh_users(cx);
+            cx.global_mut::<FollowRequests>().ids = ids;
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
+/// Is `user` asking to follow you? (Starts the load on first use.)
+pub fn wants_to_follow(cx: &mut App, user: u64) -> bool {
+    ensure_follow_requests(cx);
+    cx.global::<FollowRequests>().ids.contains(&user)
+}
+
+/// Confirm / Delete: the row goes at once, and comes back with a toast if Instagram refuses.
+pub fn answer_request(user: u64, approve: bool, cx: &mut App) {
+    cx.default_global::<FollowRequests>().ids.retain(|u| *u != user);
+    cx.refresh_windows();
+    let data = cx.global::<Data>().0.clone();
+    cx.spawn(async move |cx| {
+        let res = cx.background_spawn(async move { data.answer_follow_request(user, approve) }).await;
+        if let Err(e) = res {
+            eprintln!("[action] follow request: {e}");
+            let _ = cx.update(|cx| {
+                cx.default_global::<FollowRequests>().ids.insert(0, user);
+                crate::nav::toast(cx, if approve { "Couldn't confirm request" } else { "Couldn't delete request" }, "Try again in a moment.", 3);
+                cx.refresh_windows();
+            });
+        }
+    })
+    .detach();
 }

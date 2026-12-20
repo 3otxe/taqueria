@@ -402,10 +402,18 @@ pub fn story_ring(child: impl IntoElement, side: f32, seen: bool, cx: &App) -> D
 
 /// `story_ring` whose gap matches `bg` (the surface it sits on, e.g. the DM list).
 pub fn story_ring_on(child: impl IntoElement, side: f32, seen: bool, bg: gpui_kit::Hsla, cx: &App) -> Div {
+    story_ring_close(child, side, seen, false, bg, cx)
+}
+
+/// `story_ring_on` that knows close friends: an unseen close-friends story rings solid green,
+/// whichever look is on (Instagram's rule); seen, it greys out like any other.
+pub fn story_ring_close(child: impl IntoElement, side: f32, seen: bool, close: bool, bg: gpui_kit::Hsla, cx: &App) -> Div {
     let t = theme(cx);
     let gap = if side <= 42. { 2. } else if side <= 56. { 2.5 } else if side <= 64. { 3. } else { 3.5 };
     let a = side / 2. + gap;
     let stroke = if a < 22. { 1.8 } else if a < 32. { 2.3 } else if a < 37. { 2.7 } else { 3.2 };
+    // The new interface: a seen story is a hairline, not a band (the gap grows to keep the size).
+    let (gap, stroke) = if seen && crate::ink::theme::hosting() { (gap + stroke - 1.2, 1.2) } else { (gap, stroke) };
     let layer = || div().absolute().inset_0().rounded(radius::FULL);
     let stop = |i: usize, at: f32, o: f32| linear_color_stop(t.ring_story[i].opacity(o), at);
     div()
@@ -414,7 +422,8 @@ pub fn story_ring_on(child: impl IntoElement, side: f32, seen: bool, bg: gpui_ki
         .rounded(radius::FULL)
         .flex_shrink_0()
         .when(seen, |d| d.bg(t.ring_seen))
-        .when(!seen, |d| {
+        .when(!seen && close, |d| d.bg(gpui_kit::rgb(0x1ec95a)))
+        .when(!seen && !close, |d| {
             d.child(layer().bg(linear_gradient(45., stop(0, 0.12, 1.), stop(1, 0.35, 1.))))
                 .child(layer().bg(linear_gradient(45., stop(2, 0.35, 0.), stop(2, 0.58, 1.))))
                 .child(layer().bg(linear_gradient(45., stop(3, 0.58, 0.), stop(3, 0.80, 1.))))

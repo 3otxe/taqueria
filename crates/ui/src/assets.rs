@@ -1,8 +1,8 @@
-//! Embedded fonts, icons and emoji; registers fonts and decodes emoji off the UI thread.
+//! Embedded fonts and icons (emoji: `crate::emoji`).
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{borrow::Cow, sync::Arc};
 
-use gpui_kit::{App, AssetSource, Global, RenderImage, Result, SharedString};
+use gpui_kit::{App, AssetSource, RenderImage, Result, SharedString};
 
 include!(concat!(env!("OUT_DIR"), "/assets_table.rs"));
 
@@ -22,7 +22,7 @@ pub fn icon_path(name: &str) -> SharedString {
     SharedString::from(format!("icons/{name}.svg"))
 }
 
-/// Registers DM Sans / DM Mono with the text system.
+/// Registers the bundled fonts (DM Sans Taqueria for the new interface, DM Sans / DM Mono for classic).
 pub fn register_fonts(cx: &mut App) {
     let fonts = ASSETS
         .iter()
@@ -30,64 +30,6 @@ pub fn register_fonts(cx: &mut App) {
         .map(|(_, b)| Cow::Borrowed(*b))
         .collect();
     cx.text_system().add_fonts(fonts).expect("bundled fonts must load");
-}
-
-/// Decoded Apple emoji, keyed by codepoint.
-#[derive(Default)]
-pub struct EmojiImages(pub HashMap<char, Arc<RenderImage>>);
-impl Global for EmojiImages {}
-
-impl EmojiImages {
-    pub fn get(&self, ch: char) -> Option<&Arc<RenderImage>> {
-        self.0.get(&ch)
-    }
-}
-
-/// Is this char in the bundled emoji pack?
-/// Asks the app to render an emoji that isn't bundled (Windows draws it; the result lands in
-/// `EmojiImages`). Set once by the app at startup.
-pub static EMOJI_REQUEST: std::sync::OnceLock<Box<dyn Fn(char) + Send + Sync>> = std::sync::OnceLock::new();
-
-/// Bundled, or a pictograph Windows can draw (rendered on demand via `EMOJI_REQUEST`).
-pub fn has_emoji(ch: char) -> bool {
-    bundled_emoji(ch) || (ch as u32) >= 0x1F000 || (0x2600..=0x27BF).contains(&(ch as u32))
-}
-
-fn bundled_emoji(ch: char) -> bool {
-    static SET: std::sync::OnceLock<std::collections::HashSet<char>> = std::sync::OnceLock::new();
-    SET.get_or_init(|| {
-        ASSETS
-            .iter()
-            .filter_map(|(p, _)| p.strip_prefix("emoji/")?.strip_suffix(".png"))
-            .filter_map(|hex| char::from_u32(u32::from_str_radix(hex, 16).ok()?))
-            .collect()
-    })
-    .contains(&ch)
-}
-
-/// Decode the emoji pack on a worker, then install it as a global.
-pub fn load_emoji(cx: &mut App) {
-    cx.set_global(EmojiImages::default());
-    let task = cx.background_executor().spawn(async move {
-        let mut map = HashMap::new();
-        for (path, bytes) in ASSETS.iter().filter(|(p, _)| p.starts_with("emoji/")) {
-            let hex = path.trim_start_matches("emoji/").trim_end_matches(".png");
-            let Some(ch) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) else { continue };
-            if let Some(img) = decode_png(bytes) {
-                map.insert(ch, img);
-            }
-        }
-        map
-    });
-    cx.spawn(async move |cx| {
-        let map = task.await;
-        cx.update(|cx| {
-            // Keep emoji Windows rendered while the bundled set was decoding.
-            cx.default_global::<EmojiImages>().0.extend(map);
-            cx.refresh_windows();
-        });
-    })
-    .detach();
 }
 
 /// PNG bytes → BGRA RenderImage. Call only from a background thread.

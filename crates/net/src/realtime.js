@@ -139,6 +139,18 @@
     send();
     presenceHooked = true;
   };
+  // A new message: Instagram's client emits this the moment one lands on its socket (it's what
+  // drives its own notifications). Sent straight away, not throttled: only the thread, so Lumen
+  // fetches exactly that chat.
+  let messageHooked = false;
+  const hookMessages = () => {
+    req("getIGDNotificationEventEmitter")().addListener("newMessage", (m) => {
+      try {
+        if (m && m.threadFbid != null) post({ type: "msg", thread: String(m.threadFbid) });
+      } catch {}
+    });
+    messageHooked = true;
+  };
   const hooks = setInterval(() => {
     if (typeof window.require !== "function") return;
     try {
@@ -147,7 +159,10 @@
     try {
       if (!presenceHooked) hookPresence();
     } catch {}
-    if (typingHooked && presenceHooked) clearInterval(hooks);
+    try {
+      if (!messageHooked) hookMessages();
+    } catch {}
+    if (typingHooked && presenceHooked && messageHooked) clearInterval(hooks);
   }, 2000);
   // Instagram's composer calls this with the thread fbid; it only ever does it in 1:1 chats.
   window.__lumenTyping = (thread, on) => {

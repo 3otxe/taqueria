@@ -137,6 +137,8 @@ pub struct Story {
     pub videos: Vec<Option<String>>,
     /// Per segment: you already liked it (live data). Shorter than `segments` = not liked.
     pub liked: Vec<bool>,
+    /// The newest unseen frame is for close friends only (Instagram's green ring).
+    pub close: bool,
 }
 
 pub const REACTIONS: [char; 6] = ['❤', '😂', '😮', '😢', '😡', '👍'];
@@ -195,13 +197,19 @@ pub fn day_label(at: i64) -> String {
     }
 }
 
+/// Clock time of day: "3:42 PM".
+pub fn clock(at: i64) -> String {
+    let secs = local(at).rem_euclid(86_400);
+    let (h, min) = (secs / 3600, secs % 3600 / 60);
+    format!("{}:{min:02} {}", (h + 11) % 12 + 1, if h < 12 { "AM" } else { "PM" })
+}
+
 /// Chat time break: "3:42 PM" (today), "Mon 3:42 PM" (this week), "Mar 4, 3:42 PM" (this year),
 /// else "3/4/2025, 3:42 PM". UTC, like the rest of the mock clock.
 pub fn time_break_label(at: i64) -> String {
+    let clock = clock(at);
     let at = local(at);
-    let (day, secs) = (day_index(at), at.rem_euclid(86_400));
-    let (h, min) = (secs / 3600, secs % 3600 / 60);
-    let clock = format!("{}:{min:02} {}", (h + 11) % 12 + 1, if h < 12 { "AM" } else { "PM" });
+    let day = day_index(at);
     let (y, m, d) = civil(day);
     const W: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

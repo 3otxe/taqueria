@@ -195,6 +195,8 @@ pub struct TrayReel {
     pub username: String,
     pub avatar_url: String,
     pub seen: bool,
+    /// An unseen close-friends ("besties") story: Instagram rings it green.
+    pub close: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1158,7 +1160,9 @@ impl Client {
     }
 
     pub fn set_story_like(&self, media_pk: &str, on: bool) -> Result<(), String> {
-        self.call(if on { STORY_LIKE } else { STORY_UNLIKE }, &json!({ "input": { "media_id": media_pk } })).map(drop)
+        // A refused like answers with a null root, not an error: check it so the heart reverts.
+        let vars = json!({ "input": { "media_id": media_pk } });
+        if on { self.mutate(STORY_LIKE, &vars, "xig_send_story_like") } else { self.mutate(STORY_UNLIKE, &vars, "xig_unsend_story_like") }.map(drop)
     }
 
     /// Reply to a story frame in DMs: into your thread with them, or to them by user id.
@@ -1175,8 +1179,8 @@ impl Client {
         self.mutate(STORY_REPLY, &vars, "direct_story_share_reply_with_slide_message_response").map(drop)
     }
 
-    /// The "Requests" folder.
-    pub fn requests(&self) -> Result<Page<InboxThread>, String> {
+    /// The "Requests" folder, and its "Hidden requests" (Instagram's SPAM folder, same answer).
+    pub fn requests(&self) -> Result<(Page<InboxThread>, Page<InboxThread>), String> {
         let t = self.tokens()?;
         let device = t.device_id.clone().ok_or("home page had no IGDMqttWebDeviceID")?;
         let mut vars = json!({ "device_id_for_iris_subscription": device });
@@ -1184,7 +1188,8 @@ impl Client {
         // A timestamp, not a flag: requests from the last 30 days.
         let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
         vars["__relay_internal__pv__IGD30DayAgoTimestampMsrelayprovider"] = (now_ms - 30 * 24 * 3600 * 1000).into();
-        Ok(parse_inbox(&self.call(REQUESTS, &vars)?))
+        let v = self.call(REQUESTS, &vars)?;
+        Ok((parse_inbox(&v), parse_mailbox(&v["data"]["spamMailbox"])))
     }
 
     pub fn accept_request(&self, thread_fbid: &str) -> Result<(), String> {
@@ -1911,6 +1916,7 @@ pub fn parse_tray(v: &Value) -> Vec<TrayReel> {
             avatar_url: s(&r["user"]["profile_pic_url"]),
             // `seen` is the timestamp the viewer reached; caught up when it covers the latest item.
             seen: r["seen"].as_i64().unwrap_or(0) >= r["latest_reel_media"].as_i64().unwrap_or(i64::MAX),
+            close: r["has_besties_media"].as_bool().unwrap_or(false) || r["latest_besties_reel_media"].as_i64().is_some_and(|b| b > r["seen"].as_i64().unwrap_or(0)),
         })
         .collect()
 }
@@ -1945,8 +1951,14 @@ pub fn reaction_preview(snippet: &str, mine: bool, group: bool, reactor: Option<
 }
 
 pub fn parse_inbox(v: &Value) -> Page<InboxThread> {
-    // Inbox: `get_slide_mailbox_for_iris_subscription`; older pages: `fetch__SlideMailbox`; requests folder: `get_slide_mailbox`.
-    let root = ["get_slide_mailbox_for_iris_subscription", "fetch__SlideMailbox", "get_slide_mailbox"].iter().map(|k| &v["data"][*k]).find(|r| r.is_object()).unwrap_or(&Value::Null);
+    // Inbox: `get_slide_mailbox_for_iris_subscription`; older pages: `fetch__SlideMailbox`; requests
+    // folder: `get_slide_mailbox`, aliased `pendingMailbox` next to the hidden ones' `spamMailbox`.
+    let root = ["get_slide_mailbox_for_iris_subscription", "fetch__SlideMailbox", "get_slide_mailbox", "pendingMailbox"].iter().map(|k| &v["data"][*k]).find(|r| r.is_object()).unwrap_or(&Value::Null);
+    parse_mailbox(root)
+}
+
+/// One mailbox object (`threads_by_folder` and its page info).
+pub fn parse_mailbox(root: &Value) -> Page<InboxThread> {
     let conn = &root["threads_by_folder"];
     let items = edges(conn)
         .filter_map(|n| {

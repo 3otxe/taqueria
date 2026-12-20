@@ -12,7 +12,6 @@ use gpui_kit::{
     LayoutId, MouseButton, MouseUpEvent, Pixels, RenderImage, SharedString, StyledText, Window, point, size,
 };
 
-use crate::assets::{EmojiImages, has_emoji};
 
 const PLACEHOLDER: char = '\u{2003}';
 /// Emoji are drawn slightly larger than 1em, like native color emoji.
@@ -22,8 +21,8 @@ pub struct EmojiText {
     text: StyledText,
     /// The laid-out string (emoji as placeholders), for finding mentions.
     out: SharedString,
-    /// (byte index of placeholder, emoji)
-    emoji: Vec<(usize, char)>,
+    /// (byte index of placeholder, emoji key)
+    emoji: Vec<(usize, String)>,
     /// (source byte index, bytes dropped there) from emoji substitution, to map source ranges.
     shifts: Vec<(usize, usize)>,
     /// Styled runs in output byte ranges; applied together at layout (StyledText keeps only one set).
@@ -39,17 +38,23 @@ pub fn emoji_text(source: impl AsRef<str>) -> EmojiText {
     let mut out = String::with_capacity(source.len());
     let mut emoji = Vec::new();
     let mut shifts = Vec::new();
-    for (i, ch) in source.char_indices() {
-        if ch == '\u{fe0f}' {
-            shifts.push((i, ch.len_utf8()));
-            continue;
-        }
-        if has_emoji(ch) {
-            emoji.push((out.len(), ch));
-            shifts.push((i, ch.len_utf8() - PLACEHOLDER.len_utf8()));
-            out.push(PLACEHOLDER);
-        } else {
-            out.push(ch);
+    for (r, key) in crate::emoji::segments(source) {
+        match key {
+            // One placeholder per emoji, however many codepoints it is (👩‍💻, 🇬🇪, 👍🏽).
+            Some(k) => {
+                emoji.push((out.len(), k));
+                shifts.push((r.start, r.len() - PLACEHOLDER.len_utf8()));
+                out.push(PLACEHOLDER);
+            }
+            None => {
+                for (i, ch) in source[r.clone()].char_indices() {
+                    if ch == '\u{fe0f}' {
+                        shifts.push((r.start + i, ch.len_utf8()));
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            }
         }
     }
     let out = SharedString::from(out);
@@ -107,10 +112,17 @@ impl EmojiText {
     }
 }
 
-/// Splits text into "only emoji" (rendered big) vs normal.
-pub fn emoji_only(source: &str) -> Option<Vec<char>> {
-    let chars: Vec<char> = source.chars().filter(|c| *c != '\u{fe0f}' && !c.is_whitespace()).collect();
-    (!chars.is_empty() && chars.len() <= 3 && chars.iter().all(|c| has_emoji(*c))).then_some(chars)
+/// Up to three emoji and nothing else (rendered big): their keys.
+pub fn emoji_only(source: &str) -> Option<Vec<String>> {
+    let mut keys = Vec::new();
+    for (r, key) in crate::emoji::segments(source) {
+        match key {
+            Some(k) => keys.push(k),
+            None if source[r].trim().is_empty() => {}
+            None => return None,
+        }
+    }
+    (!keys.is_empty() && keys.len() <= 3).then_some(keys)
 }
 
 impl Element for EmojiText {
@@ -152,21 +164,15 @@ impl Element for EmojiText {
         if self.emoji.is_empty() {
             return Vec::new();
         }
-        let Some(images) = cx.try_global::<EmojiImages>() else { return Vec::new() };
-        let layout = self.text.layout();
+        let layout = self.text.layout().clone();
         let line_height = layout.line_height();
         let em = window.text_style().font_size.to_pixels(window.rem_size());
         let side = em * EMOJI_SCALE;
         self.emoji
             .iter()
-            .filter_map(|(ix, ch)| {
+            .filter_map(|(ix, key)| {
                 let pos = layout.position_for_index(*ix)?;
-                let Some(img) = images.get(*ch).cloned() else {
-                    if let Some(request) = crate::assets::EMOJI_REQUEST.get() {
-                        request(*ch);
-                    }
-                    return None;
-                };
+                let img = crate::emoji::image(key, cx)?;
                 let origin = point(pos.x + (em - side) / 2., pos.y + (line_height - side) / 2.);
                 Some((Bounds::new(origin, size(side, side)), img))
             })

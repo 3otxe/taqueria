@@ -1,5 +1,5 @@
 //! Interruptible spring animation for GPUI, parameterized SwiftUI-style by
-//! `response` (seconds) and `damping` fraction (0–1).
+//! `response` (seconds) and `damping` fraction (0–1), plus fixed-duration [`Tween`]s.
 //!
 //! Integration uses GPUI's analytic [`SpringConfig::step`], so a step is exact
 //! for any frame delta and retargeting keeps both position and velocity.
@@ -70,7 +70,10 @@ pub fn reduced_motion() -> bool {
 /// Duration of the reduced-motion crossfade.
 pub const REDUCED_FADE: Duration = Duration::from_millis(120);
 /// Longest frame delta fed to a spring; larger gaps (window hidden, debugger) are clamped.
-const MAX_DT: f32 = 1.0 / 20.0;
+pub(crate) const MAX_DT: f32 = 1.0 / 20.0;
+
+mod tween;
+pub use tween::{Ease, Tween, ms};
 
 // ---------- animatable values ----------
 

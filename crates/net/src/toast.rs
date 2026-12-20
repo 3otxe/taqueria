@@ -189,7 +189,8 @@ fn toast_xml(title: &str, body: &str, kind: Kind) -> String {
         Kind::Reply => (
             "",
             r#"<actions><input id="reply" type="text" placeHolderContent="Reply…"/><action content="Send" arguments="reply" hint-inputId="reply" activationType="foreground"/></actions>"#,
-            r#"<audio src="ms-winsoundevent:Notification.IM"/>"#,
+            // Messages: taqueria plays its own sound (Windows can't take a custom one for unpackaged apps).
+            r#"<audio silent="true"/>"#,
         ),
         Kind::Plain => ("", "", r#"<audio src="ms-winsoundevent:Notification.IM"/>"#),
         // Windows' own call toast and looping ringtone: no ringtone file, nothing kept in memory.

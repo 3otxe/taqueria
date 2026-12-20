@@ -664,6 +664,12 @@ unsafe fn setup_realtime(c: &ICoreWebView2Controller, env: &ICoreWebView2Environ
                     let kind = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["type"].as_str().map(str::to_owned));
                     match kind.as_deref() {
                         Some("rt") => with_host(|h| (h.on_event)(Event::Realtime)),
+                        Some("msg") => {
+                            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+                            if let Some(thread) = v["thread"].as_str().filter(|t| !t.is_empty()) {
+                                with_host(|h| (h.on_event)(Event::NewMessage { thread: thread.to_owned() }));
+                            }
+                        }
                         Some("call") => {
                             let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
                             eprintln!("[net] call from inbox page: {}", if v["ringing"].is_string() { "ringing" } else if v["ringEnded"].is_boolean() { "ring ended" } else { "open" });

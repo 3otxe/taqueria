@@ -114,6 +114,8 @@ enum Ctl {
     Thread(Option<String>),
     Socket(bool),
     Poke,
+    /// A message landed in this thread: the inbox now, and that chat first if it's open.
+    Message(String),
     Stop,
 }
 
@@ -148,6 +150,8 @@ impl Watch {
                 let mut settle = 0u8;
                 // Same for the inbox: a poke can arrive before Instagram's inbox query shows the change.
                 let mut inbox_settle = 0u8;
+                // A message for the open chat: fetch it before the inbox this round.
+                let mut thread_first = false;
                 loop {
                     // Unfocused: only the (slower) inbox timer runs, plus re-checks after a poke.
                     let thread_on = open.is_some() && (focused || settle > 0);
@@ -192,11 +196,29 @@ impl Watch {
                             continue;
                         }
                         Ok(Ctl::Poke) => continue,
+                        // The open chat got a message: fetch it before the inbox (it's what's on screen).
+                        Ok(Ctl::Message(t)) if backoff.is_zero() => {
+                            next_inbox = Instant::now();
+                            inbox_settle = SETTLE_TRIES;
+                            if open.as_deref() == Some(t.as_str()) {
+                                next_thread = Instant::now();
+                                settle = SETTLE_TRIES;
+                                thread_first = true;
+                            }
+                            continue;
+                        }
+                        Ok(Ctl::Message(_)) => continue,
                         Err(RecvTimeoutError::Timeout) => {}
                     }
                     let now = Instant::now();
                     let mut failed = None;
-                    if now >= next_inbox
+                    // Thread first: the inbox waits for the next turn of the loop (a moment later).
+                    let inbox_wait = std::mem::take(&mut thread_first) && open.is_some() && now >= next_thread;
+                    if inbox_wait {
+                        next_inbox = next_inbox.max(now + Duration::from_millis(1));
+                    }
+                    if inbox_wait {
+                    } else if now >= next_inbox
                         && let Err(when) = inbox_budget.take(now)
                     {
                         next_inbox = when;
@@ -288,6 +310,12 @@ impl Watch {
 static LIVE: std::sync::Mutex<Vec<mpsc::Sender<Ctl>>> = std::sync::Mutex::new(Vec::new());
 /// Instagram's chat socket is connected (watches started later read it too).
 static SOCKET: AtomicBool = AtomicBool::new(false);
+
+/// A message landed in `thread` (Instagram's client said so): every watch fetches it now. Still
+/// within the request budgets, so a burst of messages can't turn into a burst of queries.
+pub fn new_message(thread: &str) {
+    LIVE.lock().unwrap().retain(|tx| tx.send(Ctl::Message(thread.to_owned())).is_ok());
+}
 
 /// Instagram pushed something: every watch checks now (stopped ones drop out).
 pub fn poke_all() {

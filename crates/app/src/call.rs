@@ -1,6 +1,5 @@
-//! Voice calls. Instagram's own call page runs hidden
-//! in the net crate and does the media; this keeps the call's state and draws taqueria's call UI:
-//! the incoming ring card, the panel above an open chat, and the compact strip elsewhere.
+//! Voice calls. Instagram's own call page runs hidden in the net crate and does the media; this
+//! keeps the call's state and actions. Each interface draws it (classic: `classic::call_ui`).
 
 use std::{
     sync::{Arc, Mutex},
@@ -8,23 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{AnyElement, App, Global, InteractiveElement as _, IntoElement, ParentElement, RenderImage, StatefulInteractiveElement as _, Styled, StyledImage as _, Task, Window, div, img, prelude::FluentBuilder};
+use gpui_kit::{App, Global, RenderImage, Task};
 use mock::Thread;
 use net::CallEvent;
-use ui::{IconButton, Pressable, Type, TypeExt as _, icon, px, radius, theme};
 
-use crate::{
-    data::{Data, user},
-    widgets::user_avatar,
-};
+use crate::data::{Data, user};
 
 /// Unanswered outgoing calls give up after this, like Instagram.
 const RING_TIMEOUT: Duration = Duration::from_secs(45);
-/// Sicnorp's colour (the third ring button and the "Sicnorped" strip).
-fn sicnorp_color() -> gpui_kit::Hsla {
-    gpui_kit::rgb(0x4c1fe0).into()
-}
-
 /// "Call ended" stays on screen this long before the UI goes away.
 const ENDED_FOR: Duration = Duration::from_millis(1500);
 
@@ -59,56 +49,56 @@ pub struct Call {
     pub camera_available: bool,
     pub camera_on: bool,
     /// Everyone else in the call (one in a 1:1), and your self view's newest frame.
-    peers: Vec<Peer>,
+    pub(crate) peers: Vec<Peer>,
     /// A group call. A 1:1 call's other side can arrive as several streams (audio and video
     /// apart), which are all the same person, so they're shown as one.
-    group: bool,
-    frame_me: Option<Arc<RenderImage>>,
+    pub(crate) group: bool,
+    pub(crate) frame_me: Option<Arc<RenderImage>>,
     /// Your self-view frame is being decoded (newer ones are dropped meanwhile).
-    me_decoding: bool,
+    pub(crate) me_decoding: bool,
     /// The incoming call is a video call (Instagram's ring dialog says so).
     pub incoming_video: bool,
     /// Panel layout: the focused tile (0 you, 1 them), hide tiles without video, and the panel's
     /// height (dragged by its bottom edge; drag = (pointer y, height) at mouse-down).
-    focus: Option<usize>,
-    hide_nonvideo: bool,
-    panel_h: f32,
-    drag: Option<(f32, f32)>,
+    pub(crate) focus: Option<usize>,
+    pub(crate) hide_nonvideo: bool,
+    pub(crate) panel_h: f32,
+    pub(crate) drag: Option<(f32, f32)>,
     /// Frames shown per side since `shown_since` (frame-rate diagnostics, logged every 3 s).
     shown: [u32; 2],
     /// Every frame decoded this call, as a clock for `Peer::frame_at`.
     frames: u64,
     shown_since: Option<Instant>,
-    since: Option<Instant>,
+    pub(crate) since: Option<Instant>,
     toasts: Option<net::toast::Toasts>,
     /// The "calling…" tone while the other side rings; dropping it stops it.
     ringback: Option<net::media::Player>,
     /// Mics, cameras and speakers the call page can use: (kind, id, label).
-    devices: Vec<(String, String, String)>,
+    pub(crate) devices: Vec<(String, String, String)>,
     /// Your screen is going out in place of your camera.
     pub sharing: bool,
     /// The call is in the pop-out (set before its window exists, which draws before
     /// `open_window` returns), and that window, to close it.
-    popped: bool,
-    popout: Option<gpui_kit::AnyWindowHandle>,
+    pub(crate) popped: bool,
+    pub(crate) popout: Option<gpui_kit::AnyWindowHandle>,
     _tick: Option<Task<()>>,
 }
 impl Global for Call {}
 
 /// Someone else in the call, by their media stream id.
 #[derive(Default)]
-struct Peer {
-    id: String,
+pub(crate) struct Peer {
+    pub(crate) id: String,
     /// As Instagram's call page labels them (empty until it does).
-    name: String,
+    pub(crate) name: String,
     /// Their taqueria user, when the name matches someone in the chat.
-    user: Option<u64>,
-    video: bool,
-    speaking: bool,
-    frame: Option<Arc<RenderImage>>,
+    pub(crate) user: Option<u64>,
+    pub(crate) video: bool,
+    pub(crate) speaking: bool,
+    pub(crate) frame: Option<Arc<RenderImage>>,
     /// When `frame` last changed (a counter): in a 1:1 the live stream wins over a stale one.
-    frame_at: u64,
-    decoding: bool,
+    pub(crate) frame_at: u64,
+    pub(crate) decoding: bool,
 }
 
 impl Call {
@@ -120,16 +110,16 @@ impl Call {
         &mut self.peers[i]
     }
 
-    fn any_speaking(&self) -> bool {
+    pub(crate) fn any_speaking(&self) -> bool {
         self.peers.iter().any(|p| p.speaking)
     }
 
-    fn any_video(&self) -> bool {
+    pub(crate) fn any_video(&self) -> bool {
         self.peers.iter().any(|p| p.video)
     }
 
     /// Who a peer is and what to call them: in a 1:1 it's the person you called.
-    fn who(&self, p: &Peer) -> (Option<u64>, String) {
+    pub(crate) fn who(&self, p: &Peer) -> (Option<u64>, String) {
         let one = !self.group || self.peers.len() <= 1;
         // 1:1: always the person you called (the page text near a tile can be the call's title).
         if one {
@@ -226,7 +216,7 @@ fn apply(e: CallEvent, cx: &mut App) {
             c.group = thread.is_none();
             // Like Discord: an incoming call brings taqueria up, even from minimized or the tray.
             net::tray::show_main_window();
-            crate::shell::bring_to_front(cx);
+            crate::nav::bring_to_front(cx);
         }
         CallEvent::Ringing { .. } => {}
         CallEvent::RingEnded => {
@@ -302,7 +292,7 @@ fn apply(e: CallEvent, cx: &mut App) {
                 .detach();
             }
             if let Some(e) = error {
-                crate::shell::toast(cx, "Couldn't share your screen", e, 3);
+                crate::nav::toast(cx, "Couldn't share your screen", e, 3);
             }
         }
     }
@@ -374,7 +364,7 @@ pub fn toggle_camera(cx: &mut App) {
     cx.global::<Data>().0.clone().call_cmd(if on { "camera-on" } else { "camera-off" });
 }
 
-const PANEL_H: f32 = 300.;
+pub(crate) const PANEL_H: f32 = 300.;
 
 pub fn resizing(cx: &App) -> bool {
     cx.try_global::<Call>().is_some_and(|c| c.drag.is_some())
@@ -394,7 +384,7 @@ pub fn resize_to(y: f32, held: bool, cx: &mut App) {
     cx.refresh_windows();
 }
 
-fn toggle_focus(cx: &mut App, i: usize) {
+pub(crate) fn toggle_focus(cx: &mut App, i: usize) {
     let c = cx.global_mut::<Call>();
     c.focus = if c.focus == Some(i) { None } else { Some(i) };
     cx.refresh_windows();
@@ -403,73 +393,8 @@ fn toggle_focus(cx: &mut App, i: usize) {
 /// Back to the call's chat, with its full panel (the strip's maximize button).
 pub fn open(cx: &mut App) {
     if let Some(id) = cx.global::<Call>().thread {
-        crate::shell::open_thread(cx, id);
+        crate::nav::open_thread(cx, id);
     }
-}
-
-/// Pick the call's mic, camera or speaker; ✓ marks the one in use (saved for the next call too).
-fn devices_menu(at: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut App) {
-    let saved = crate::settings::call_devices();
-    let mut items = Vec::new();
-    for (kind, which, title) in [("audioinput", "mic", "Microphone"), ("videoinput", "cam", "Camera"), ("audiooutput", "speaker", "Speaker")] {
-        let list: Vec<_> = cx.global::<Call>().devices.iter().filter(|d| d.0 == kind).cloned().collect();
-        if list.is_empty() {
-            continue;
-        }
-        let current = saved[which].as_str().unwrap_or("default").to_owned();
-        items.push(crate::ctxmenu::header(title));
-        for (i, (_, id, label)) in list.into_iter().enumerate() {
-            // Windows' default is listed as "Default - <device>"; say "Default (<device>)".
-            let label = label.strip_prefix("Default - ").map_or(label.clone(), |d| format!("Default ({d})"));
-            let on = id == current || (current == "default" && i == 0);
-            items.push(
-                crate::ctxmenu::item(label, move |cx| {
-                    crate::settings::set_call_device(which, &id);
-                    cx.global::<Data>().0.clone().call_cmd(&format!("device:{kind}:{id}"));
-                })
-                .checked(on),
-            );
-        }
-    }
-    crate::shell::context_menu(cx, at, items);
-}
-
-/// The call in its own small always-on-top window (bottom right), to keep beside a game.
-pub fn pop_out(cx: &mut App) {
-    if cx.global::<Call>().popped {
-        return;
-    }
-    cx.global_mut::<Call>().popped = true;
-    let size = gpui_kit::size(px(480.), px(340.));
-    let origin = cx.primary_display().map(|d| {
-        let b = d.bounds();
-        gpui_kit::point(b.origin.x + b.size.width - size.width - px(24.), b.origin.y + b.size.height - size.height - px(72.))
-    });
-    let options = gpui_kit::WindowOptions {
-        window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(origin.unwrap_or_default(), size))),
-        kind: gpui_kit::WindowKind::PopUp,
-        // No title bar at all: a reserved one sat over our own drag bar.
-        titlebar: None,
-        ..Default::default()
-    };
-    let opened = cx.open_window(options, |window, cx| {
-        // Closed by Alt+F4: the call goes back into the app.
-        window.on_window_should_close(cx, |_, cx| {
-            let c = cx.global_mut::<Call>();
-            (c.popped, c.popout) = (false, None);
-            cx.refresh_windows();
-            true
-        });
-        gpui_kit::AppContext::new(cx, |_| Popout)
-    });
-    match opened {
-        Ok(w) => cx.global_mut::<Call>().popout = Some(w.into()),
-        Err(e) => {
-            eprintln!("[call] pop out: {e}");
-            cx.global_mut::<Call>().popped = false;
-        }
-    }
-    cx.refresh_windows();
 }
 
 /// Close the pop-out; the call shows in the app again.
@@ -482,49 +407,8 @@ pub fn pop_in(cx: &mut App) {
 }
 
 /// The call is popped out and this isn't the pop-out drawing: show it there only.
-fn elsewhere(c: &Call, in_popout: bool) -> bool {
+pub(crate) fn elsewhere(c: &Call, in_popout: bool) -> bool {
     c.popped && !in_popout
-}
-
-struct Popout;
-
-impl gpui_kit::Render for Popout {
-    fn render(&mut self, window: &mut Window, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
-        let t = theme(cx).clone();
-        let w = f32::from(ui::zoom::viewport(window).width);
-        let c = cx.global::<Call>();
-        let (name, thread) = (c.name.clone(), c.thread);
-        let body = match thread {
-            Some(id) => panel(id, w, true, window, cx),
-            None => strip(true, window, cx),
-        };
-        div()
-            .size_full()
-            .bg(t.bg_app)
-            .border_1()
-            .border_color(t.border_subtle)
-            .flex()
-            .flex_col()
-            .child(
-                // Drag bar: the window has no frame of its own.
-                div()
-                    .id("popout-bar")
-                    .h(px(32.))
-                    .px_2()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .child(div().flex_1().h_full().flex().items_center().window_control_area(gpui_kit::WindowControlArea::Drag).type_style(Type::Caption).text_color(t.text_secondary).child(name))
-                    .child(IconButton::new("popout-back", "maximize-2").side(14.).tooltip("Back to taqueria").on_click(|_, window, cx| {
-                        // Close this window itself, whether or not its handle was recorded.
-                        pop_in(cx);
-                        window.remove_window();
-                        net::tray::show_main_window();
-                        open(cx);
-                    })),
-            )
-            .child(div().flex_1().min_h_0().flex().items_center().justify_center().children(body))
-    }
 }
 
 fn hotkey(h: net::hotkey::Hotkey, cx: &mut App) {
@@ -598,13 +482,13 @@ pub fn is_active(cx: &App) -> bool {
 /// Call this chat (voice). Rings the other side.
 pub fn start(cx: &mut App, thread: &Thread) {
     if is_active(cx) {
-        return crate::shell::toast(cx, "You're already in a call", "Hang up first.", 2);
+        return crate::nav::toast(cx, "You're already in a call", "Hang up first.", 2);
     }
     // A call's start-up (Instagram's call page, camera) is the biggest memory jump: make room first.
     crate::budget::trim(cx, "call starting");
     let data = cx.global::<Data>().0.clone();
     if let Err(e) = data.call_start(thread, false) {
-        return crate::shell::toast(cx, "Couldn't start the call", e, 3);
+        return crate::nav::toast(cx, "Couldn't start the call", e, 3);
     }
     let name = thread.title.clone().unwrap_or_else(|| user(cx, thread.user).username.to_string());
     let c = cx.global_mut::<Call>();
@@ -618,7 +502,7 @@ pub fn start(cx: &mut App, thread: &Thread) {
             let c = cx.global::<Call>();
             if c.thread == Some(id) && c.phase == Phase::Outgoing {
                 hang_up(cx);
-                crate::shell::toast(cx, "No answer", "", 2);
+                crate::nav::toast(cx, "No answer", "", 2);
             }
         });
     })
@@ -687,7 +571,7 @@ pub fn toggle_deafen(cx: &mut App) {
     cx.refresh_windows();
 }
 
-fn status(c: &Call) -> String {
+pub(crate) fn status(c: &Call) -> String {
     match c.phase {
         Phase::Incoming if c.incoming_video => "Incoming video call…".into(),
         Phase::Incoming => "Incoming audio call…".into(),
@@ -701,350 +585,4 @@ fn status(c: &Call) -> String {
         Phase::Ended => "Call ended".into(),
         Phase::Idle => String::new(),
     }
-}
-
-/// An avatar with Discord's green speaking ring.
-fn face(id: Option<u64>, side: f32, speaking: bool, window: &mut Window, cx: &mut App) -> gpui_kit::Div {
-    let t = theme(cx).clone();
-    let inner = match id {
-        Some(u) => {
-            let u = user(cx, u).clone();
-            user_avatar(&u, side, window, cx).into_any_element()
-        }
-        None => div().size(px(side)).rounded(radius::FULL).bg(t.surface3).flex().items_center().justify_center().child(icon("phone", side * 0.4, t.text_secondary)).into_any_element(),
-    };
-    div().p(px(3.)).rounded(radius::FULL).border_2().border_color(if speaking { t.success } else { gpui_kit::transparent_black() }).child(inner)
-}
-
-fn controls(cx: &App) -> gpui_kit::Div {
-    let t = theme(cx).clone();
-    let c = cx.global::<Call>();
-    let live = !matches!(c.phase, Phase::Ended | Phase::Incoming);
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .when(live, |d| {
-            d.child(
-                IconButton::new("call-mute", "mic")
-                    .color(if c.muted { t.danger } else { t.text })
-                    .fill(t.surface3)
-                    .tooltip(if c.muted { "Unmute" } else { "Mute" })
-                    .on_click(|_, _, cx| toggle_mute(cx)),
-            )
-            .child(
-                IconButton::new("call-deafen", if c.deafened { "volume-x" } else { "volume-2" })
-                    .color(if c.deafened { t.danger } else { t.text })
-                    .fill(t.surface3)
-                    .tooltip(if c.deafened { "Undeafen" } else { "Deafen" })
-                    .on_click(|_, _, cx| toggle_deafen(cx)),
-            )
-            // Instagram allows the camera only in video calls (a voice call can't add it on web).
-            .when(c.camera_available, |d| {
-                d.child(
-                    IconButton::new("call-camera", if c.camera_on { "video" } else { "video-off" })
-                        .color(if c.camera_on { t.text } else { t.text_secondary })
-                        .fill(if c.camera_on { t.surface4 } else { t.surface3 })
-                        .tooltip(if c.camera_on { "Turn off camera" } else { "Turn on camera" })
-                        .on_click(|_, _, cx| toggle_camera(cx)),
-                )
-            })
-        })
-        // Screen share swaps out your camera, so like the camera it's for video calls.
-        .when(live && c.camera_available, |d| {
-            let on = c.sharing;
-            d.child(
-                IconButton::new("call-share", if on { "monitor-x" } else { "monitor-up" })
-                    .color(if on { t.success } else { t.text })
-                    .fill(if on { t.surface4 } else { t.surface3 })
-                    .tooltip(if on { "Stop sharing your screen" } else { "Share your screen" })
-                    .on_click(move |_, _, cx| cx.global::<Data>().0.clone().call_cmd(if on { "share-off" } else { "share-on" })),
-            )
-        })
-        .when(live && !c.devices.is_empty(), |d| {
-            d.child(IconButton::new("call-devices", "settings").color(t.text).fill(t.surface3).tooltip("Mic, camera and speaker").on_click(|e, _, cx| devices_menu(e.position(), cx)))
-        })
-        .when(live && !c.popped, |d| {
-            d.child(IconButton::new("call-popout", "picture-in-picture-2").color(t.text).fill(t.surface3).tooltip("Pop out (stays on top)").on_click(|_, _, cx| pop_out(cx)))
-        })
-        .when(c.phase != Phase::Ended, |d| {
-            d.child(IconButton::new("call-hangup", "phone").color(gpui_kit::white()).fill(t.danger).tooltip("Hang up").on_click(|_, _, cx| hang_up(cx)))
-        })
-}
-
-/// Width / height of a call frame (16:9 for a tile without video).
-fn aspect(frame: &Option<Arc<RenderImage>>) -> f32 {
-    frame.as_ref().map_or(16. / 9., |f| {
-        let s = f.size(0);
-        (s.width.0 as f32 / (s.height.0 as f32).max(1.)).clamp(0.4, 2.4)
-    })
-}
-
-/// One participant, Discord-style. The tile takes its video's own shape (a portrait phone camera is a
-/// portrait tile, shown whole) so the picture fills it exactly and the rounded corners sit on the
-/// video's real edges. No video: avatar on a tinted 16:9 tile. Green ring while speaking; name and a
-/// muted badge bottom-left.
-fn tile(id: gpui_kit::ElementId, who: Option<u64>, label: String, frame: Option<Arc<RenderImage>>, speaking: bool, muted: bool, h: f32, window: &mut Window, cx: &mut App) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let t = theme(cx).clone();
-    let w = (h * aspect(&frame)).round();
-    let body = match frame {
-        Some(f) => img(gpui_kit::ImageSource::Render(f)).size_full().rounded(radius::LG).object_fit(gpui_kit::ObjectFit::Cover).into_any_element(),
-        None => div().size_full().rounded(radius::LG).bg(t.surface3).flex().items_center().justify_center().child(face(who, (h * 0.42).round().min(80.), false, window, cx)).into_any_element(),
-    };
-    div()
-        .id(id)
-        .relative()
-        .w(px(w))
-        .h(px(h))
-        .flex_shrink_0()
-        .child(body)
-        // The ring sits on top so video never covers it.
-        .child(div().absolute().inset_0().rounded(radius::LG).border_2().border_color(if speaking { t.success } else { gpui_kit::transparent_black() }))
-        .child(
-            div()
-                .absolute()
-                .left(px(8.))
-                .bottom(px(8.))
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(radius::MD)
-                .bg(gpui_kit::hsla(0., 0., 0., 0.55))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .when(muted, |d| d.child(icon("mic", 12., t.danger)))
-                .child(div().type_style(Type::Caption).text_color(gpui_kit::white()).child(label)),
-        )
-}
-
-/// The call panel above an open chat (Discord's DM call view). Nobody on camera: the two faces.
-/// Any video: equal 16:9 tiles side by side; click one to focus it (big, the other a small strip
-/// tile); right-click for "Show non-video participants". Drag the bottom edge to resize.
-pub fn panel(thread: u64, pane_w: f32, in_popout: bool, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
-    let c = cx.try_global::<Call>()?;
-    if c.phase == Phase::Idle || c.thread != Some(thread) || elsewhere(c, in_popout) {
-        return None;
-    }
-    let t = theme(cx).clone();
-    let me = user(cx, 0).username.to_string();
-    let line = status(c);
-    let mine = c.frame_me.clone().filter(|_| c.camera_on);
-    let (me_on, muted) = (c.me_speaking, c.muted);
-    // Everyone else: (who, label, frame, speaking). Before anyone joins, the person you're calling.
-    let others: Vec<(Option<u64>, String, Option<Arc<RenderImage>>, bool)> = if c.peers.is_empty() {
-        vec![(c.user, c.name.clone(), None, false)]
-    } else if !c.group {
-        // 1:1: every stream is the one other person: their video if any stream has it, talking if any is.
-        let frame = c.peers.iter().filter(|p| p.video && p.frame.is_some()).max_by_key(|p| p.frame_at).and_then(|p| p.frame.clone());
-        vec![(c.user, c.name.clone(), frame, c.any_speaking())]
-    } else {
-        c.peers.iter().map(|p| {
-            let (who, label) = c.who(p);
-            (who, label, p.frame.clone().filter(|_| p.video), p.speaking)
-        }).collect()
-    };
-    let ringing = c.phase == Phase::Outgoing;
-    // The pop-out: the whole window under its drag bar. Else the height you dragged it to.
-    let panel_h = if in_popout { f32::from(ui::zoom::viewport(window).height) - 32. } else if c.panel_h > 0. { c.panel_h } else { PANEL_H };
-    let (focus, hide) = (c.focus, c.hide_nonvideo);
-    // Room for tiles: the panel minus status line, controls and padding.
-    let tile_h = (panel_h - 104.).max(90.);
-    let avail = pane_w - 48.;
-    let any_video = mine.is_some() || others.iter().any(|o| o.2.is_some());
-    // Faces shrink as a group grows, so up to 8 fit the pane.
-    let side = (((avail - 24. * others.len() as f32) / (others.len() + 1) as f32).min(72.)).max(40.);
-    let body = if !any_video {
-        let row = div().flex().flex_row().items_center().gap(px(24.)).child(face(Some(0), side, me_on, window, cx));
-        others.into_iter().fold(row, |row, (who, _, _, speaking)| row.child(face(who, side, speaking, window, cx).when(ringing, |d| d.opacity(0.7)))).into_any_element()
-    } else {
-        // (index, who, label, frame, speaking, muted): 0 is you, then everyone else.
-        let people = std::iter::once((0usize, Some(0u64), me, mine, me_on, muted)).chain(others.into_iter().enumerate().map(|(i, (who, label, frame, speaking))| (i + 1, who, label, frame, speaking, false)));
-        // Focused: just that person, as large as the panel allows. Else everyone shown (minus
-        // non-video tiles when hidden), one shared height so the row fits the pane.
-        let shown: Vec<_> = people.into_iter().filter(|p| match focus {
-            Some(f) => p.0 == f,
-            None => !hide || p.3.is_some(),
-        }).collect();
-        let total: f32 = shown.iter().map(|p| aspect(&p.3)).sum();
-        let gaps = 12. * (shown.len().max(1) - 1) as f32;
-        let h = tile_h.min((avail - gaps) / total.max(0.1)).max(60.);
-        let row = div().flex().flex_row().items_center().gap(px(12.));
-        let row = shown.into_iter().fold(row, |row, (i, who, label, frame, speaking, muted)| {
-            row.child(
-                tile(gpui_kit::ElementId::NamedInteger("call-tile".into(), i as u64), who, label, frame, speaking, muted, h, window, cx)
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| toggle_focus(cx, i))
-                    .when(i > 0 && ringing, |d| d.opacity(0.6)),
-            )
-        });
-        row.into_any_element()
-    };
-    Some(
-        div()
-            .id("call-panel")
-            .relative()
-            .w_full()
-            .h(px(panel_h))
-            .flex_shrink_0()
-            .pt(px(16.))
-            .pb(px(16.))
-            .bg(t.surface1)
-            .border_b_1()
-            .border_color(t.border_subtle)
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .on_mouse_down(gpui_kit::MouseButton::Right, move |e, _, cx| {
-                let label = if hide { "Show non-video participants" } else { "Hide non-video participants" };
-                crate::shell::context_menu(cx, e.position, vec![crate::ctxmenu::item(label, |cx| {
-                    let c = cx.global_mut::<Call>();
-                    c.hide_nonvideo = !c.hide_nonvideo;
-                    cx.refresh_windows();
-                })]);
-            })
-            .child(body)
-            .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(line))
-            .child(controls(cx))
-            // Height handle along the bottom edge; double-click resets. Not in the pop-out.
-            .when(!in_popout, |d| d.child(
-                div()
-                    .id("call-panel-resize")
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom(px(-3.))
-                    .h(px(6.))
-                    .cursor_row_resize()
-                    .hover(|s| s.bg(t.border))
-                    .on_mouse_down(gpui_kit::MouseButton::Left, move |e, _, cx| {
-                        cx.stop_propagation();
-                        let c = cx.global_mut::<Call>();
-                        c.drag = Some((e.position.y.as_f32() / ui::zoom::zoom(), panel_h));
-                        cx.refresh_windows();
-                    })
-                    .on_click(|e, _, cx| {
-                        if e.click_count() == 2 {
-                            cx.global_mut::<Call>().panel_h = 0.;
-                            cx.refresh_windows();
-                        }
-                    }),
-            ))
-            .into_any_element(),
-    )
-}
-
-/// Compact call strip while you're elsewhere in the app (Discord's "Voice Connected").
-pub fn strip(in_popout: bool, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
-    let c = cx.try_global::<Call>()?;
-    if matches!(c.phase, Phase::Idle | Phase::Incoming) || elsewhere(c, in_popout) {
-        return None;
-    }
-    let t = theme(cx).clone();
-    let (them, them_on, name, line, thread) = (c.user, c.any_speaking(), c.name.clone(), status(c), c.thread);
-    let ignored = c.phase == Phase::Ignored;
-    let label = if ignored { "Sicnorped" } else if c.any_video() || c.camera_on { "Video connected" } else { "Voice connected" };
-    // Sicnorped: still ringing on their side, so Join / Decline instead of call controls.
-    let small = |id: &'static str, label: &'static str, fill: gpui_kit::Hsla, join: bool| {
-        Pressable::new(id).radius(radius::MD).fill(fill).h(px(32.)).px(px(12.)).flex().items_center().justify_center().on_click(move |_, _, cx| answer(cx, join)).child(div().type_style(Type::CalloutStrong).text_color(gpui_kit::white()).child(label))
-    };
-    let actions = if ignored {
-        div().flex().flex_row().gap_2().child(small("strip-decline", "Decline", t.danger, false)).child(small("strip-join", "Join", t.success, true)).into_any_element()
-    } else {
-        controls(cx).into_any_element()
-    };
-    Some(
-        div()
-            .id("call-strip")
-            .occlude()
-            .w(px(360.))
-            .p(px(10.))
-            .rounded(radius::XL)
-            .bg(t.surface2)
-            .shadow(t.e2())
-            // Who and status on top, the controls in their own row (8 buttons don't fit beside it).
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div().flex().flex_row().items_center().gap_2().child(
-                div()
-                    .id("call-strip-open")
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .when_some(thread, |d, id| d.cursor_pointer().on_click(move |_, _, cx| crate::shell::open_thread(cx, id)))
-                    .child(face(them, 32., them_on, window, cx))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().type_style(Type::CalloutStrong).text_color(if ignored { sicnorp_color() } else { t.success }).truncate().child(label))
-                            .child(div().type_style(Type::Caption).text_color(t.text_secondary).truncate().child(format!("{name} · {line}"))),
-                    ),
-                )
-                // Back to the call's chat with the full panel (and video).
-                .when(thread.is_some() && !ignored, |d| d.child(IconButton::new("call-open", "square").color(t.text).fill(t.surface3).tooltip("Open call").on_click(|_, _, cx| open(cx)))),
-            )
-            .child(actions)
-            .into_any_element(),
-    )
-}
-
-/// Incoming call card, centred above everything while it rings.
-pub fn ring_card(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
-    let c = cx.try_global::<Call>()?;
-    if c.phase != Phase::Incoming {
-        return None;
-    }
-    let t = theme(cx).clone();
-    let (name, line) = (c.name.clone(), status(c));
-    let button = |id: &'static str, label: &'static str, fill: gpui_kit::Hsla, join: bool| {
-        Pressable::new(id).radius(radius::LG).fill(fill).h(px(40.)).flex_1().flex().items_center().justify_center().on_click(move |_, _, cx| answer(cx, join)).child(div().type_style(Type::BodyStrong).text_color(gpui_kit::white()).child(label))
-    };
-    Some(
-        div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(t.scrim)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(380.))
-                    .p(px(24.))
-                    .rounded(radius::XL)
-                    .bg(t.surface2)
-                    .shadow(t.e2())
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_3()
-                    .child(face(None, 88., true, window, cx))
-                    .child(div().type_style(Type::Headline).text_color(t.text).text_center().child(name))
-                    .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(line))
-                    .child(
-                        div()
-                            .w_full()
-                            .mt_2()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .child(button("call-decline", "Decline", t.danger, false))
-                            // Sicnorp: stop the ring here without answering (they keep ringing).
-                            .child(Pressable::new("call-sicnorp").radius(radius::LG).fill(sicnorp_color()).h(px(40.)).flex_1().flex().items_center().justify_center().on_click(|_, _, cx| ignore(cx)).child(div().type_style(Type::BodyStrong).text_color(gpui_kit::white()).child("Sicnorp")))
-                            .child(button("call-join", "Join", t.success, true)),
-                    ),
-            )
-            .into_any_element(),
-    )
 }

@@ -144,6 +144,15 @@ pub fn stop(cx: &mut App) {
     }
 }
 
+/// Pause whatever plays (hiding to the tray); a click resumes it.
+pub fn pause(cx: &mut App) {
+    if let Some(n) = cx.try_global::<Media>().and_then(|m| m.now.as_ref())
+        && n.player.is_playing()
+    {
+        n.player.pause();
+    }
+}
+
 /// Stop only if `key` is what plays (closing a note popup).
 pub fn stop_if(cx: &mut App, key: &str) {
     if is_current(cx, key) {
@@ -213,7 +222,7 @@ pub fn toggle_video(cx: &mut App, key: &str, url: &str, w: f32, h: f32, looping:
         }
         Err(e) => {
             eprintln!("[media] video: {e}");
-            crate::shell::toast(cx, "Couldn't play this video", "", 3);
+            crate::nav::toast(cx, "Couldn't play this video", "", 3);
         }
     }
 }
@@ -244,7 +253,7 @@ pub fn toggle_audio(cx: &mut App, key: &str, url: &str) {
         }
         Err(e) => {
             eprintln!("[media] audio: {e}");
-            crate::shell::toast(cx, "Couldn't play this audio", "", 3);
+            crate::nav::toast(cx, "Couldn't play this audio", "", 3);
         }
     }
 }
@@ -368,5 +377,23 @@ pub fn run_autoplay(cx: &mut App) {
         _ => {
             toggle_video(cx, &best.key, &best.url, best.w, best.h, true);
         }
+    }
+}
+
+/// The message sound that's playing (dropping a `Player` stops it).
+#[derive(Default)]
+struct Ping(Option<Player>);
+impl Global for Ping {}
+
+/// A new message arrived: taqueria's own sound (Windows toasts for messages are silent), and
+/// about one in ten times the "fahh".
+pub fn message_sound(cx: &mut App) {
+    const MESSAGE: &[u8] = include_bytes!("../../../assets/sounds/message.m4a");
+    const FAHH: &[u8] = include_bytes!("../../../assets/sounds/fahh.m4a");
+    let roll = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos() / 1000 % 10).unwrap_or(1);
+    let (name, bytes) = if roll == 0 { ("fahh.m4a", FAHH) } else { ("message.m4a", MESSAGE) };
+    match Player::bundled(name, bytes, false) {
+        Ok(p) => cx.default_global::<Ping>().0 = Some(p),
+        Err(e) => eprintln!("[media] message sound: {e}"),
     }
 }

@@ -50,6 +50,17 @@ pub fn save_zoom(z: f32) {
 }
 
 /// The DM list width you dragged it to.
+/// The emoji picker's skin tone: 0 default yellow, 1 light … 5 dark.
+pub fn emoji_tone() -> usize {
+    read()["emoji_tone"].as_u64().map_or(0, |t| (t as usize).min(5))
+}
+
+pub fn save_emoji_tone(t: usize) {
+    let mut v = read();
+    v["emoji_tone"] = (t as u64).into();
+    write(&v);
+}
+
 pub fn inbox_w() -> Option<f32> {
     read()["inbox_w"].as_f64().map(|w| w as f32)
 }
@@ -74,6 +85,31 @@ pub fn save_sound(volume: f32, muted: bool) {
         let _ = std::fs::create_dir_all(d);
     }
     write(&v);
+}
+
+/// Which interface draws taqueria. Switchable any time; survives updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interface {
+    New,
+    Classic,
+}
+
+/// `None`: never chosen. Someone updating from before the redesign gets asked once.
+pub fn interface() -> Option<Interface> {
+    match read()["interface"].as_str() {
+        Some("new") => Some(Interface::New),
+        Some("classic") => Some(Interface::Classic),
+        _ => None,
+    }
+}
+
+pub fn set_interface(i: Interface) {
+    set_str("interface", if i == Interface::New { "new" } else { "classic" });
+}
+
+/// Settings were saved before (by any version): this isn't a fresh install.
+pub fn existing_user() -> bool {
+    read().as_object().is_some_and(|o| !o.is_empty())
 }
 
 /// Light / dark / follow Windows (default).
@@ -278,4 +314,29 @@ pub fn forget_account(id: &str) {
 /// Restart Lumen signed in as account `id` (a new id: Instagram's sign-in opens for it).
 pub fn switch_to(id: &str) -> std::io::Result<()> {
     std::process::Command::new(std::env::current_exe()?).args(["--account", id]).spawn().map(drop)
+}
+
+/// The new interface's theme (mode, base, accent, contrast); default Graphite + Orange, dark.
+pub fn ink_spec() -> ui::ink::theme::Spec {
+    use ui::ink::theme::{Accent, Base, Mode, Spec};
+    let v = read();
+    let d = Spec::default();
+    Spec {
+        mode: match v["ink_mode"].as_str() {
+            Some("light") => Mode::Light,
+            _ => d.mode,
+        },
+        base: Base::ALL.into_iter().find(|b| Some(b.key()) == v["ink_base"].as_str()).unwrap_or(d.base),
+        accent: Accent::ALL.into_iter().find(|a| Some(a.key()) == v["ink_accent"].as_str()).unwrap_or(d.accent),
+        contrast: v["ink_contrast"].as_f64().map_or(d.contrast, |c| c as f32),
+    }
+}
+
+pub fn save_ink_spec(s: ui::ink::theme::Spec) {
+    let mut v = read();
+    v["ink_mode"] = (if s.mode == ui::ink::theme::Mode::Light { "light" } else { "dark" }).into();
+    v["ink_base"] = s.base.key().into();
+    v["ink_accent"] = s.accent.key().into();
+    v["ink_contrast"] = (s.contrast as f64).into();
+    write(&v);
 }

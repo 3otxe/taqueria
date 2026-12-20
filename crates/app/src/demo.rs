@@ -196,7 +196,7 @@ impl DataSource for DemoSource {
     }
 
     fn stories(&self) -> Vec<Story> {
-        (0..10u64).map(|i| Story { user: 1 + i * 2 % 23, seen: i > 6, segments: vec![1200 + i * 3, 1201 + i * 3], videos: Vec::new(), liked: Vec::new() }).collect()
+        (0..10u64).map(|i| Story { user: 1 + i * 2 % 23, seen: i > 6, segments: vec![1200 + i * 3, 1201 + i * 3], videos: Vec::new(), liked: Vec::new(), close: i == 1 }).collect()
     }
 
     fn profile(&self, user: u64) -> Option<ProfileData> {

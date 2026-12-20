@@ -75,6 +75,8 @@ pub enum Event {
     Failed(String),
     /// Instagram's chat socket (in the hidden realtime page) just carried something: check DMs now.
     Realtime,
+    /// A message just landed in this chat (its fbid), straight from Instagram's client: fetch it now.
+    NewMessage { thread: String },
     /// A line from the calls probe (`LUMEN_CALL_PROBE=1` only; see `call_probe.js`).
     Probe(String),
     /// Something happened in a call (see `CallEvent`).

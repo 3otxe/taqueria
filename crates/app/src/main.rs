@@ -2,10 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod anim;
-mod archive;
 mod budget;
 mod call;
-mod ctxmenu;
+mod classic;
 mod data;
 #[cfg(feature = "demo")]
 mod demo;
@@ -19,34 +18,98 @@ mod demo {
         None
     }
 }
-mod edit_profile;
-mod emoji_picker;
-mod feed;
 mod images;
+mod ink;
 mod live;
 mod media;
-mod media_view;
-mod messages;
-mod onboarding;
-mod overlays;
+mod nav;
 mod presence;
-mod profile;
-mod panels;
-mod post_view;
-mod reels;
 mod settings;
-mod shell;
-mod smooth_scroll;
-mod widgets;
 
 use std::sync::Arc;
 
 use gpui_kit::{
-    App, AppContext as _, AssetSource, Bounds, KeyBinding, Result, SharedString, TitlebarOptions,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
+    App, AppContext as _, AssetSource, Bounds, Context, Entity, IntoElement, Render, Result, SharedString,
+    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
 };
 
 use crate::data::{Data, Users};
+use crate::settings::Interface;
+
+/// The window's root: builds exactly one interface and swaps it live (250 MB cap: never both).
+pub struct Root {
+    ui: Ui,
+}
+
+enum Ui {
+    Classic(Entity<classic::shell::AppView>),
+    New(Entity<ink::Shell>),
+}
+
+struct RootHandle(WeakEntity<Root>, gpui_kit::AnyWindowHandle);
+impl gpui_kit::Global for RootHandle {}
+
+impl Root {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let me = cx.entity().downgrade();
+        cx.set_global(RootHandle(me, window.window_handle()));
+        // Fresh installs start on the new interface; someone updating gets asked once (the new
+        // interface shows the choice), and until they answer the new one is what they see.
+        let (choice, ask) = match settings::interface() {
+            Some(i) => (i, false),
+            None if settings::existing_user() => (Interface::New, true),
+            None => {
+                settings::set_interface(Interface::New);
+                (Interface::New, false)
+            }
+        };
+        Self { ui: Self::build(choice, ask, window, cx) }
+    }
+
+    fn build(i: Interface, ask: bool, window: &mut Window, cx: &mut Context<Self>) -> Ui {
+        match i {
+            Interface::Classic => {
+                ui::ink::theme::set_hosting(false);
+                set_appearance(*cx.global::<ui::Appearance>(), cx);
+                Ui::Classic(cx.new(|cx| classic::shell::AppView::new(window, cx)))
+            }
+            Interface::New => {
+                ui::ink::theme::set_hosting(true);
+                set_appearance(*cx.global::<ui::Appearance>(), cx);
+                Ui::New(cx.new(|cx| ink::Shell::new(ask, window, cx)))
+            }
+        }
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        match &self.ui {
+            Ui::Classic(v) => v.clone().into_any_element(),
+            Ui::New(v) => v.clone().into_any_element(),
+        }
+    }
+}
+
+/// Switch interface now (Settings, More, Ctrl K, the one-time choice). Saved, no restart: the old
+/// tree is dropped first, then the other one is built over the same data.
+pub fn switch_interface(i: Interface, cx: &mut App) {
+    settings::set_interface(i);
+    let Some((root, window)) = cx.try_global::<RootHandle>().and_then(|r| Some((r.0.upgrade()?, r.1))) else { return };
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, cx| {
+            root.update(cx, |r, cx| {
+                let same = matches!((&r.ui, i), (Ui::Classic(_), Interface::Classic) | (Ui::New(_), Interface::New));
+                if !same {
+                    // Placeholder first, so the old interface is released before the new one exists.
+                    r.ui = Ui::New(cx.new(|cx| ink::Shell::blank(cx)));
+                    r.ui = Root::build(i, false, window, cx);
+                    cx.notify();
+                }
+            })
+        });
+    });
+}
 
 /// Lumen icons/fonts/emoji first, then gpui-kit's component icons.
 struct Assets;
@@ -74,6 +137,10 @@ fn start_live() -> live::InstagramDataSource {
     mock::set_now(now);
     mock::set_utc_offset(net::local_utc_offset());
     let net = net::Net::start(settings::profile_dir(net::Net::default_profile_dir(), &settings::account()), |event| {
+        if let net::Event::NewMessage { thread } = &event {
+            eprintln!("[rt] message {:?}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 100_000).unwrap_or(0));
+            return net::watch::new_message(thread);
+        }
         if event == net::Event::Realtime {
             eprintln!("[rt] poke {:?}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 100_000).unwrap_or(0));
             return net::watch::poke_all();
@@ -149,7 +216,7 @@ fn start_tray(cx: &mut gpui_kit::App) {
         for e in events {
             match e {
                 net::tray::TrayEvent::Open => net::tray::show_main_window(),
-                net::tray::TrayEvent::Go(target) => cx.update(|cx| shell::jump(cx, target)),
+                net::tray::TrayEvent::Go(target) => cx.update(|cx| nav::jump(cx, target)),
                 net::tray::TrayEvent::Quit => cx.update(|cx| {
                     for w in cx.windows() {
                         let _ = w.update(cx, |_, window, _| save_bounds(window));
@@ -172,8 +239,10 @@ pub fn apply_appearance(cx: &mut App) {
 
 pub fn set_appearance(a: ui::Appearance, cx: &mut App) {
     cx.set_global(a);
-    cx.set_global(a.theme());
-    net::tray::set_dark_frame(a.mode() == ui::Mode::Dark);
+    // While the new interface hosts classic's screens, they draw with its generated theme.
+    let t = if ui::ink::theme::hosting() { ui::ink::ink().classic() } else { a.theme() };
+    net::tray::set_dark_frame(t.mode == ui::Mode::Dark);
+    cx.set_global(t);
     cx.refresh_windows();
 }
 
@@ -224,7 +293,7 @@ fn main() {
         // A blinking caret in every text box, like Windows (530 ms phases).
         gpui_kit::base::Theme::global_mut(cx).cursor_blink = gpui_kit::base::input::CursorBlink::blinking(std::time::Duration::from_millis(530));
         ui::assets::register_fonts(cx);
-        ui::assets::load_emoji(cx);
+
         ui::theme::self_check();
         cx.set_global(ui::Appearance { pref: settings::theme_pref(), accent: settings::accent(), system_dark: net::accent::system_dark(), windows_accent: net::accent::windows_accent().unwrap_or(0x0095f6) });
         cx.set_global(cx.global::<ui::Appearance>().theme());
@@ -238,47 +307,16 @@ fn main() {
         cx.set_global(Data(source));
         images::init(cx);
         media::init(cx);
-        emoji_picker::init(cx);
+        classic::emoji_picker::init(cx);
         call::init(cx);
         presence::init(cx);
         budget::start(cx);
         // gpui-base read Windows "Animation effects" into App::reduce_motion during init.
         motion::set_reduced_motion(cx.reduce_motion());
 
-        cx.bind_keys([
-            KeyBinding::new("ctrl-k", shell::TogglePalette, None),
-            KeyBinding::new("ctrl-=", shell::ZoomIn, None),
-            KeyBinding::new("ctrl-+", shell::ZoomIn, None),
-            KeyBinding::new("ctrl-shift-=", shell::ZoomIn, None),
-            KeyBinding::new("ctrl--", shell::ZoomOut, None),
-            KeyBinding::new("ctrl-0", shell::ZoomReset, None),
-            KeyBinding::new("f11", shell::ToggleSlowMotion, None),
-            KeyBinding::new("f12", shell::ToggleFrameOverlay, None),
-            KeyBinding::new("ctrl-shift-l", shell::ToggleTheme, None),
-            KeyBinding::new("escape", shell::Dismiss, None),
-            // Registered after gpui-base's ctrl-v → Paste, so it wins in the DM composer's text box.
-            KeyBinding::new("ctrl-v", messages::PasteMedia, Some("Composer > Input")),
-            // Only while no text input has focus, so typing "/" or "n" in the composer still works.
-            KeyBinding::new("/", shell::OpenSearch, Some("Lumen && !Input")),
-            KeyBinding::new("n", shell::OpenNotifications, Some("Lumen && !Input")),
-            KeyBinding::new("shift-?", shell::ShowShortcuts, Some("Lumen && !Input")),
-            KeyBinding::new("f1", shell::ShowShortcuts, None),
-            KeyBinding::new("ctrl-r", shell::RefreshFeed, None),
-            KeyBinding::new("f5", shell::RefreshFeed, None),
-            // Feed / profile grid / post dialog navigation (the shell routes them; unhandled ones fall through).
-            KeyBinding::new("j", shell::NavNext, Some("Lumen && !Input")),
-            KeyBinding::new("k", shell::NavPrev, Some("Lumen && !Input")),
-            KeyBinding::new("up", shell::NavUp, Some("Lumen && !Input && !Button && !CtxMenu")),
-            KeyBinding::new("down", shell::NavDown, Some("Lumen && !Input && !Button && !CtxMenu")),
-            KeyBinding::new("left", shell::NavLeft, Some("Lumen && !Input && !Button && !CtxMenu")),
-            KeyBinding::new("right", shell::NavRight, Some("Lumen && !Input && !Button && !CtxMenu")),
-            KeyBinding::new("l", shell::NavLike, Some("Lumen && !Input")),
-            KeyBinding::new("s", shell::NavSave, Some("Lumen && !Input")),
-            KeyBinding::new("c", shell::NavOpen, Some("Lumen && !Input")),
-            KeyBinding::new("enter", shell::NavOpen, Some("Lumen && !Input && !Button && !CtxMenu")),
-            KeyBinding::new("m", shell::NavMute, Some("Lumen && !Input")),
-            KeyBinding::new("space", shell::NavPlay, Some("Lumen && !Input && !Button && !CtxMenu")),
-        ]);
+        classic::bind_keys(cx);
+        ink::bind_keys(cx);
+        ui::ink::theme::set_spec(settings::ink_spec(), false);
 
         // Where you left it, if that spot is still on a connected screen; else centered.
         let centered = Bounds::centered(None, size(px(1280.), px(840.)), cx);
@@ -307,11 +345,13 @@ fn main() {
                 ui::zoom::set_zoom(z);
                 window.set_rem_size(gpui_kit::px(16. * ui::zoom::zoom()));
             }
-            let view = cx.new(|cx| shell::AppView::new(window, cx));
+            let view = cx.new(|cx| Root::new(window, cx));
             // Closing hides Lumen to the tray (it keeps notifying); Quit from the tray menu exits.
-            window.on_window_should_close(cx, |window, _| {
+            window.on_window_should_close(cx, |window, cx| {
                 save_bounds(window);
                 if settings::tray() {
+                    // Hidden in the tray: posts / reels / notes go quiet (calls aren't media, they keep going).
+                    media::pause(cx);
                     net::tray::hide_main_window();
                     false
                 } else {
