@@ -330,6 +330,8 @@ fn post_grid_sel(prefix: &'static str, posts: &[Post], cols: usize, tile_w: f32,
                 .flex()
                 .flex_row()
                 .flex_wrap()
+                // New interface: a row that isn't full (2 posts, the last few) sits in the middle.
+                .when(ui::ink::theme::hosting(), |d| d.justify_center())
                 .gap(px(grid_gap()))
                 .children(posts.iter().enumerate().map(|(i, post)| {
                     let id = ElementId::NamedInteger(prefix.into(), post.id);

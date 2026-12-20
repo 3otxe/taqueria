@@ -375,8 +375,6 @@ pub struct AppView {
     my_comments: Vec<(String, String)>,
     /// A post opened on its own (comments dialog), drawn over everything but the palette.
     post_view: Option<Entity<crate::classic::post_view::PostView>>,
-    /// The new shell shows `post_view` in its side column (no dialog then).
-    pub post_docked: bool,
     /// Appearance progress of the current screen (0 → 1) for the switch crossfade.
     appear: Animated<f32>,
     panel: Option<Panel>,
@@ -533,7 +531,6 @@ impl AppView {
             collection: None,
             my_comments: Vec::new(),
             post_view: None,
-            post_docked: false,
             appear: Animated::fade(1.0, Spring::QUICK),
             panel: None,
             panel_shown: Panel::Search,
@@ -576,10 +573,6 @@ impl AppView {
         self.section
     }
 
-    /// The open post (comments), for the new shell's side column.
-    pub fn post_view(&self) -> Option<Entity<crate::classic::post_view::PostView>> {
-        self.post_view.clone()
-    }
 
     /// Messages, for the new shell's chat dock.
     pub fn messages(&self) -> Entity<MessagesView> {
@@ -2470,7 +2463,7 @@ impl Render for AppView {
             // Each modal is a focus trap: Tab cycles inside it instead of reaching the page behind.
             .when_some(self.archive.clone(), |d, m| d.child(trapped("archive", m, window, cx)))
             .when_some(self.story.clone(), |d, s| d.child(trapped("story", s, window, cx)))
-            .when_some(self.post_view.clone().filter(|_| !self.post_docked), |d, p| d.child(trapped("post", p, window, cx)))
+            .when_some(self.post_view.clone(), |d, p| d.child(trapped("post", p, window, cx)))
             .when_some(self.media_view.clone(), |d, m| d.child(trapped("media", m, window, cx)))
             .when_some(self.edit_profile.clone(), |d, m| d.child(trapped("edit", m, window, cx)))
             .children(self.accounts_dialog(window, cx).map(|el| trapped("accounts", el, window, cx)))

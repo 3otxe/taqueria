@@ -140,9 +140,8 @@ pub struct Shell {
     detail_w: f32,
     /// Notifications opened this run (its rail dot clears).
     notif_seen: bool,
-    /// The side column is open, and it holds a post (else Notifications).
+    /// The side column (Notifications) is open.
     col_shown: bool,
-    col_post: bool,
     /// Home's floating Messages: the pill opened into its panel, and how far (0 pill, 1 panel).
     dock_open: bool,
     dock_p: Tween<f32>,
@@ -230,7 +229,6 @@ impl Shell {
             detail_w: columns::DETAIL.default,
             notif_seen: false,
             col_shown: false,
-            col_post: false,
             dock_open: false,
             dock_p: Tween::new(0.0),
             synced: ink(),
@@ -265,7 +263,6 @@ impl Shell {
             detail_w: columns::DETAIL.default,
             notif_seen: false,
             col_shown: false,
-            col_post: false,
             dock_open: false,
             dock_p: Tween::new(0.0),
             synced: ink(),
@@ -957,32 +954,9 @@ impl Shell {
             }
         }
         let area_w = ui::zoom::viewport(window).width - RAIL_W - 4.;
-        // The side column: an open post (it opened last, so it wins) when it fits, else
-        // Notifications when you open it. Too narrow for a post: it stays a dialog.
-        let mut fits = self.detail_fit(window);
-        let post = self.classic.as_ref().and_then(|c| c.read(cx).post_view()).filter(|p| p.read(cx).is_open());
-        let post_fits = columns::fit(area_w, columns::HOSTED_MIN, &[(columns::DETAIL, Some(u64::MAX))])[0];
-        let post_docked = post.is_some() && post_fits.is_some();
-        if let Some(c) = &self.classic
-            && c.read(cx).post_docked != post_docked
-        {
-            c.update(cx, |a, cx| {
-                a.post_docked = post_docked;
-                cx.notify();
-            });
-        }
-        if let Some(pv) = &post
-            && pv.read(cx).docked != post_docked
-        {
-            pv.update(cx, |v, _| v.docked = post_docked);
-        }
-        if post_docked {
-            fits = post_fits;
-        }
-        let shown = self.detail.is_some() || post_docked;
-        if shown {
-            self.col_post = post_docked;
-        }
+        // The side column: Notifications when you open it (posts open as a dialog over the page).
+        let fits = self.detail_fit(window);
+        let shown = self.detail.is_some();
         if shown != self.col_shown {
             // Fold choreography: space first, content after; closing, content first, then space.
             self.col_shown = shown;
@@ -1017,7 +991,7 @@ impl Shell {
             }
         }
         motion::drive(window, moving);
-        let takeover = !self.col_post && self.detail.is_some() && fits.is_none();
+        let takeover = self.detail.is_some() && fits.is_none();
         let p = self.detail_p.value();
         let s = self.swap.value();
         let reduced = motion::reduced_motion();
@@ -1034,22 +1008,9 @@ impl Shell {
         let page = if bare { frame } else { card(frame) }.child(div().size_full().relative().top(px(shift)).opacity(s).child(self.body(cx)));
         let left = if takeover { area_w * (1. - p) } else { main_w + columns::GAP };
         let c = self.detail_c.value();
-        // The post keeps drawing while its column folds away (classic drops it once closed).
-        let post_view = self.col_post.then(|| self.classic.as_ref().and_then(|c| c.read(cx).post_view())).flatten();
-        if let Some(pv) = &post_view
-            && (!pv.read(cx).docked || pv.read(cx).docked_w != dw - 2.)
-        {
-            pv.update(cx, |v, _| {
-                v.docked = true;
-                v.docked_w = dw - 2.;
-            });
-        }
         let detail = (p > 0.001).then(|| {
             // Laid out at its full width and clipped while the space opens: nothing inside squeezes.
             let frame = card(div().absolute().top_0().bottom(px(4.)).left(px(left)).w(px(dw)));
-            if self.col_post {
-                return frame.child(div().size_full().relative().top(px(if reduced { 0. } else { 6. * (1. - c) })).opacity(c).children(post_view));
-            }
             frame
                 .flex()
                 .flex_col()

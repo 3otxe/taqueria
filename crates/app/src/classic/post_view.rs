@@ -56,10 +56,6 @@ pub struct PostView {
     /// Open progress 0 → 1; closing runs it back to 0.
     appear: Animated<f32>,
     closing: bool,
-    /// Shown in the new shell's side column instead of as a dialog, and that column's inner width
-    /// (both set by the shell).
-    pub(crate) docked: bool,
-    pub(crate) docked_w: f32,
     _load: Task<()>,
     _profile: Task<()>,
     _fill: Option<Task<()>>,
@@ -101,8 +97,6 @@ impl PostView {
             focus: cx.focus_handle(),
             appear,
             closing: false,
-            docked: false,
-            docked_w: 378.,
             _load: load,
             _profile: profile,
             _fill: fill,
@@ -210,11 +204,6 @@ impl PostView {
         self.closing = true;
         self.appear.animate_to(0.0);
         cx.notify();
-    }
-
-    /// Not on its way out.
-    pub fn is_open(&self) -> bool {
-        !self.closing
     }
 
     pub fn is_closed(&self) -> bool {
@@ -531,8 +520,10 @@ impl Render for PostView {
         let like_scale = self.like_pop.as_ref().map_or(1.0, |a| a.value());
 
         let vp = ui::zoom::viewport(window);
-        let h = (vp.height - 64.).clamp(320., 900.);
-        let media_w = (h * p.aspect.ratio().clamp(0.75, 1.91)).min((vp.width - 120. - PANEL_W).max(240.));
+        // The new interface: the dialog keeps more room around it (it's a card, not a lightbox).
+        let ink = ui::ink::theme::hosting();
+        let h = (vp.height - if ink { 112. } else { 64. }).clamp(320., 900.);
+        let media_w = (h * p.aspect.ratio().clamp(0.75, 1.91)).min((vp.width - if ink { 200. } else { 120. } - PANEL_W).max(240.));
         // Opened from a grid or a link: its video plays right away, like Instagram.
         // Not while closing: a video URL landing mid-close would start sound nothing stops (#9).
         if !self.autoplayed
@@ -704,61 +695,12 @@ impl Render for PostView {
                     ),
             );
 
-        // In the new shell's side column (DESIGN.md 3.2): the post small on top, its comments under
-        // it, the same actions and comment box below; ✕ closes it.
-        if self.docked {
-            let col_w = self.docked_w;
-            let mh = (col_w / p.aspect.ratio().clamp(0.8, 1.91)).min(420.);
-            let header = header.child(IconButton::new("pv-close-col", "x").side(18.).color(t.text).tooltip("Close").on_click(cx.listener(|this, _, _, cx| this.close(cx))));
-            return div()
-                .id("post-column")
-                .size_full()
-                .flex()
-                .flex_col()
-                .track_focus(&self.focus)
-                .on_action(cx.listener(|this, _: &crate::classic::shell::Dismiss, _, cx| match this.sheet.clone() {
-                    Some(s) if !s.read(cx).is_closed() => s.update(cx, |s, cx| s.close(cx)),
-                    _ => this.close(cx),
-                }))
-                .child(header)
-                .child(
-                    div()
-                        .id("pv-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(
-                            div()
-                                .id("pv-media")
-                                .w(px(col_w))
-                                .h(px(mh))
-                                .bg(gpui_kit::black())
-                                .on_mouse_down(MouseButton::Right, {
-                                    let post = p.clone();
-                                    move |e, _, cx| crate::classic::ctxmenu::post_menu(cx, e.position, &post)
-                                })
-                                .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
-                                    if e.click_count() == 2 {
-                                        this.toggle_like(true, cx);
-                                    }
-                                }))
-                                .child(carousel(ElementId::NamedInteger("pv-col-img".into(), p.id), &p, col_w, mh)),
-                        )
-                        .children(caption)
-                        .child(comments)
-                        .children(mine),
-                )
-                .child(footer)
-                .when_some(self.sheet.clone(), |d, s| d.child(s))
-                .into_any_element();
-        }
-
         let panel = div()
             .w(px(PANEL_W))
             .h(px(h))
             .flex()
             .flex_col()
-            .bg(t.bg_app)
+            .bg(if ink { ui::ink::ink().overlay } else { t.bg_app })
             .child(header)
             .child(div().id("pv-scroll").flex_1().min_h_0().overflow_y_scroll().children(caption).child(comments).children(mine))
             .child(footer);
@@ -778,10 +720,22 @@ impl Render for PostView {
                     .id("pv-scrim")
                     .absolute()
                     .inset_0()
-                    .bg(gpui_kit::hsla(0., 0., 0., 0.65 * a))
+                    .when(!ink, |d| d.bg(gpui_kit::hsla(0., 0., 0., 0.65 * a)))
+                    .when(ink, |d| d.bg(ui::ink::ink().scrim).opacity(a.clamp(0., 1.)))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx))),
             )
-            .child(
+            .child(if ink {
+                // A round close button on the backdrop, in the new interface's style.
+                div()
+                    .id("pv-close")
+                    .absolute()
+                    .top(px(20.))
+                    .right(px(24.))
+                    .opacity(a.clamp(0., 1.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(ui::ink::IconButton::new("pv-close-btn", "x").size(40.).round().on_surface(ui::ink::ink().overlay).tooltip("Close").on_click(cx.listener(|this, _, _, cx| this.close(cx))))
+                    .into_any_element()
+            } else {
                 div()
                     .id("pv-close")
                     .absolute()
@@ -792,8 +746,9 @@ impl Render for PostView {
                     .opacity(a)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                    .child(icon("x", 28., gpui_kit::white())),
-            )
+                    .child(icon("x", 28., gpui_kit::white()))
+                    .into_any_element()
+            })
             .child(
                 // GPUI has no element scale: the dialog rises 16 px and fades in on a spring instead.
                 div().absolute().inset_0().flex().items_center().justify_center().child(
@@ -804,10 +759,10 @@ impl Render for PostView {
                         .opacity(a)
                         .flex()
                         .flex_row()
-                        .rounded(radius::MD)
                         .overflow_hidden()
                         .bg(gpui_kit::black())
-                        .shadow(t.e3())
+                        .when(!ink, |d| d.rounded(radius::MD).shadow(t.e3()))
+                        .when(ink, |d| d.rounded(px(16.)).border_1().border_color(ui::ink::ink().edge).shadow(ui::ink::shadow_lg()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
