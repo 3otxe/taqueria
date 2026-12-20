@@ -15,6 +15,7 @@
 ![GPUI](https://img.shields.io/badge/ui-gpui-6e6259?style=flat-square&labelColor=121110)
 ![Memory](https://img.shields.io/badge/memory-15%20to%2060%20MB-3fb950?style=flat-square&labelColor=121110)
 ![No Electron](https://img.shields.io/badge/electron-none-e8406c?style=flat-square&labelColor=121110)
+[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/taqueria/)
 
 [![Download](https://img.shields.io/badge/download-taqueria--setup.exe-f3ede2?style=for-the-badge&labelColor=161412)](https://github.com/3otxe/taqueria/releases/latest)
 
