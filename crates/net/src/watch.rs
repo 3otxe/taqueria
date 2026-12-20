@@ -55,8 +55,9 @@ impl Default for Timing {
             inbox_every: Duration::from_secs(5),
             thread_every: Duration::from_millis(2500),
             background_every: Duration::from_secs(10),
-            // The socket pokes on every change; this is only the net for anything it missed.
-            socket_every: Duration::from_secs(120),
+            // The socket pokes on every change; this net keeps the inbox (and new-message
+            // notifications) current even when a poke lands before Instagram's inbox shows it.
+            socket_every: Duration::from_secs(15),
             max_backoff: Duration::from_secs(120),
             settle_every: Duration::from_millis(600),
             // About 15 inbox and 10 chat fetches a minute at most, with bursts of 4 so a live
@@ -77,7 +78,7 @@ impl Timing {
     fn thread(&self, socket: bool) -> Duration {
         // With the socket up, every change pokes us anyway: polling the open chat every 2.5 s on top
         // of that got accounts rate limited on Instagram's message query. A slow safety net is enough.
-        if socket { self.socket_every } else { self.thread_every }
+        if socket { self.socket_every * 8 } else { self.thread_every }
     }
 }
 
@@ -145,6 +146,8 @@ impl Watch {
                 // Re-checks left of the open thread after a poke (it can lag the inbox).
                 const SETTLE_TRIES: u8 = 3;
                 let mut settle = 0u8;
+                // Same for the inbox: a poke can arrive before Instagram's inbox query shows the change.
+                let mut inbox_settle = 0u8;
                 loop {
                     // Unfocused: only the (slower) inbox timer runs, plus re-checks after a poke.
                     let thread_on = open.is_some() && (focused || settle > 0);
@@ -185,6 +188,7 @@ impl Watch {
                         // and the open chat is fetched only once the inbox shows it changed.
                         Ok(Ctl::Poke) if backoff.is_zero() => {
                             next_inbox = Instant::now();
+                            inbox_settle = SETTLE_TRIES;
                             continue;
                         }
                         Ok(Ctl::Poke) => continue,
@@ -199,7 +203,8 @@ impl Watch {
                     } else if now >= next_inbox {
                         match inbox() {
                             Ok(p) => {
-                                if last_inbox.as_ref() != Some(&p) {
+                                let changed = last_inbox.as_ref() != Some(&p);
+                                if changed {
                                     last_inbox = Some(p.clone());
                                     on_update(Update::Inbox(p));
                                     // Something moved in the inbox: the open chat may be what changed
@@ -210,6 +215,13 @@ impl Watch {
                                     }
                                 }
                                 next_inbox = now + timing.inbox(focused, socket);
+                                // Unchanged right after a poke: look again shortly (0.6, 1.2, 2.4 s).
+                                if changed {
+                                    inbox_settle = 0;
+                                } else if inbox_settle > 0 {
+                                    next_inbox = now + timing.settle_every * (1 << (SETTLE_TRIES - inbox_settle));
+                                    inbox_settle -= 1;
+                                }
                             }
                             Err(e) => failed = Some(e),
                         }
@@ -407,6 +419,21 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(thread_calls.load(Ordering::SeqCst), before);
+    }
+
+    #[test]
+    fn poke_rechecks_a_lagging_inbox() {
+        // The socket pokes, but Instagram's inbox shows the new message only on the second look.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let updates = Arc::new(AtomicUsize::new(0));
+        let (c, u) = (calls.clone(), updates.clone());
+        let slow = Timing { inbox_every: Duration::from_secs(60), socket_every: Duration::from_secs(60), ..T };
+        let w = Watch::start(slow, move || Ok(page(usize::from(c.fetch_add(1, Ordering::SeqCst) >= 2))), |_| Ok(vec![]), move |x| if matches!(x, Update::Inbox(_)) { u.fetch_add(1, Ordering::SeqCst); });
+        w.set_focused(true);
+        std::thread::sleep(Duration::from_millis(50));
+        w.poke();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(updates.load(Ordering::SeqCst), 2, "the first look after the poke is stale; a re-check finds the change");
     }
 
     #[test]

@@ -199,6 +199,8 @@ impl PostView {
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        // Its video stops with it (closing by Esc, ×, the backdrop or a back button alike).
+        crate::media::stop_if(cx, &format!("post-{}", self.post.id));
         self.closing = true;
         self.appear.animate_to(0.0);
         cx.notify();

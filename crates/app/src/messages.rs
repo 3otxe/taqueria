@@ -3575,7 +3575,30 @@ impl MessagesView {
             )
             .when(!is_draft(p.thread.id), |d| {
                 let thread = p.thread.clone();
-                d.child(IconButton::new("call-start", "phone").side(24.).color(t.text).tooltip("Start voice call").on_click(move |_, _, cx| crate::call::start(cx, &thread)))
+                // A call that started here and hasn't ended (on your phone, say). Calling joins it:
+                // Instagram moves the call to whichever device joins last.
+                let ongoing = !crate::call::is_active(cx)
+                    && p.messages.iter().rev().find(|m| matches!(m.body, MessageBody::Call { .. })).is_some_and(|m| {
+                        matches!(m.body, MessageBody::Call { ended: false, missed: false, .. }) && mock::now() - m.sent_at < 4 * 3600
+                    });
+                if ongoing {
+                    d.child(
+                        Pressable::new("call-join")
+                            .radius(radius::FULL)
+                            .fill(t.success)
+                            .h(px(30.))
+                            .px(px(12.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .on_click(move |_, _, cx| crate::call::start(cx, &thread))
+                            .child(ui::icon("phone", 16., t.on_accent_fill))
+                            .child(div().type_style(Type::CalloutStrong).text_color(t.on_accent_fill).child("Join call")),
+                    )
+                } else {
+                    d.child(IconButton::new("call-start", "phone").side(24.).color(t.text).tooltip("Start voice call").on_click(move |_, _, cx| crate::call::start(cx, &thread)))
+                }
             })
             .child(IconButton::new("info", "info").side(24.).color(t.text).tooltip("Conversation information").on_click(cx.listener(|this, _, window, cx| {
                 this.details = Some(!this.details_shown(window));
