@@ -1684,6 +1684,7 @@ impl AppView {
                             this.show_profile(0, window, cx);
                         }
                         "Your activity" => open_collection(cx, crate::data::CollectionKey::Liked),
+                        "Support taqueria" => cx.open_url("https://ko-fi.com/3otxe"),
                         "Replay onboarding" => {
                             crate::settings::set_onboard_step(Some(0));
                             this.onboard = Some(0);
@@ -1722,6 +1723,7 @@ impl AppView {
             .child(row("Saved", "bookmark"))
             .child(row("Switch appearance", "moon"))
             .child(row("Replay onboarding", "play"))
+            .child(row("Support taqueria", "heart"))
             .child(div().my(px(8.)).mx(px(-8.)).h(px(6.)).bg(t.border_subtle))
             .child(row("Switch accounts", ""))
             .child(div().my(px(4.)).h(px(1.)).bg(t.border_subtle))

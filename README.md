@@ -17,7 +17,7 @@
 ![No Electron](https://img.shields.io/badge/electron-none-e8406c?style=flat-square&labelColor=121110)
 [![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/taqueria/)
 
-[![Download](https://img.shields.io/badge/download-taqueria--setup.exe-f3ede2?style=for-the-badge&labelColor=161412)](https://github.com/3otxe/taqueria/releases/latest)
+[![Download](https://img.shields.io/badge/download-taqueria--setup.exe-f3ede2?style=for-the-badge&labelColor=161412)](https://github.com/3otxe/taqueria/releases/latest) [![Ko-fi](https://img.shields.io/badge/buy%20me%20a%20coffee-ko--fi-ff5e5b?style=for-the-badge&labelColor=161412&logo=kofi&logoColor=white)](https://ko-fi.com/3otxe)
 
 if taqueria saves ur ram a star helps more ppl find it
 
