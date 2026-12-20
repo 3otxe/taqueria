@@ -316,6 +316,10 @@ fn handle(cmd: Command) -> bool {
         }
         Command::ShowLogin => show_login(h),
         Command::CallOpen { url, start } => open_call(h, url, start),
+        Command::CallJoin { thread, video } => match &h.realtime {
+            Some(c) => run_js(c, &format!("window.__lumenJoin&&window.__lumenJoin(\"{thread}\",{video})")),
+            None => open_call(h, format!("https://www.instagram.com/call/?has_video={video}&ig_thread_id={thread}"), true),
+        },
         Command::CallCmd(cmd) => {
             if let Some((c, _)) = &h.call {
                 run_js(c, &format!("window.__lumenCall&&window.__lumenCall.cmd({})", serde_json::Value::from(cmd)));

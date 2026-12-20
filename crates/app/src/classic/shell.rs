@@ -2194,7 +2194,7 @@ impl AppView {
                     .flex()
                     .flex_col()
                     .child(div().type_style(Type::BodyStrong).text_color(t.text).child("In-game shortcuts"))
-                    .child(div().type_style(Type::Callout).text_color(t.text_secondary).child("During a call, Ctrl+Shift+M mutes and Ctrl+Shift+D deafens, even while a game has focus.")),
+                    .child(div().type_style(Type::Callout).text_color(t.text_secondary).child("During a call, Ctrl+Shift+M mutes, even while a game has focus.")),
             )
             .child({
                 let dir = crate::classic::settings::cache_dir();

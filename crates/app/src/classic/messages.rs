@@ -3799,7 +3799,7 @@ impl MessagesView {
                             .flex_row()
                             .items_center()
                             .gap(px(6.))
-                            .on_click(move |_, _, cx| crate::classic::call::start(cx, &thread))
+                            .on_click(move |_, _, cx| crate::classic::call::join(cx, &thread))
                             .child(ui::icon("phone", 16., t.on_accent_fill))
                             .child(div().type_style(Type::CalloutStrong).text_color(t.on_accent_fill).child("Join call")),
                     )

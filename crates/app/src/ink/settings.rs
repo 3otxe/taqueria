@@ -230,10 +230,7 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                         })),
                 )]),
                 group("In games"),
-                card(vec![
-                    row("Mute", "During a call, even while a game has focus.", ui::ink::key_hint("Ctrl Shift M")),
-                    row("Deafen", "Mutes the call's sound too.", ui::ink::key_hint("Ctrl Shift D")),
-                ]),
+                card(vec![row("Mute", "During a call, even while a game has focus.", ui::ink::key_hint("Ctrl Shift M"))]),
             ]
         }
         Section::Developer => {

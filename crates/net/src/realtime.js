@@ -176,6 +176,35 @@
     } catch {}
   };
 
+  // Join a call already going in this chat (on your phone, say) the way Instagram's own Join
+  // button does: its ongoing-call record carries the server info that joins instead of ringing
+  // anew. The call page then opens through `window.open` below. `thread` is the chat's fbid.
+  window.__lumenJoin = (thread, video) => {
+    (async () => {
+      let info = null;
+      try {
+        const ReQL = req("ReQL");
+        const I64 = req("I64");
+        const db = await req("LSDatabaseSingleton").LSDatabaseSingleton;
+        const rows = await ReQL.toArrayAsync(ReQL.fromTableAscending(db.tables.rtc_ongoing_calls_on_threads_v2));
+        for (const r of rows) {
+          let ig = null;
+          try {
+            const t = await ReQL.firstAsync(ReQL.fromTableAscending(db.tables.ig_thread_info, ["igThreadId"]).getKeyRange(r.threadKey));
+            ig = t && t.igThreadId;
+          } catch {}
+          const keys = [r.threadKey, ig].filter((k) => k != null).map((k) => (typeof k === "string" ? k : I64.to_string(k)));
+          if (keys.includes(String(thread)) && r.ongoingCallServerInfoData) {
+            info = r.ongoingCallServerInfoData;
+            break;
+          }
+        }
+      } catch {}
+      const url = `https://www.instagram.com/call/?has_video=${!!video}&ig_thread_id=${thread}` + (info ? `&server_info_data=${encodeURIComponent(info)}` : "");
+      post({ type: "call", open: url });
+    })();
+  };
+
   // Joining opens the call in a new tab: hand its URL to taqueria's hidden call webview instead.
   const nativeOpen = window.open;
   window.open = function (url, ...rest) {

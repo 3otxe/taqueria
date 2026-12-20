@@ -19,7 +19,6 @@ use windows::Win32::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hotkey {
     Mute,
-    Deafen,
     /// Push-to-talk held (`true`) or let go.
     Talk(bool),
 }
@@ -30,7 +29,6 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 const ARM: u32 = WM_APP + 1;
 const MUTE_ID: i32 = 1;
-const DEAFEN_ID: i32 = 2;
 
 /// Start listening (once per process). `on` runs on a worker thread; forward it.
 pub fn start(on: impl Fn(Hotkey) + Send + Sync + 'static) {
@@ -49,17 +47,14 @@ pub fn start(on: impl Fn(Hotkey) + Send + Sync + 'static) {
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 match msg.message {
                     ARM if msg.wParam.0 == 1 => {
-                        for (id, vk) in [(MUTE_ID, 'M'), (DEAFEN_ID, 'D')] {
-                            if RegisterHotKey(None, id, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, vk as u32).is_err() {
-                                eprintln!("[hotkey] Ctrl+Shift+{vk} is taken by another app");
-                            }
+                        if RegisterHotKey(None, MUTE_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'M' as u32).is_err() {
+                            eprintln!("[hotkey] Ctrl+Shift+M is taken by another app");
                         }
                     }
                     ARM => {
                         let _ = UnregisterHotKey(None, MUTE_ID);
-                        let _ = UnregisterHotKey(None, DEAFEN_ID);
                     }
-                    WM_HOTKEY => hot(if msg.wParam.0 as i32 == MUTE_ID { Hotkey::Mute } else { Hotkey::Deafen }),
+                    WM_HOTKEY if msg.wParam.0 as i32 == MUTE_ID => hot(Hotkey::Mute),
                     _ => {}
                 }
             }

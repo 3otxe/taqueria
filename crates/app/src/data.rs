@@ -39,7 +39,11 @@ pub trait DataSource: Send + Sync + 'static {
     fn call_start(&self, _thread: &Thread, _video: bool) -> Result<(), String> {
         Err("Calls need your Instagram account".into())
     }
-    /// "mute", "unmute", "deafen", "undeafen" or "end".
+    /// Join the call already going in this chat (started on your phone, say).
+    fn call_join(&self, _thread: &Thread, _video: bool) -> Result<(), String> {
+        Err("Calls need your Instagram account".into())
+    }
+    /// "mute", "unmute" or "end".
     fn call_cmd(&self, _cmd: &str) {}
     /// Close the call page once the call is over (frees its memory).
     fn call_close(&self) {}

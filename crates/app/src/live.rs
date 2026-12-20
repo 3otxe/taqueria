@@ -731,6 +731,12 @@ impl DataSource for InstagramDataSource {
         Ok(())
     }
 
+    fn call_join(&self, thread: &Thread, video: bool) -> Result<(), String> {
+        let (fbid, _) = self.thread_ids(thread.id).ok_or("chat not loaded from Instagram")?;
+        self.client.net().call_join(&fbid, video);
+        Ok(())
+    }
+
     fn my_comments(&self) -> Vec<(Post, String, String)> {
         let rows = self.client.my_comments().unwrap_or_else(|e| {
             eprintln!("[live] my comments: {e}");

@@ -646,7 +646,7 @@ impl MessagesView {
                 };
                 div().flex_1().min_w_0().flex().child(link)
             })
-            .when(!is_draft(thread.id) && ongoing, |d| d.child(Button::new("call-join", "Join call").icon("phone").size(28.).primary().on_click(move |_, _, cx| crate::classic::call::start(cx, &t1))))
+            .when(!is_draft(thread.id) && ongoing, |d| d.child(Button::new("call-join", "Join call").icon("phone").size(28.).primary().on_click(move |_, _, cx| crate::classic::call::join(cx, &t1))))
             .when(!is_draft(thread.id) && !ongoing, |d| d.child(IconButton::new("call-start", "phone").size(32.).tooltip("Start voice call").on_click(move |_, _, cx| crate::classic::call::start(cx, &t2))))
             .child(IconButton::new("info", "info").size(32.).selected(details_open).tooltip("Details").on_click(cx.listener(|this, _, window, cx| {
                 this.details = Some(!this.details_shown(window));

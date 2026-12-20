@@ -153,13 +153,6 @@ fn controls(cx: &App) -> gpui_kit::Div {
                     .tooltip(if c.muted { "Unmute" } else { "Mute" })
                     .on_click(|_, _, cx| toggle_mute(cx)),
             )
-            .child(
-                IconButton::new("call-deafen", if c.deafened { "volume-x" } else { "volume-2" })
-                    .color(if c.deafened { t.danger } else { t.text })
-                    .fill(t.surface3)
-                    .tooltip(if c.deafened { "Undeafen" } else { "Deafen" })
-                    .on_click(|_, _, cx| toggle_deafen(cx)),
-            )
             // Instagram allows the camera only in video calls (a voice call can't add it on web).
             .when(c.camera_available, |d| {
                 d.child(

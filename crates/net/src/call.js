@@ -357,15 +357,10 @@
     if (named) sendRoster();
   }, 250);
 
-  const deafen = (on) => document.querySelectorAll("audio,video").forEach((m) => (m.muted = on));
   window.__lumenCall = {
     cmd(c) {
       if (c === "mute") click("Mute microphone");
       else if (c === "unmute") click("Unmute microphone");
-      else if (c === "deafen") {
-        deafen(true);
-        click("Mute microphone");
-      } else if (c === "undeafen") deafen(false);
       else if (c === "camera-on") {
         cameraHeld = false;
         click("Turn on video");

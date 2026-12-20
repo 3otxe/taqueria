@@ -43,7 +43,6 @@ pub struct Call {
     pub user: Option<u64>,
     pub name: String,
     pub muted: bool,
-    pub deafened: bool,
     pub me_speaking: bool,
     /// Your camera can be turned on in this call (video calls) / is on.
     pub camera_available: bool,
@@ -418,9 +417,7 @@ fn hotkey(h: net::hotkey::Hotkey, cx: &mut App) {
     }
     match h {
         net::hotkey::Hotkey::Mute => toggle_mute(cx),
-        net::hotkey::Hotkey::Deafen => toggle_deafen(cx),
-        // Deafened stays muted whatever the key does.
-        net::hotkey::Hotkey::Talk(down) if !c.deafened && c.muted == down => toggle_mute(cx),
+        net::hotkey::Hotkey::Talk(down) if c.muted == down => toggle_mute(cx),
         net::hotkey::Hotkey::Talk(_) => {}
     }
 }
@@ -481,28 +478,39 @@ pub fn is_active(cx: &App) -> bool {
 
 /// Call this chat (voice). Rings the other side.
 pub fn start(cx: &mut App, thread: &Thread) {
+    begin(cx, thread, false);
+}
+
+/// Join the call already going in this chat (on your phone, say): no ringback, nothing rings.
+pub fn join(cx: &mut App, thread: &Thread) {
+    begin(cx, thread, true);
+}
+
+fn begin(cx: &mut App, thread: &Thread, join: bool) {
     if is_active(cx) {
         return crate::nav::toast(cx, "You're already in a call", "Hang up first.", 2);
     }
     // A call's start-up (Instagram's call page, camera) is the biggest memory jump: make room first.
     crate::budget::trim(cx, "call starting");
     let data = cx.global::<Data>().0.clone();
-    if let Err(e) = data.call_start(thread, false) {
-        return crate::nav::toast(cx, "Couldn't start the call", e, 3);
+    let started = if join { data.call_join(thread, false) } else { data.call_start(thread, false) };
+    if let Err(e) = started {
+        return crate::nav::toast(cx, if join { "Couldn't join the call" } else { "Couldn't start the call" }, e, 3);
     }
     let name = thread.title.clone().unwrap_or_else(|| user(cx, thread.user).username.to_string());
     let c = cx.global_mut::<Call>();
     const RINGBACK: &[u8] = include_bytes!("../../../assets/sounds/ringback.aac");
-    let ringback = net::media::Player::bundled("ringback.aac", RINGBACK, true).map_err(|e| eprintln!("[call] ringback: {e}")).ok();
-    *c = Call { phase: Phase::Outgoing, thread: Some(thread.id), user: Some(thread.user), name, group: thread.members.len() > 1, toasts: c.toasts.take(), ringback, ..Default::default() };
+    let ringback = (!join).then(|| net::media::Player::bundled("ringback.aac", RINGBACK, true).map_err(|e| eprintln!("[call] ringback: {e}")).ok()).flatten();
+    let phase = if join { Phase::Connecting } else { Phase::Outgoing };
+    *c = Call { phase, thread: Some(thread.id), user: Some(thread.user), name, group: thread.members.len() > 1, toasts: c.toasts.take(), ringback, ..Default::default() };
     let id = thread.id;
     cx.spawn(async move |cx| {
         cx.background_executor().timer(RING_TIMEOUT).await;
         cx.update(|cx| {
             let c = cx.global::<Call>();
-            if c.thread == Some(id) && c.phase == Phase::Outgoing {
+            if c.thread == Some(id) && c.phase == phase {
                 hang_up(cx);
-                crate::nav::toast(cx, "No answer", "", 2);
+                crate::nav::toast(cx, if join { "Couldn't join the call" } else { "No answer" }, "", 2);
             }
         });
     })
@@ -556,18 +564,6 @@ pub fn toggle_mute(cx: &mut App) {
     c.muted = !c.muted;
     let cmd = if c.muted { "mute" } else { "unmute" };
     cx.global::<Data>().0.clone().call_cmd(cmd);
-    cx.refresh_windows();
-}
-
-/// Deafen silences the call and mutes your mic, like Discord.
-pub fn toggle_deafen(cx: &mut App) {
-    let c = cx.global_mut::<Call>();
-    c.deafened = !c.deafened;
-    let on = c.deafened;
-    if on {
-        c.muted = true;
-    }
-    cx.global::<Data>().0.clone().call_cmd(if on { "deafen" } else { "undeafen" });
     cx.refresh_windows();
 }
 

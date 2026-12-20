@@ -93,7 +93,7 @@ so taqueria is rust drawn on the gpu with [gpui](https://www.gpui.rs). no electr
 - voice, video n group calls, in n out, on instagrams own calling
 - a call panel above the chat. tiles shaped like each camera n a green ring on whoevers talking
 - rings like a phone with windows call notification, even from the tray
-- in game hotkeys: <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>M</kbd> mutes n <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>D</kbd> deafens while ur game has focus
+- in game hotkey: <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>M</kbd> mutes while ur game has focus
 - push to talk on any key or mouse button
 - screen share in video calls, n a mic, camera n speaker picker
 - pop the call out into a small window that stays on top
@@ -199,7 +199,7 @@ screens only ever talk to one trait, `DataSource`, so a screen never knows where
 | <kbd>Alt</kbd> <kbd>R</kbd> · <kbd>L</kbd> · <kbd>F</kbd> | reply to · heart · forward the last message |
 | <kbd>Alt</kbd> <kbd>E</kbd> | edit ur last message |
 | <kbd>Ctrl</kbd> <kbd>N</kbd> | new message |
-| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>M</kbd> · <kbd>D</kbd> | in a call: mute · deafen, even in a game |
+| <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>M</kbd> | in a call: mute, even in a game |
 | <kbd>Shift</kbd> <kbd>?</kbd> · <kbd>F1</kbd> | every shortcut |
 | <kbd>Esc</kbd> | close whatevers open |
 
