@@ -137,11 +137,41 @@ fn uninstall() -> Result<(), String> {
     let dir = install_dir();
     let _ = fs::remove_file(dir.join(EXE));
     if wipe && let Some(local) = env::var_os("LOCALAPPDATA") {
-        let _ = fs::remove_dir_all(PathBuf::from(local).join("Lumen"));
+        let lumen = PathBuf::from(local).join("Lumen");
+        // A cache moved elsewhere goes too; only ever a folder taqueria made (`…\taqueria-cache`).
+        if let Some(moved) = fs::read_to_string(lumen.join("settings.json")).ok().and_then(|s| json_string(&s, "cache_dir")).map(PathBuf::from)
+            && moved.file_name().is_some_and(|n| n == "taqueria-cache")
+        {
+            let _ = fs::remove_dir_all(moved);
+        }
+        let _ = fs::remove_dir_all(lumen);
     }
     message("taqueria was uninstalled.", MB_OK | MB_ICONINFORMATION);
     // This exe is still running from the folder: let cmd remove it once we've exited.
     // raw_arg: cmd /C has its own quoting rules.
     let _ = Command::new("cmd").raw_arg(format!("/C ping -n 3 127.0.0.1 >nul & rmdir /S /Q \"{}\"", dir.display())).creation_flags(CREATE_NO_WINDOW).spawn();
     Ok(())
+}
+
+/// The string value of `"key"` in a flat JSON object (settings.json), with `\\` and `\"` unescaped.
+fn json_string(json: &str, key: &str) -> Option<String> {
+    let rest = &json[json.find(&format!("\"{key}\""))? + key.len() + 2..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => out.push(chars.next()?),
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+#[test]
+fn reads_the_moved_cache() {
+    let s = r#"{"zoom":1.0,"cache_dir":"D:\\stuff\\taqueria-cache","x":"y"}"#;
+    assert_eq!(json_string(s, "cache_dir").as_deref(), Some(r"D:\stuff\taqueria-cache"));
+    assert_eq!(json_string(r#"{"zoom":1}"#, "cache_dir"), None);
 }

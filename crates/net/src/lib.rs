@@ -154,8 +154,6 @@ pub(crate) enum Command {
     DebugOpen(String),
     /// Open Instagram's call page (hidden, lean) on `url`; `start`: press its Start/Join button.
     CallOpen { url: String, start: bool },
-    /// Join the ongoing call in this chat (digits only, checked in `Net::call_join`).
-    CallJoin { thread: String, video: bool },
     /// Run `window.__lumenCall.cmd(<cmd>)` in the call page.
     CallCmd(String),
     /// Close the call webview (after the call ended).
@@ -222,14 +220,6 @@ impl Net {
         if thread_fbid.bytes().all(|b| b.is_ascii_digit()) && !thread_fbid.is_empty() {
             let url = format!("https://www.instagram.com/call/?has_video={video}&ig_thread_id={thread_fbid}");
             self.send(Command::CallOpen { url, start: true });
-        }
-    }
-
-    /// Join the call already going in this chat (started on another device), like Instagram's own
-    /// Join button: the realtime page finds the call and opens it. Without that page, a plain start.
-    pub fn call_join(&self, thread_fbid: &str, video: bool) {
-        if thread_fbid.bytes().all(|b| b.is_ascii_digit()) && !thread_fbid.is_empty() {
-            self.send(Command::CallJoin { thread: thread_fbid.to_owned(), video });
         }
     }
 

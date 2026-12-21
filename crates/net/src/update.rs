@@ -42,7 +42,8 @@ fn notes(body: &str) -> Vec<String> {
 
 /// `remote` is a later version than `local` ("0.1.10" > "0.1.9").
 pub fn newer(remote: &str, local: &str) -> bool {
-    let parts = |s: &str| s.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    // Leading digits only: a suffix ("3-beta") doesn't zero the part.
+    let parts = |s: &str| s.split('.').map(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
     parts(remote) > parts(local)
 }
 
@@ -84,6 +85,7 @@ mod tests {
     #[test]
     fn versions_and_release_parsing() {
         assert!(newer("0.1.10", "0.1.9") && newer("0.2.0", "0.1.99") && !newer("0.1.1", "0.1.1") && !newer("0.1.0", "0.1.1"));
+        assert!(newer("0.3.3-beta", "0.3.2") && !newer("0.3.3-beta", "0.3.3"));
         let v = serde_json::json!({"tag_name": "v0.1.2", "assets": [
             {"name": "other.zip", "browser_download_url": "https://github.com/x", "digest": "sha256:aa"},
             {"name": "taqueria-setup.exe", "browser_download_url": "https://github.com/3otxe/taqueria/releases/download/v0.1.2/taqueria-setup.exe", "digest": "sha256:AB12"}]});

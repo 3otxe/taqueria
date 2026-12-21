@@ -481,7 +481,8 @@ pub fn start(cx: &mut App, thread: &Thread) {
     begin(cx, thread, false);
 }
 
-/// Join the call already going in this chat (on your phone, say): no ringback, nothing rings.
+/// Join the call already going in this chat (on your phone, say): opening the chat's call takes
+/// it over from the other device, so nothing rings and there's no ringback.
 pub fn join(cx: &mut App, thread: &Thread) {
     begin(cx, thread, true);
 }
@@ -493,8 +494,7 @@ fn begin(cx: &mut App, thread: &Thread, join: bool) {
     // A call's start-up (Instagram's call page, camera) is the biggest memory jump: make room first.
     crate::budget::trim(cx, "call starting");
     let data = cx.global::<Data>().0.clone();
-    let started = if join { data.call_join(thread, false) } else { data.call_start(thread, false) };
-    if let Err(e) = started {
+    if let Err(e) = data.call_start(thread, false) {
         return crate::nav::toast(cx, if join { "Couldn't join the call" } else { "Couldn't start the call" }, e, 3);
     }
     let name = thread.title.clone().unwrap_or_else(|| user(cx, thread.user).username.to_string());

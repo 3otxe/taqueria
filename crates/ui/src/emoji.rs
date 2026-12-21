@@ -24,29 +24,29 @@ const CAP: usize = 1200;
 /// key → (offset, length) of its PNG in the pack.
 fn index() -> &'static HashMap<&'static str, (usize, usize)> {
     static INDEX: OnceLock<HashMap<&'static str, (usize, usize)>> = OnceLock::new();
-    INDEX.get_or_init(|| {
-        let mut m = HashMap::new();
-        let u16_at = |p: usize| u16::from_le_bytes([PACK[p], PACK[p + 1]]) as usize;
-        let u32_at = |p: usize| u32::from_le_bytes([PACK[p], PACK[p + 1], PACK[p + 2], PACK[p + 3]]) as usize;
-        if PACK.get(..4) != Some(b"EMJ1") {
-            return m;
-        }
-        let n = u32_at(4);
-        let mut p = 8;
-        let mut entries = Vec::with_capacity(n);
-        for _ in 0..n {
-            let len = u16_at(p);
-            let key = std::str::from_utf8(&PACK[p + 2..p + 2 + len]).unwrap_or("");
-            p += 2 + len;
-            entries.push((key, u32_at(p), u32_at(p + 4)));
-            p += 8;
-        }
-        // Offsets count from the end of the index.
-        for (key, off, len) in entries {
-            m.insert(key, (p + off, len));
-        }
-        m
-    })
+    // A missing or damaged pack is an empty index: emoji then come from Windows instead.
+    INDEX.get_or_init(|| parse_index(PACK).unwrap_or_default())
+}
+
+/// The pack's index, checked: `None` if anything in it points outside the file.
+fn parse_index(pack: &[u8]) -> Option<HashMap<&str, (usize, usize)>> {
+    let u16_at = |p: usize| Some(u16::from_le_bytes(pack.get(p..p + 2)?.try_into().ok()?) as usize);
+    let u32_at = |p: usize| Some(u32::from_le_bytes(pack.get(p..p + 4)?.try_into().ok()?) as usize);
+    if pack.get(..4)? != b"EMJ1" {
+        return None;
+    }
+    let n = u32_at(4)?;
+    let mut p = 8;
+    let mut entries = Vec::with_capacity(n.min(10_000));
+    for _ in 0..n {
+        let len = u16_at(p)?;
+        let key = std::str::from_utf8(pack.get(p + 2..p + 2 + len)?).ok()?;
+        p += 2 + len;
+        entries.push((key, u32_at(p)?, u32_at(p + 4)?));
+        p += 8;
+    }
+    // Offsets count from the end of the index; every image must lie inside the file.
+    entries.into_iter().map(|(key, off, len)| pack.get(p + off..p + off + len).map(|_| (key, (p + off, len)))).collect()
 }
 
 /// The pack has an image for `key`.
@@ -189,6 +189,14 @@ pub fn image(key: &str, cx: &mut App) -> Option<Arc<RenderImage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_pack_is_no_pack() {
+        assert!(parse_index(PACK).is_some_and(|m| m.len() > 3000));
+        for cut in [0, 3, 8, 20, PACK.len() / 2, PACK.len() - 1] {
+            assert!(parse_index(&PACK[..cut]).is_none(), "cut at {cut}");
+        }
+    }
 
     #[test]
     fn sequences_are_one_emoji() {

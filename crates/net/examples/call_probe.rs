@@ -4,6 +4,7 @@
 //!     cargo run --release -p net --example call_probe              # read-only: inbox call fields
 //!     cargo run --release -p net --example call_probe -- listen    # print call events for 10 min
 //!     cargo run --release -p net --example call_probe -- open URL  # show URL in a window, log it
+//!     … -- call FBID [secs]                                        # the app's call path; RINGS them, then hangs up
 //!
 //! `inspect` never calls anyone. `open` with a call URL DOES ring the other person.
 //! Prints only field names, counts and call-ish labels, never message text or names.
@@ -45,6 +46,13 @@ fn main() {
             net.debug_open(&format!("https://www.instagram.com/direct/t/{}/", t.thread_key));
             print_events(&rx, Duration::from_secs(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(90)));
         }
+        Some("call") => {
+            // The app's own path: hidden call page, call.js presses Start. RINGS the other person.
+            let Some(fbid) = args.get(1) else { return println!("call needs a thread fbid") };
+            net.call_start(fbid, false);
+            print_events(&rx, Duration::from_secs(args.get(2).and_then(|s| s.parse().ok()).unwrap_or(45)));
+            net.call_cmd("end");
+        }
         Some("listen") => {
             println!("listening for call events for 10 min (call this account from another one)…");
             print_events(&rx, Duration::from_secs(600));
@@ -74,7 +82,8 @@ fn main() {
                     }
                 };
                 seen += p.items.len();
-                if let Some(t) = p.items.iter().find(|t| t.usernames.iter().any(|u| u.eq_ignore_ascii_case(&who))) {
+                // The 1:1 chat only (a group with them in it would ring the whole group).
+                if let Some(t) = p.items.iter().find(|t| !t.is_group && t.usernames.iter().any(|u| u.eq_ignore_ascii_case(&who))) {
                     println!("thread_key={} fbid={} group={} (page {page})", t.thread_key, t.id, t.is_group);
                     break;
                 }

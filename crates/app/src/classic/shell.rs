@@ -2487,8 +2487,9 @@ impl Render for AppView {
             })
             .children(crate::classic::call::ring_card(window, cx).map(|c| full_window(c, window)))
             .child(full_window(div().absolute().inset_0().child(self.ctx_menu.clone()), window))
-            // Above everything, like the browser's autoscroll marker.
-            .children(crate::classic::smooth_scroll::indicator(window, cx))
+            // Above everything, like the browser's autoscroll marker (its spot is in window
+            // coordinates, so under the new interface it's lifted out of the page card).
+            .children(crate::classic::smooth_scroll::indicator(window, cx).map(|m| full_window(m, window)))
     }
 }
 

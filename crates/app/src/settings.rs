@@ -14,9 +14,15 @@ fn read() -> serde_json::Value {
     CACHE.lock().unwrap().get_or_insert_with(|| std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| serde_json::json!({}))).clone()
 }
 
+/// Every setting saves through here, so the folder always exists first (a fresh install's first
+/// save used to vanish when it wasn't one of the savers that made the folder).
 fn write(v: &serde_json::Value) {
     *CACHE.lock().unwrap() = Some(v.clone());
-    let _ = std::fs::write(path(), v.to_string());
+    let p = path();
+    let saved = p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&p, v.to_string()));
+    if let Err(e) = saved {
+        eprintln!("[settings] couldn't save {}: {e}", p.display());
+    }
 }
 
 /// The zoom you left Lumen at.
@@ -34,18 +40,12 @@ pub fn window_bounds() -> Option<([f32; 4], bool)> {
 pub fn save_window_bounds(b: [f32; 4], maximized: bool) {
     let mut v = read();
     v["window"] = serde_json::json!({ "bounds": b, "maximized": maximized });
-    if let Some(d) = path().parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     write(&v);
 }
 
 pub fn save_zoom(z: f32) {
     let mut v = read();
     v["zoom"] = (z as f64).into();
-    if let Some(d) = path().parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     write(&v);
 }
 
@@ -81,9 +81,6 @@ pub fn save_sound(volume: f32, muted: bool) {
     let mut v = read();
     v["volume"] = (volume as f64).into();
     v["muted"] = muted.into();
-    if let Some(d) = path().parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     write(&v);
 }
 
@@ -124,9 +121,6 @@ pub fn accent() -> ui::Accent {
 pub fn set_str(key: &str, val: &str) {
     let mut v = read();
     v[key] = val.into();
-    if let Some(d) = path().parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     write(&v);
 }
 
@@ -180,9 +174,6 @@ pub fn start_with_windows() -> bool {
 pub fn set(key: &str, on: bool) {
     let mut v = read();
     v[key] = on.into();
-    if let Some(d) = path().parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     write(&v);
 }
 
@@ -218,9 +209,6 @@ pub fn onboard_step() -> Option<u8> {
 pub fn set_onboard_step(step: Option<u8>) {
     let mut v = read();
     v["onboard"] = step.map_or(100, |s| u64::from(s.min(3))).into();
-    if let Some(d) = path().parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     write(&v);
 }
 
@@ -296,9 +284,6 @@ pub fn remember_account(id: &str, username: &str) {
     }
     let mut v = read();
     v["accounts"] = list.iter().map(|(id, u)| serde_json::json!({ "id": id, "username": u })).collect::<Vec<_>>().into();
-    if let Some(d) = path().parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
     write(&v);
 }
 

@@ -343,7 +343,9 @@ fn main() {
         let window_bounds = match settings::window_bounds() {
             Some(([x, y, w, h], max)) => {
                 let b = Bounds::new(gpui_kit::point(px(x), px(y)), size(px(w), px(h)));
-                let visible = cx.displays().iter().any(|d| d.bounds().intersects(&b));
+                // Enough of the title bar on some screen to grab it (a 1 px sliver doesn't count).
+                let title = Bounds::new(b.origin, size(b.size.width, px(40.)));
+                let visible = cx.displays().iter().any(|d| d.bounds().intersect(&title).size.width >= px(120.));
                 match (visible, max) {
                     (true, true) => WindowBounds::Maximized(b),
                     (true, false) => WindowBounds::Windowed(b),

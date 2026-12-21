@@ -24,12 +24,13 @@ pub fn icon_path(name: &str) -> SharedString {
 
 /// Registers the bundled fonts (DM Sans Taqueria for the new interface, DM Sans / DM Mono for classic).
 pub fn register_fonts(cx: &mut App) {
-    let fonts = ASSETS
-        .iter()
-        .filter(|(p, _)| p.starts_with("fonts/") && p.ends_with(".ttf"))
-        .map(|(_, b)| Cow::Borrowed(*b))
-        .collect();
-    cx.text_system().add_fonts(fonts).expect("bundled fonts must load");
+    // One at a time: a damaged file is skipped (its text falls back to a system font) instead of
+    // taking every font, and the app, down with it.
+    for (path, bytes) in ASSETS.iter().filter(|(p, _)| p.starts_with("fonts/") && p.ends_with(".ttf")) {
+        if let Err(e) = cx.text_system().add_fonts(vec![Cow::Borrowed(*bytes)]) {
+            eprintln!("[fonts] skipped {path}: {e}");
+        }
+    }
 }
 
 /// PNG bytes → BGRA RenderImage. Call only from a background thread.
