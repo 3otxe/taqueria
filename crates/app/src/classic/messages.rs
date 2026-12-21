@@ -3068,8 +3068,10 @@ impl MessagesView {
                     .type_style(Type::Message)
                     .when(ui::is_rtl(text), |d| d.text_right())
                     .children(quote)
-                    .when(short, |d| d.flex().items_end().gap(px(6.)))
-                    .child({
+                    // One short line: text and time side by side. Only those two: a reply quote stays on
+                    // top (making the whole bubble a row put the quote beside the text).
+                    .map(|d| {
+                        let text_el: AnyElement = {
                         let text_el = crate::classic::widgets::selectable(ElementId::NamedInteger("msg-text".into(), m.id), text.clone(), 0, fg, Type::Message, cx);
                         if !long {
                             text_el.into_any_element()
@@ -3110,9 +3112,8 @@ impl MessagesView {
                                 )
                                 .into_any_element()
                         }
-                    })
-                    .child(
-                        div()
+                    };
+                        let time_el = div()
                             .when(inline && !short, |d| d.absolute().right(px(BUBBLE_PAD_X)).bottom(px(7.)))
                             .when(short, |d| d.flex_shrink_0().pb(px(1.)))
                             .when(!inline, |d| d.flex().justify_end())
@@ -3120,8 +3121,9 @@ impl MessagesView {
                             .text_size(px(11.))
                             .font_features(gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])))
                             .text_color(time_ink)
-                            .child(clock.clone()),
-                    )
+                            .child(clock.clone());
+                        if short { d.child(div().flex().items_end().gap(px(6.)).child(text_el).child(time_el)) } else { d.child(text_el).child(time_el) }
+                    })
                     .into_any_element()
             }
             MessageBody::Text(text) => match emoji_only(text) {

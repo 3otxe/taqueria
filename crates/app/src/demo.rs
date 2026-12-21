@@ -163,7 +163,8 @@ impl DataSource for DemoSource {
                 reactions: if i == 6 && thread.id == 0 { vec!['😂'] } else { Vec::new() },
                 reactors: if i == 6 && thread.id == 0 { vec![0] } else { Vec::new() },
                 nickname: None,
-                reply: None,
+                // The last message answers the one before it (a reply quote over a short line with emoji).
+                reply: (thread.id == 0 && i + 1 == msgs.len() && i > 0).then(|| ("you".to_owned(), msgs[i - 1].1.to_owned())),
                 reply_id: None,
                 quote: None,
             })
