@@ -125,7 +125,8 @@ impl DataSource for DemoSource {
                 Thread {
                     id,
                     user: 1 + id,
-                    members: vec![1 + id],
+                    // One group chat, for group-only things (the @ picker, group activity).
+                    members: if id == 3 { vec![4, 5, 6] } else { vec![1 + id] },
                     title: None,
                     last_from_me: mine,
                     seen_at: None,

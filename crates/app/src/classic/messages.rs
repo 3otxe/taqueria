@@ -473,6 +473,10 @@ pub struct MessagesView {
     pub(crate) dock: bool,
     /// Long messages (over 12 lines) you unfolded with "Show more".
     pub(crate) unfolded: HashSet<u64>,
+    /// The @ picker in a group chat: where its `@` is in the message box text, and the row picked.
+    pub(crate) mention: Option<(usize, usize)>,
+    /// Sees keys in the message box before its own bindings (see `composer_key`).
+    _composer_keys: gpui_kit::Subscription,
     /// Cursor of the next page of chats; `None` once they're all loaded.
     pub(crate) inbox_next: Option<String>,
     /// Chats from later pages, kept when a refresh brings the first page again.
@@ -668,6 +672,7 @@ impl MessagesView {
                 input.update(cx, |c, cx| emoji_tokens(c, cx));
                 let has = !input.read(cx).value().trim().is_empty();
                 this.set_has_text(has, cx);
+                this.update_mention(cx);
                 // Only your keystrokes say "typing", not a draft or a cleared box after sending.
                 if let Some(p) = this.pane.as_ref().filter(|_| gpui_kit::Focusable::focus_handle(input.read(cx), cx).is_focused(window)) {
                     crate::classic::presence::typed(cx, &p.thread.clone(), !has);
@@ -676,6 +681,15 @@ impl MessagesView {
             InputEvent::PressEnter { shift: false, .. } => this.send_message(window, cx),
             _ => {}
         });
+        let composer_keys = {
+            let (me, c) = (cx.entity().downgrade(), composer.clone());
+            cx.intercept_keystrokes(move |e, window, cx| {
+                let focused = gpui_kit::Focusable::focus_handle(c.read(cx), cx).is_focused(window);
+                if focused && me.update(cx, |v, cx| v.composer_key(&e.keystroke, window, cx)).unwrap_or(false) {
+                    cx.stop_propagation();
+                }
+            })
+        };
         let inbox_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let query_sub = cx.subscribe(&inbox_query, |this, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -771,6 +785,8 @@ impl MessagesView {
             inbox_filter: String::new(),
             dock: false,
             unfolded: HashSet::new(),
+            mention: None,
+            _composer_keys: composer_keys,
             inbox_next: None,
             older_threads: Vec::new(),
             loading_older: false,
@@ -1870,6 +1886,165 @@ impl MessagesView {
     }
 
     /// Messages-wide keys: Ctrl+F, Alt+Up/Down, Ctrl+Shift+M, Esc closes search / menus.
+    /// Up / Down in the message box, like Instagram's: they move between lines as usual, and on the
+    /// first (last) line, where they'd do nothing, they jump to the very start (end).
+    /// A key in the message box, seen before its own bindings (an interceptor: Up, Down, Enter, Tab and
+    /// Esc are bound by the text box, so listeners never see them). True: handled, the box doesn't get it.
+    fn composer_key(&mut self, k: &gpui_kit::Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let m = &k.modifiers;
+        // The @ picker takes Up / Down / Enter / Tab / Esc while it's open.
+        if let Some((at, sel)) = self.mention
+            && !(m.shift || m.alt || m.control || m.platform)
+        {
+            let n = self.mention_hits(cx).len();
+            let key = k.key.as_str();
+            match key {
+                "up" | "down" if n > 0 => self.mention = Some((at, if key == "up" { (sel + n - 1) % n } else { (sel + 1) % n })),
+                "enter" | "tab" if n > 0 => self.pick_mention(sel, window, cx),
+                "escape" => self.mention = None,
+                _ => return false,
+            }
+            cx.notify();
+            return true;
+        }
+        self.composer_arrow(k, window, cx);
+        false
+    }
+
+    fn composer_arrow(&mut self, k: &gpui_kit::Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let m = &k.modifiers;
+        let up = match k.key.as_str() {
+            "up" => true,
+            "down" => false,
+            _ => return,
+        };
+        if m.shift || m.alt || m.control || m.platform {
+            return;
+        }
+        let c = self.composer.clone();
+        let before = c.read(cx).cursor();
+        // After the box has handled the key: an unmoved cursor was already on the edge line.
+        window.defer(cx, move |window, cx| {
+            c.update(cx, |s, cx| {
+                if s.cursor() == before {
+                    let line = if up { 0 } else { s.value().matches('\n').count() as u32 };
+                    s.set_cursor_position(gpui_kit::base::input::Position { line, character: if up { 0 } else { u32::MAX } }, window, cx);
+                }
+            })
+        });
+    }
+
+    /// Open, follow or close the @ picker as the text changes: open while the cursor sits right after
+    /// an `@` that starts a word, in a group chat, with no space typed since.
+    fn update_mention(&mut self, cx: &mut Context<Self>) {
+        let group = self.pane.as_ref().is_some_and(|p| is_group(&p.thread));
+        let c = self.composer.read(cx);
+        let (text, cursor) = (c.value().to_string(), c.cursor());
+        let at = group.then(|| text.get(..cursor)).flatten().and_then(|before| {
+            let at = before.rfind('@')?;
+            let word_start = before[..at].chars().next_back().is_none_or(char::is_whitespace);
+            (word_start && !before[at + 1..].contains(char::is_whitespace)).then_some(at)
+        });
+        let sel = self.mention.filter(|(a, _)| Some(*a) == at).map_or(0, |(_, s)| s);
+        self.mention = at.map(|a| (a, sel));
+        cx.notify();
+    }
+
+    /// Who the @ picker offers for what's typed after the `@`: members (`Some`), then everyone (`None`).
+    pub(crate) fn mention_hits(&self, cx: &gpui_kit::App) -> Vec<Option<u64>> {
+        let (Some((at, _)), Some(p)) = (self.mention, self.pane.as_ref()) else { return Vec::new() };
+        let c = self.composer.read(cx);
+        let q = c.value().get(at + 1..c.cursor()).unwrap_or("").to_lowercase();
+        let mut hits: Vec<Option<u64>> = p
+            .people()
+            .into_iter()
+            .filter(|&u| {
+                let u = crate::classic::data::user(cx, u);
+                u.username.to_lowercase().contains(&q) || u.name.to_lowercase().contains(&q)
+            })
+            .take(8)
+            .map(Some)
+            .collect();
+        if "everyone".starts_with(&q) {
+            hits.push(None);
+        }
+        hits
+    }
+
+    /// Put the picked person (or everyone) in place of `@what you typed`, then a space.
+    pub(crate) fn pick_mention(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some((at, _)), Some(hit)) = (self.mention, self.mention_hits(cx).get(ix).copied()) else { return };
+        let name = hit.map_or_else(|| "everyone".to_owned(), |u| crate::classic::data::user(cx, u).username.to_string());
+        let (text, cursor) = {
+            let c = self.composer.read(cx);
+            (c.value().to_string(), c.cursor())
+        };
+        let head = format!("{}@{name} ", &text[..at]);
+        let new = format!("{head}{}", &text[cursor..]);
+        let line = head.matches('\n').count() as u32;
+        let character = head.rsplit('\n').next().unwrap_or("").chars().count() as u32;
+        self.composer.update(cx, |c, cx| {
+            c.set_value(new, window, cx);
+            c.set_cursor_position(gpui_kit::base::input::Position { line, character }, window, cx);
+        });
+        self.mention = None;
+        cx.notify();
+    }
+
+    /// The @ picker over the message box: each member's picture, username and name, then everyone.
+    pub(crate) fn mention_popup(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (_, sel) = self.mention?;
+        let hits = self.mention_hits(cx);
+        if hits.is_empty() {
+            return None;
+        }
+        let t = theme(cx).clone();
+        let rows: Vec<AnyElement> = hits
+            .iter()
+            .enumerate()
+            .map(|(i, hit)| {
+                let (face, top, sub): (AnyElement, SharedString, SharedString) = match hit {
+                    Some(u) => {
+                        let u = crate::classic::data::user(cx, *u).clone();
+                        (user_avatar(&u, 40., window, cx).into_any_element(), u.username.clone().into(), u.name.clone().into())
+                    }
+                    None => (div().size(px(40.)).flex().items_center().justify_center().child(ui::icon("users", 22., t.text)).into_any_element(), "everyone".into(), "Mention everyone in this chat".into()),
+                };
+                div()
+                    .id(ElementId::NamedInteger("mention-row".into(), i as u64))
+                    .h(px(56.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded(radius::MD)
+                    .cursor_pointer()
+                    .when(i == sel, |d| d.bg(t.overlay_hover))
+                    .hover(|s| s.bg(t.overlay_hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| this.pick_mention(i, window, cx)))
+                    .child(face)
+                    .child(div().min_w_0().flex().flex_col().child(div().truncate().type_style(Type::BodyStrong).text_color(t.text).child(top)).child(div().truncate().type_style(Type::Callout).text_color(t.text_secondary).child(sub)))
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .id("mention-popup")
+                .absolute()
+                .left(px(12.))
+                .bottom(px(64.))
+                .w(px(320.))
+                .max_h(px(400.))
+                .overflow_y_scroll()
+                .p_1()
+                .map(|d| crate::classic::widgets::dialog_card(d, radius::LG, t.surface3, &t))
+                .occlude()
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn on_key(&mut self, e: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let ctrl = k.modifiers.control || k.modifiers.platform;
@@ -4407,6 +4582,7 @@ impl MessagesView {
             .children(self.attachment_tray(window, cx))
             .children(editing_bar)
             .children(reply)
+            .children(self.mention_popup(window, cx))
             .key_context("Composer")
             .on_action(cx.listener(|this, _: &PasteMedia, window, cx| {
                 if !this.paste_media(cx)

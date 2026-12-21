@@ -888,6 +888,7 @@ impl MessagesView {
             .children(recording_bar)
             .children(tray)
             .children(strip_el)
+            .children(self.mention_popup(window, cx))
             .key_context("Composer")
             .on_action(cx.listener(|this, _: &PasteMedia, window, cx| {
                 if !this.paste_media(cx)
