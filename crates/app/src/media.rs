@@ -201,7 +201,7 @@ pub fn ended(cx: &App, key: &str) -> bool {
 
 /// Click on a video: start it (drawn at `w × h` logical px), or pause / resume it.
 pub fn toggle_video(cx: &mut App, key: &str, url: &str, w: f32, h: f32, looping: bool) {
-    if toggle_current(cx, key) {
+    if crate::demo::on() || toggle_current(cx, key) {
         return;
     }
     stop(cx);

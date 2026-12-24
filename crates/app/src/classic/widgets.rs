@@ -520,6 +520,8 @@ pub enum SheetKind {
     Options(mock::Post),
     /// Send to people in DMs / copy link.
     Share(mock::Post),
+    /// Settings: who gets a quick send button.
+    QuickSend,
 }
 
 /// A dialog's card. Classic's own, or under the new interface ink's: the solid overlay, a hairline
@@ -698,7 +700,7 @@ impl Sheet {
                 }))
             }
             SheetKind::Options(_) => None,
-            SheetKind::Share(_) => Some(cx.spawn(async move |this, cx| {
+            SheetKind::Share(_) | SheetKind::QuickSend => Some(cx.spawn(async move |this, cx| {
                 // First page at once, then the rest appended in the background. Instagram's pages overlap,
                 // so dedupe by chat and stop once a page brings nothing new.
                 let d = data.clone();
@@ -767,7 +769,9 @@ impl Sheet {
     }
 
     /// Instagram's share sheet: your chats as a grid (pick one or more), Send, and Copy link.
-    fn share_body(&self, post: &mock::Post, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// Without a post, the same grid picks quick send's chats.
+    fn share_body(&self, post: Option<&mock::Post>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::ink::quick_send;
         let t = theme(cx).clone();
         let Some((query, note)) = self.share_inputs.clone() else { return div().into_any_element() };
         let filter = self.share_filter.clone();
@@ -818,8 +822,10 @@ impl Sheet {
                 .flex_wrap()
                 .children(list.iter().map(|th| {
                     let u = crate::classic::data::user(cx, th.user).clone();
-                    let (id, picked) = (th.id, self.share_pick.contains(&th.id));
-                    let name = th.title.clone().unwrap_or_else(|| u.name.to_string());
+                    let quick = post.is_none().then(|| th.clone());
+                    let (id, picked) = (th.id, if quick.is_some() { quick_send::is_picked(th, cx) } else { self.share_pick.contains(&th.id) });
+                    let name = if quick.is_some() { crate::classic::messages::thread_name(cx, th) } else { th.title.clone().unwrap_or_else(|| u.name.to_string()) };
+                    let face = if quick.is_some() && th.members.len() > 1 { crate::classic::messages::group_face(th, 64., t.surface2, window, cx) } else { user_avatar(&u, 64., window, cx) };
                     div()
                         .id(ElementId::NamedInteger("share-to".into(), id))
                         .w(px(94.))
@@ -830,7 +836,9 @@ impl Sheet {
                         .gap_1()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(i) = this.share_pick.iter().position(|x| *x == id) {
+                            if let Some(th) = &quick {
+                                quick_send::toggle(th, cx);
+                            } else if let Some(i) = this.share_pick.iter().position(|x| *x == id) {
                                 this.share_pick.remove(i);
                             } else {
                                 this.share_pick.push(id);
@@ -838,7 +846,7 @@ impl Sheet {
                             cx.notify();
                         }))
                         .child(
-                            div().relative().child(user_avatar(&u, 64., window, cx)).when(picked, |d| {
+                            div().relative().child(face).when(picked, |d| {
                                 d.child(div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(22.)).rounded(radius::FULL).bg(t.accent_fill).border_2().border_color(t.surface2).flex().items_center().justify_center().child(crate::classic::widgets::check_mark(&t)))
                             }),
                         )
@@ -847,13 +855,31 @@ impl Sheet {
                 .into_any_element(),
         };
         let picked = !self.share_pick.is_empty();
-        let (p1, p2) = (post.clone(), post.clone());
-        div()
+        let body = div()
             .flex()
             .flex_col()
             .child(div().px_3().pt_3().child(field(query, Some("search"))))
             .child(grid)
-            .child(div().h(px(1.)).bg(t.border))
+            .child(div().h(px(1.)).bg(t.border));
+        let Some(post) = post else {
+            return body
+                .child(
+                    div().p_3().child(
+                        Pressable::new("quick-done")
+                            .radius(radius::LG)
+                            .fill(t.accent_fill)
+                            .h(px(44.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+                            .child(div().type_style(Type::BodyStrong).text_color(t.on_accent_fill).child("Done")),
+                    ),
+                )
+                .into_any_element();
+        };
+        let (p1, p2) = (post.clone(), post.clone());
+        body
             .child(if picked {
                 div()
                     .p_3()
@@ -1031,7 +1057,7 @@ impl Render for Sheet {
         }
         let a = self.appear.value().clamp(0., 1.);
         let t = theme(cx).clone();
-        if matches!(self.kind, SheetKind::Share(_)) && self.share_inputs.is_none() {
+        if matches!(self.kind, SheetKind::Share(_) | SheetKind::QuickSend) && self.share_inputs.is_none() {
             let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
             let note = cx.new(|cx| InputState::new(window, cx).placeholder("Write a message…"));
             self._share_sub = Some(cx.subscribe(&query, |this, input, ev: &InputEvent, cx| {
@@ -1046,7 +1072,8 @@ impl Render for Sheet {
         let (title, body) = match &self.kind {
             SheetKind::Likers(_) => (Some("Likes"), self.likers_body(window, cx)),
             SheetKind::Options(p) => (None, self.options_body(&p.clone(), cx)),
-            SheetKind::Share(p) => (Some("Share"), self.share_body(&p.clone(), window, cx)),
+            SheetKind::Share(p) => (Some("Share"), self.share_body(Some(&p.clone()), window, cx)),
+            SheetKind::QuickSend => (Some("Quick send"), self.share_body(None, window, cx)),
         };
         // While closing, clicks fall through to the view underneath.
         let open = !self.closing;

@@ -274,6 +274,14 @@ pub trait DataSource: Send + Sync + 'static {
     fn share_post(&self, _post: &Post, _thread: &Thread) -> Result<(), String> {
         Ok(())
     }
+    /// Instagram's own id for a chat, the same on every run (`None`: it doesn't exist there yet).
+    fn chat_id(&self, thread: &Thread) -> Option<String> {
+        Some(thread.id.to_string())
+    }
+    /// Send a post into the chat with this [`chat_id`](Self::chat_id), loaded this run or not.
+    fn share_to(&self, _post: &Post, _chat: &str) -> Result<(), String> {
+        Ok(())
+    }
     /// The post's web address (Copy link).
     fn post_link(&self, _post: &Post) -> Option<String> {
         None

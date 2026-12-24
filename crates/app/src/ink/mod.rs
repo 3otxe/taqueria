@@ -9,6 +9,7 @@ mod notifications;
 #[cfg(feature = "demo")]
 mod kitchen;
 mod palette;
+pub(crate) mod quick_send;
 pub(crate) mod settings;
 
 use gpui_kit::{
@@ -173,7 +174,7 @@ impl Shell {
                 }
             }
             // Screens that answer these arrive with the messages / profile phases.
-            crate::nav::Req::OpenThread(_) | crate::nav::Req::ReloadProfile | crate::nav::Req::Jump(_) => {}
+            crate::nav::Req::DropToast(_) | crate::nav::Req::OpenThread(_) | crate::nav::Req::ReloadProfile | crate::nav::Req::Jump(_) => {}
         });
         let handle = ShellHandle(cx.entity().downgrade(), window.window_handle());
         cx.set_global(handle);
@@ -187,6 +188,10 @@ impl Shell {
                 cx.defer(move |cx| {
                     let _ = t.update(cx, |t, cx| t.push(title, body, Tone::from_kind(kind), action.map(|(l, a)| (l, std::rc::Rc::new(move |_: &mut Window, cx: &mut App| a(cx)) as ui::ink::overlay::Act)), cx));
                 });
+            }
+            crate::nav::Req::DropToast(title) => {
+                let t = t.clone();
+                cx.defer(move |cx| drop(t.update(cx, |t, cx| t.dismiss_titled(&title, cx))));
             }
             crate::nav::Req::OpenThread(id) => crate::classic::shell::open_thread(cx, id),
             crate::nav::Req::Front => crate::classic::shell::bring_to_front(cx),

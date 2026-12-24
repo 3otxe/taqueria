@@ -325,3 +325,14 @@ pub fn save_ink_spec(s: ui::ink::theme::Spec) {
     v["ink_contrast"] = (s.contrast as f64).into();
     write(&v);
 }
+
+/// Quick send: this account's picked chats, as `ink::quick_send` wrote them.
+pub fn quick_send() -> Vec<serde_json::Value> {
+    read()["quick_send"][account()].as_array().cloned().unwrap_or_default()
+}
+
+pub fn set_quick_send(picks: Vec<serde_json::Value>) {
+    let mut v = read();
+    v["quick_send"][account()] = picks.into();
+    write(&v);
+}

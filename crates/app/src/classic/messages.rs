@@ -730,6 +730,7 @@ impl MessagesView {
                 v.my_note_audio = tray.iter().find(|(u, ..)| *u == 0).and_then(|(.., a)| a.clone());
                 v.tray = tray.into_iter().filter(|(u, ..)| *u != 0).collect();
                 v.inbox_next = next;
+                crate::ink::quick_send::refresh(&threads, cx);
                 let mut threads = threads;
                 pin_sort(&mut threads);
                 v.inbox.reset(threads.len());
