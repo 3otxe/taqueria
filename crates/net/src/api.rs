@@ -156,6 +156,10 @@ pub struct Post {
     pub repost_count: u64,
     /// `reshare_count` (sends to DMs/stories)
     pub share_count: u64,
+    /// The author hides the like count (`like_and_view_counts_disabled`); `like_count` is a made up 3 then.
+    pub likes_hidden: bool,
+    /// Same for the share count (`share_count_disabled`), which is left out then.
+    pub shares_hidden: bool,
     pub has_liked: bool,
     pub taken_at: i64,
     /// 1 image, 2 video, 8 carousel.
@@ -1601,6 +1605,8 @@ pub fn parse_post(m: &Value) -> Option<Post> {
         comment_count: m["comment_count"].as_u64().unwrap_or(0),
         repost_count: m["media_repost_count"].as_u64().unwrap_or(0),
         share_count: m["reshare_count"].as_u64().unwrap_or(0),
+        likes_hidden: m["like_and_view_counts_disabled"].as_bool().unwrap_or(false),
+        shares_hidden: m["share_count_disabled"].as_bool().unwrap_or(false),
         has_liked: m["has_liked"].as_bool().unwrap_or(false),
         taken_at: m["taken_at"].as_i64().unwrap_or(0),
         media_type: m["media_type"].as_u64().unwrap_or(1) as u8,
@@ -2283,6 +2289,14 @@ mod tests {
         let p = media_list(&v);
         assert_eq!(p.iter().map(|p| p.code.as_str()).collect::<Vec<_>>(), ["C", "D"]);
         assert!(media_list(&serde_json::json!({"users": [{"username": "a"}]})).is_empty());
+    }
+
+    #[test]
+    fn hidden_counts() {
+        let post = |likes: bool, shares: bool| parse_post(&json!({"id":"1_2","like_count":3,"like_and_view_counts_disabled":likes,"share_count_disabled":shares})).map(|p| (p.likes_hidden, p.shares_hidden));
+        assert_eq!(post(true, false), Some((true, false)));
+        assert_eq!(post(false, true), Some((false, true)));
+        assert_eq!(parse_post(&json!({"id":"1_2","like_count":3})).map(|p| (p.likes_hidden, p.shares_hidden)), Some((false, false)));
     }
 
     #[test]
