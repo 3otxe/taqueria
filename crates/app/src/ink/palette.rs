@@ -19,7 +19,7 @@ use ui::{
         IconButton, InkText, T, feel, glyph, ink, nest,
         overlay::surface,
         radius,
-        theme::{Accent, Base, Mode},
+        theme::{Accent, Base, Effect, Mode},
     },
     px,
 };
@@ -45,6 +45,7 @@ pub enum Run {
     Base(Base),
     Accent(Accent),
     Contrast(f32),
+    Effect(Effect),
     /// Your chat with this person if there is one, else their profile.
     Person(u64),
     PersonProfile(u64),
@@ -92,6 +93,7 @@ fn actions() -> Vec<Row> {
     v.extend(Base::ALL.map(|b| c(format!("Theme: {}", b.label()), "aperture", "", Run::Base(b))));
     v.extend(Accent::ALL.map(|a| c(format!("Accent: {}", a.label()), "circle-check", "", Run::Accent(a))));
     v.extend([("soft", 0.15), ("normal", 0.5), ("high", 1.0)].map(|(l, k)| c(format!("Contrast: {l}"), "info", "", Run::Contrast(k))));
+    v.extend(super::effect::offered().map(|e| c(format!("Window effect: {}", e.label()), "aperture", "", Run::Effect(e))));
     v
 }
 
