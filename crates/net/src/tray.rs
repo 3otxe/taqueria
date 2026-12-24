@@ -16,7 +16,7 @@ use windows::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW,
                 GetWindowThreadProcessId, HWND_MESSAGE, IDI_APPLICATION, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, RegisterClassW, SW_HIDE,
                 SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_LBUTTONUP,
-                WM_RBUTTONUP, WNDCLASSW, GetWindowTextW, IsIconic, AllowSetForegroundWindow, FindWindowExW, PostMessageW,
+                WM_RBUTTONUP, WNDCLASSW, GetWindowTextW, InternalGetWindowText, IsIconic, AllowSetForegroundWindow, FindWindowExW, PostMessageW,
             },
         },
     },
@@ -119,7 +119,9 @@ pub(crate) fn main_window() -> Option<HWND> {
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         if pid == f.pid {
             let mut buf = [0u16; 16];
-            let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+            // Not `GetWindowTextW`: that asks the window and waits for its answer, and the hidden ones
+            // of Windows' video player can take seconds, or never answer.
+            let n = unsafe { InternalGetWindowText(hwnd, &mut buf) } as usize;
             if String::from_utf16_lossy(&buf[..n]) == crate::APP_NAME {
                 f.found = Some(hwnd);
                 return false.into();
