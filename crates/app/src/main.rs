@@ -71,11 +71,14 @@ impl Root {
             Interface::Classic => {
                 ui::ink::theme::set_hosting(false);
                 set_appearance(*cx.global::<ui::Appearance>(), cx);
+                // Classic's surfaces are all solid.
+                ink::effect::apply(ui::ink::theme::Effect::Solid, window, cx);
                 Ui::Classic(cx.new(|cx| classic::shell::AppView::new(window, cx)))
             }
             Interface::New => {
                 ui::ink::theme::set_hosting(true);
                 set_appearance(*cx.global::<ui::Appearance>(), cx);
+                ink::effect::apply(ui::ink::theme::spec().effect, window, cx);
                 Ui::New(cx.new(|cx| ink::Shell::new(ask, window, cx)))
             }
         }
@@ -129,6 +132,12 @@ pub fn switch_interface(i: Interface, cx: &mut App) {
             })
         });
     });
+}
+
+/// The window effect or the mode changed: put the new interface's effect behind the window again.
+pub fn reapply_effect(cx: &mut App) {
+    let Some(window) = cx.try_global::<RootHandle>().map(|r| r.1) else { return };
+    cx.defer(move |cx| drop(window.update(cx, |_, window, cx| ink::effect::apply(ui::ink::theme::spec().effect, window, cx))));
 }
 
 /// Lumen icons/fonts/emoji first, then gpui-kit's component icons.

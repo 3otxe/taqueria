@@ -303,7 +303,7 @@ pub fn switch_to(id: &str) -> std::io::Result<()> {
 
 /// The new interface's theme (mode, base, accent, contrast); default Graphite + Orange, dark.
 pub fn ink_spec() -> ui::ink::theme::Spec {
-    use ui::ink::theme::{Accent, Base, Mode, Spec};
+    use ui::ink::theme::{Accent, Base, Effect, Mode, SeeThrough, Spec};
     let v = read();
     let d = Spec::default();
     Spec {
@@ -314,6 +314,9 @@ pub fn ink_spec() -> ui::ink::theme::Spec {
         base: Base::ALL.into_iter().find(|b| Some(b.key()) == v["ink_base"].as_str()).unwrap_or(d.base),
         accent: Accent::ALL.into_iter().find(|a| Some(a.key()) == v["ink_accent"].as_str()).unwrap_or(d.accent),
         contrast: v["ink_contrast"].as_f64().map_or(d.contrast, |c| c as f32),
+        // Settings can come from a newer Windows: an effect this one lacks is Solid.
+        effect: crate::ink::effect::offered().find(|e| Some(e.key()) == v["ink_effect"].as_str()).unwrap_or(Effect::Solid),
+        see_through: SeeThrough::ALL.into_iter().find(|s| Some(s.key()) == v["ink_see_through"].as_str()).unwrap_or(d.see_through),
     }
 }
 
@@ -323,5 +326,7 @@ pub fn save_ink_spec(s: ui::ink::theme::Spec) {
     v["ink_base"] = s.base.key().into();
     v["ink_accent"] = s.accent.key().into();
     v["ink_contrast"] = (s.contrast as f64).into();
+    v["ink_effect"] = s.effect.key().into();
+    v["ink_see_through"] = s.see_through.key().into();
     write(&v);
 }

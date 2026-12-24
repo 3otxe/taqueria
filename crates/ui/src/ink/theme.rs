@@ -111,6 +111,95 @@ impl Accent {
     }
 }
 
+/// What Windows draws behind the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Solid,
+    Mica,
+    MicaAlt,
+    Acrylic,
+    Glass,
+    Frosted,
+}
+
+impl Effect {
+    pub const ALL: [Effect; 6] = [Effect::Solid, Effect::Mica, Effect::MicaAlt, Effect::Acrylic, Effect::Glass, Effect::Frosted];
+    pub fn label(self) -> &'static str {
+        match self {
+            Effect::Solid => "Solid",
+            Effect::Mica => "Mica",
+            Effect::MicaAlt => "Mica Alt",
+            Effect::Acrylic => "Acrylic",
+            Effect::Glass => "Glass",
+            Effect::Frosted => "Frosted",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Effect::Solid => "solid",
+            Effect::Mica => "mica",
+            Effect::MicaAlt => "mica_alt",
+            Effect::Acrylic => "acrylic",
+            Effect::Glass => "glass",
+            Effect::Frosted => "frosted",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            Effect::Solid => "A plain background.",
+            Effect::Mica => "Tinted by your wallpaper while the window is focused.",
+            Effect::MicaAlt => "A stronger wallpaper tint while the window is focused.",
+            Effect::Acrylic => "Blurs what's behind while the window is focused.",
+            Effect::Glass => "Blurs what's behind, lightly tinted.",
+            Effect::Frosted => "Blurs what's behind, strongly tinted.",
+        }
+    }
+    /// How much of the window's own colour lies over the effect. Windows tints its materials itself.
+    fn tint(self, dark: bool) -> f32 {
+        match self {
+            Effect::Solid => 1.,
+            Effect::Mica | Effect::MicaAlt | Effect::Acrylic => 0.,
+            Effect::Glass => if dark { 0.31 } else { 0.40 },
+            Effect::Frosted => if dark { 0.69 } else { 0.75 },
+        }
+    }
+}
+
+/// Which parts of the window let the effect show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeeThrough {
+    Everything,
+    /// The title bar, rail, chat list and side columns; pages and the open chat stay solid.
+    Shell,
+    /// Only the title bar and rail.
+    Frame,
+}
+
+impl SeeThrough {
+    pub const ALL: [SeeThrough; 3] = [SeeThrough::Everything, SeeThrough::Shell, SeeThrough::Frame];
+    pub fn label(self) -> &'static str {
+        match self {
+            SeeThrough::Everything => "Everything",
+            SeeThrough::Shell => "Outer shell",
+            SeeThrough::Frame => "Frame only",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            SeeThrough::Everything => "everything",
+            SeeThrough::Shell => "shell",
+            SeeThrough::Frame => "frame",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            SeeThrough::Everything => "The whole window. Menus and dialogs stay solid.",
+            SeeThrough::Shell => "The title bar, rail, chat list and side columns.",
+            SeeThrough::Frame => "Just the title bar and rail.",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spec {
     pub mode: Mode,
@@ -118,11 +207,13 @@ pub struct Spec {
     pub accent: Accent,
     /// 0 = soft, 1 = high contrast (text tiers, hairlines, washes all firm up).
     pub contrast: f32,
+    pub effect: Effect,
+    pub see_through: SeeThrough,
 }
 
 impl Default for Spec {
     fn default() -> Self {
-        Self { mode: Mode::Dark, base: Base::Graphite, accent: Accent::Orange, contrast: 0.5 }
+        Self { mode: Mode::Dark, base: Base::Graphite, accent: Accent::Orange, contrast: 0.5, effect: Effect::Solid, see_through: SeeThrough::Shell }
     }
 }
 
@@ -149,6 +240,13 @@ ink_struct! {
     window,
     /// Main column card, one step nearer.
     page,
+    /// What's painted for them, see-through where the window effect shows (`window` and `page`
+    /// stay opaque: rings, fades and contrast are worked out from those). Behind everything:
+    backdrop,
+    /// The chat list; side columns (notifications, chat details).
+    list, side,
+    /// Page and chat cards; the message bar on one.
+    card, bar,
     /// Raised block / incoming bubble, chips / strongest fill.
     wash1, wash2, wash3,
     hover, ripple, selected,
@@ -248,10 +346,19 @@ impl Ink {
         } else {
             (text, oklch(0.32, bc, bh, 1.), oklch(0.12, bc, bh, 1.), white(1.))
         };
+        // See-through surfaces are the same colours thinned out, so every base keeps its lean.
+        let shows = |from: SeeThrough| s.effect != Effect::Solid && (s.see_through == SeeThrough::Everything || s.see_through == from);
+        let (side_a, card_a) = if dark { (0.44, 0.22) } else { (0.55, 0.35) };
+        let (shell, all) = (shows(SeeThrough::Shell), shows(SeeThrough::Everything));
         Ink {
             mode: s.mode,
             window,
             page,
+            backdrop: window.opacity(s.effect.tint(dark)),
+            list: if shell { page.opacity(side_a) } else { window },
+            side: if shell { page.opacity(side_a) } else { page },
+            card: if all { page.opacity(card_a) } else { page },
+            bar: if all { page.opacity(side_a) } else { window },
             wash1: wash(0.03 * lift),
             wash2: wash(0.058 * lift),
             wash3: wash(0.09 * lift),
@@ -342,12 +449,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn effects_show_only_where_asked() {
+        // (backdrop, list, side, card) are see-through.
+        let clear = |effect, see_through| {
+            let i = Ink::build(Spec { effect, see_through, ..Default::default() });
+            assert!(i.window.a == 1. && i.page.a == 1. && i.overlay.a == 1.);
+            [i.backdrop, i.list, i.side, i.card].map(|c| c.a < 1.)
+        };
+        for e in Effect::ALL.into_iter().filter(|e| *e != Effect::Solid) {
+            assert_eq!(clear(e, SeeThrough::Everything), [true; 4]);
+            assert_eq!(clear(e, SeeThrough::Shell), [true, true, true, false]);
+            assert_eq!(clear(e, SeeThrough::Frame), [true, false, false, false]);
+        }
+        for s in SeeThrough::ALL {
+            assert_eq!(clear(Effect::Solid, s), [false; 4]);
+        }
+    }
+
+    #[test]
     fn every_preset_reads() {
         for mode in [Mode::Dark, Mode::Light] {
             for base in Base::ALL {
                 for accent in Accent::ALL {
                     for k in [0., 0.5, 1.] {
-                        let i = Ink::build(Spec { mode, base, accent, contrast: k });
+                        let i = Ink::build(Spec { mode, base, accent, contrast: k, ..Default::default() });
                         let over = |c: Hsla, bg: Hsla| mix(bg, Hsla { a: 1., ..c }, c.a);
                         for bg in [i.window, i.page] {
                             assert!(contrast(i.text, bg) >= 12., "{mode:?} {base:?}");
