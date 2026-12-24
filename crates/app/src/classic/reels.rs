@@ -2,7 +2,7 @@
 //! (wheel, ↑ ↓, J K, or the arrows). Space or a click pauses, M mutes. Beside it: like, comments
 //! (a side panel, like Instagram web), repost, share, save and a volume slider.
 
-use std::{cell::Cell, collections::HashSet, rc::Rc, time::Instant};
+use std::{cell::Cell, collections::HashSet, rc::Rc, time::{Duration, Instant}};
 
 use gpui_kit::{
     AppContext as _, Bounds, Context, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -41,8 +41,11 @@ pub struct ReelsView {
     error: Option<String>,
     /// The reel whose video was started (so it starts once per reel).
     started: Option<u64>,
-    wheel: f32,
-    last_step: Instant,
+    /// The way you're going: the reel after this one that way is loaded ahead.
+    dir: i32,
+    /// The reel that had the one after it loaded (once per reel).
+    ahead: Option<u64>,
+    wheel: Wheel,
     focus: FocusHandle,
     comments: Option<CommentsPanel>,
     sheet: Option<Entity<Sheet>>,
@@ -53,6 +56,48 @@ pub struct ReelsView {
 }
 
 const GAP: f32 = 24.;
+/// Ask for more reels with this many left: a page takes Instagram about 3 s, and the first has only a few.
+const MORE_AT: usize = 8;
+
+/// Turns the wheel into steps: one reel per flick, right when it starts.
+struct Wheel {
+    /// Scrolled since the last step (px).
+    sum: f32,
+    last: Instant,
+    /// When this flick moved on.
+    stepped: Option<Instant>,
+}
+
+impl Wheel {
+    /// Enough to mean it (px): less than one notch of a mouse wheel.
+    const ENOUGH: f32 = 60.;
+    /// The wheel resting this long ends a flick. Notches of one flick, and a touchpad gliding out, come closer together.
+    const REST: Duration = Duration::from_millis(150);
+    /// A flick that just goes on moves on again after this.
+    const AGAIN: Duration = Duration::from_millis(450);
+
+    fn new(now: Instant) -> Self {
+        Self { sum: 0., last: now, stepped: None }
+    }
+
+    /// 1 for the next reel, -1 for the one before, 0 to stay.
+    fn turn(&mut self, dy: f32, now: Instant) -> i32 {
+        let rested = now.duration_since(std::mem::replace(&mut self.last, now)) > Self::REST;
+        // Small notches add up; what's left of a flick that moved on, or the other way, doesn't count.
+        if self.sum * dy < 0. || rested && self.stepped.take().is_some() {
+            self.sum = 0.;
+        }
+        if self.stepped.is_some_and(|t| now.duration_since(t) < Self::AGAIN) {
+            return 0;
+        }
+        self.sum += dy;
+        if self.sum.abs() < Self::ENOUGH {
+            return 0;
+        }
+        self.stepped = Some(now);
+        -std::mem::take(&mut self.sum).signum() as i32
+    }
+}
 
 impl ReelsView {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -64,8 +109,9 @@ impl ReelsView {
             tried: false,
             error: None,
             started: None,
-            wheel: 0.,
-            last_step: Instant::now(),
+            dir: 1,
+            ahead: None,
+            wheel: Wheel::new(Instant::now()),
             focus: cx.focus_handle(),
             comments: None,
             sheet: None,
@@ -91,11 +137,21 @@ impl ReelsView {
                 v.error = err.filter(|_| posts.is_empty());
                 // Reels without a video can't play here.
                 let seen: HashSet<u64> = v.posts.iter().map(|p| p.id).collect();
+                let before = v.posts.len();
                 v.posts.extend(posts.into_iter().filter(|p| p.video.is_some() && !seen.contains(&p.id)));
+                if v.posts.len() > before {
+                    v.more_if_few(cx);
+                }
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    fn more_if_few(&mut self, cx: &mut Context<Self>) {
+        if self.index + MORE_AT >= self.posts.len() {
+            self.load(true, cx);
+        }
     }
 
     fn key(p: &Post) -> String {
@@ -107,18 +163,16 @@ impl ReelsView {
         if next == self.index {
             return;
         }
-        crate::classic::media::stop(cx);
+        crate::classic::media::stop_for_next(cx);
         self.index = next;
+        self.dir = dir;
         self.rail.animate_to(next as f32);
         self.started = None;
-        self.last_step = Instant::now();
         // The panel follows the reel on screen.
         if self.comments.is_some() {
             self.comments = None;
         }
-        if self.index + 3 >= self.posts.len() {
-            self.load(true, cx);
-        }
+        self.more_if_few(cx);
         cx.notify();
     }
 
@@ -156,12 +210,10 @@ impl ReelsView {
     }
 
     fn on_wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let dy = e.delta.pixel_delta(window.line_height()).y.as_f32();
-        self.wheel += dy;
-        // One reel per flick: wait for the gesture to settle between steps.
-        if self.last_step.elapsed().as_millis() > 450 && self.wheel.abs() > 60. {
-            self.step(if self.wheel < 0. { 1 } else { -1 }, cx);
-            self.wheel = 0.;
+        let dy = crate::classic::smooth_scroll::turned(e, window);
+        let dir = if dy == 0. { 0 } else { self.wheel.turn(dy, Instant::now()) };
+        if dir != 0 {
+            self.step(dir, cx);
         }
     }
 
@@ -419,7 +471,8 @@ impl Render for ReelsView {
             && let Some(url) = p.video.clone()
         {
             self.started = Some(p.id);
-            crate::classic::media::toggle_video(cx, &key, &url, w, h, true);
+            self.ahead = None;
+            crate::classic::media::play_reel(cx, &key, &url, w, h);
         }
         let moving = self.rail.tick();
         let playing = crate::classic::media::is_playing(cx, &key);
@@ -429,6 +482,25 @@ impl Render for ReelsView {
         let volume = if muted { 0. } else { crate::classic::media::volume(cx) };
         let (pos, dur) = crate::classic::media::progress(cx, &key).unwrap_or((0, 0));
         let frame = crate::classic::media::frame(window, cx, &key);
+        if !moving {
+            crate::classic::media::drop_last(cx);
+        }
+        // This one plays: get the one after it ready, so moving on doesn't wait for Instagram. Not
+        // while it slides in: Windows setting up another video can hold up a few frames.
+        if !moving
+            && frame.is_some()
+            && self.ahead != Some(p.id)
+            && let Some(q) = self.index.checked_add_signed(self.dir as isize).and_then(|i| self.posts.get(i))
+        {
+            self.ahead = Some(p.id);
+            if let Some(url) = &q.video {
+                crate::classic::media::preload(cx, &Self::key(q), url, w, h);
+            }
+            // And the cover of the one after that, for flicking past.
+            if let Some(q) = self.index.checked_add_signed(2 * self.dir as isize).and_then(|i| self.posts.get(i)) {
+                crate::classic::widgets::load_photo(q.image_seed, w, h, window, cx);
+            }
+        }
         let white = gpui_kit::white();
         let rail = self.rail.value();
 
@@ -457,7 +529,7 @@ impl Render for ReelsView {
                     let post = q.clone();
                     move |e, _, cx| crate::classic::ctxmenu::post_menu(cx, e.position, &post)
                 });
-            card = match frame.clone().filter(|_| current) {
+            card = match frame.clone().filter(|_| current).or_else(|| crate::classic::media::still(cx, &Self::key(&q))) {
                 Some(img) => card.child(gpui_kit::img(gpui_kit::ImageSource::Render(img)).size_full().object_fit(gpui_kit::ObjectFit::Cover)),
                 None => card.child(photo(ElementId::NamedInteger("reel-still".into(), q.id), q.image_seed, w, h)),
             };
@@ -697,4 +769,48 @@ fn comment_skeleton(cx: &gpui_kit::App) -> gpui_kit::Div {
         .gap_3()
         .child(ui::skeleton(cx).size(px(32.)).rounded(radius::FULL))
         .child(div().flex().flex_col().gap(px(6.)).pt(px(4.)).child(ui::skeleton(cx).w(px(120.)).h(px(10.))).child(ui::skeleton(cx).w(px(190.)).h(px(10.))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Wheel;
+    use std::time::{Duration, Instant};
+
+    /// Every step out of wheel events given as (ms, px).
+    fn steps(events: impl IntoIterator<Item = (u64, f32)>) -> Vec<(u64, i32)> {
+        let t = Instant::now();
+        let mut w = Wheel::new(t);
+        events.into_iter().map(|(ms, dy)| (ms, w.turn(dy, t + Duration::from_millis(ms)))).filter(|(_, d)| *d != 0).collect()
+    }
+
+    #[test]
+    fn each_notch_moves_on_at_once() {
+        assert_eq!(steps([(0, -78.), (200, -78.), (400, -78.), (600, 78.)]), [(0, 1), (200, 1), (400, 1), (600, -1)]);
+    }
+
+    #[test]
+    fn a_flick_of_notches_is_one_reel() {
+        assert_eq!(steps([(0, -78.), (40, -78.), (80, -78.), (130, -78.)]), [(0, 1)]);
+        // Holding on goes further.
+        assert_eq!(steps((0..12).map(|i| (i * 100, -78.))), [(0, 1), (500, 1), (1000, 1)]);
+    }
+
+    #[test]
+    fn a_touchpad_gliding_out_is_one_reel() {
+        // A second of ever smaller moves.
+        assert_eq!(steps((0..80).map(|i| (i * 12, -24. * 0.93f32.powi(i as i32)))), [(24, 1)]);
+        // A finger brushing it isn't a flick.
+        assert_eq!(steps([(0, -10.), (12, -15.), (24, -8.)]), []);
+    }
+
+    #[test]
+    fn slow_small_notches_add_up() {
+        // Windows set to scroll one line per notch.
+        assert_eq!(steps([(0, -26.), (300, -26.), (600, -26.), (900, -26.), (1200, -26.), (1500, -26.)]), [(600, 1), (1500, 1)]);
+    }
+
+    #[test]
+    fn turning_around_counts_from_zero() {
+        assert_eq!(steps([(0, -50.), (20, 40.), (40, 40.)]), [(40, -1)]);
+    }
 }

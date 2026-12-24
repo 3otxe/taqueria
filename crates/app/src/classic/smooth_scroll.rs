@@ -7,7 +7,7 @@
 //! or Esc; holding scrolls until you let go.
 
 use std::cell::{Cell, RefCell};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
     AnyElement, App, DispatchPhase, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, PlatformInput, Point, ScrollDelta,
@@ -16,14 +16,19 @@ use gpui_kit::{
 
 /// Time constant of the glide: ~95% of a notch lands within 3× this.
 const TAU: f32 = 0.045;
+/// A next step this late isn't coming: gpui can drop what was to run on the next frame.
+const LOST: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
 struct Glide {
     /// Pixels still to scroll.
     left: Point<f32>,
+    /// How far the wheel itself turned since [`turned`] was asked.
+    turned: f32,
     at: Point<Pixels>,
     last: Option<Instant>,
-    running: bool,
+    /// When the next step was asked for, while gliding.
+    asked: Option<Instant>,
 }
 
 /// Autoscroll: no speed within this many px of the anchor, then px/s per px further, capped.
@@ -103,14 +108,22 @@ pub fn hook() -> impl IntoElement {
                     if g.left.y * d.y.as_f32() < 0. || g.left.x * d.x.as_f32() < 0. {
                         g.left = point(0., 0.);
                     }
+                    let start = g.asked.is_none_or(|t| t.elapsed() > LOST);
+                    if start || g.turned * d.y.as_f32() < 0. {
+                        g.turned = 0.;
+                    }
                     g.left.x += d.x.as_f32();
                     g.left.y += d.y.as_f32();
+                    g.turned += d.y.as_f32();
                     g.at = e.position;
-                    !std::mem::replace(&mut g.running, true)
+                    if start {
+                        // No timestamp: the first step assumes a 60 Hz frame so the notch moves on the very next frame.
+                        g.last = None;
+                        g.asked = Some(Instant::now());
+                    }
+                    start
                 });
                 if start {
-                    // No timestamp: the first step assumes a 60 Hz frame so the notch moves on the very next frame.
-                    GLIDE.with_borrow_mut(|g| g.last = None);
                     window.on_next_frame(step);
                 }
             });
@@ -118,6 +131,16 @@ pub fn hook() -> impl IntoElement {
     )
     .absolute()
     .size_0()
+}
+
+/// How far (px, up is positive) the wheel turned with this event, for views that move a page at a
+/// time: a whole notch the moment it comes, then 0 while it glides out.
+pub fn turned(e: &ScrollEvent, window: &Window) -> f32 {
+    if REPLAYING.get() && AUTO.get().is_none() {
+        GLIDE.with_borrow_mut(|g| std::mem::take(&mut g.turned))
+    } else {
+        e.delta.pixel_delta(window.line_height()).y.as_f32()
+    }
 }
 
 /// End autoscroll (Esc, a click, the window losing focus). `false` if it wasn't on.
@@ -196,7 +219,7 @@ fn step(window: &mut Window, cx: &mut App) {
         g.left.x -= d.x;
         g.left.y -= d.y;
         let more = g.left.x.abs() >= 0.01 || g.left.y.abs() >= 0.01;
-        g.running = more;
+        g.asked = more.then_some(now);
         (d, g.at, more)
     });
     if delta.x != 0. || delta.y != 0. {
