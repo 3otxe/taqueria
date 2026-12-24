@@ -197,6 +197,16 @@ impl DataSource for DemoSource {
             .collect()
     }
 
+    /// Stills: nothing plays here (`media::toggle_video`).
+    fn reels(&self, more: bool) -> Vec<Post> {
+        self.feed().into_iter().filter(|_| !more).map(|p| Post { id: 500 + p.id, aspect: Aspect::Portrait, video: Some(String::new()), ..p }).collect()
+    }
+
+    fn share_to(&self, post: &Post, chat: &str) -> Result<(), String> {
+        eprintln!("[demo] post {} to chat {chat}", post.id);
+        Ok(())
+    }
+
     fn stories(&self) -> Vec<Story> {
         (0..10u64).map(|i| Story { user: 1 + i * 2 % 23, seen: i > 6, segments: vec![1200 + i * 3, 1201 + i * 3], videos: Vec::new(), liked: Vec::new(), close: i == 1 }).collect()
     }

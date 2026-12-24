@@ -1143,6 +1143,14 @@ impl DataSource for InstagramDataSource {
         }
     }
 
+    fn chat_id(&self, thread: &Thread) -> Option<String> {
+        self.thread(thread.id).ok().map(|t| t.fbid)
+    }
+
+    fn share_to(&self, post: &Post, chat: &str) -> Result<(), String> {
+        self.client.share_media(&self.media_pk(post)?, Some(chat), "")
+    }
+
     fn post_link(&self, post: &Post) -> Option<String> {
         self.reg.lock().unwrap().codes.get(&post.id).map(|c| format!("https://www.instagram.com/p/{c}/"))
     }

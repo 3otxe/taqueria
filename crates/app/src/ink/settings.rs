@@ -171,6 +171,16 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                         cx.refresh_windows();
                     }, window, cx),
                 )]),
+                group("Reels"),
+                card(vec![{
+                    let me = cx.entity().downgrade();
+                    let faces = super::quick_send::picked_faces(window, cx);
+                    row(
+                        "Quick send",
+                        super::quick_send::summary(cx),
+                        div().flex().items_center().gap(px(6.)).children(faces).child(div().w(px(6.))).child(Button::new("set-quick", "Choose…").on_click(move |_, _, cx| drop(me.update(cx, |a, cx| a.pick_quick(cx))))),
+                    )
+                }]),
                 group("Storage"),
                 card(vec![row(
                     "Cache location",

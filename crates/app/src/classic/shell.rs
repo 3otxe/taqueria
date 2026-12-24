@@ -400,6 +400,8 @@ pub struct AppView {
     media_view: Option<Entity<crate::classic::media_view::MediaViewer>>,
     edit_profile: Option<Entity<crate::classic::edit_profile::EditProfile>>,
     archive: Option<Entity<crate::classic::archive::Archive>>,
+    /// Settings: picking quick send's chats.
+    quick_pick: Option<Entity<crate::classic::widgets::Sheet>>,
     /// "Switch accounts" dialog.
     accounts_open: bool,
     /// Mouse back / forward stacks; `navigating` while a history move replays a place.
@@ -496,6 +498,8 @@ impl AppView {
                     let _ = app.update(cx, |a, cx| a.toasts.update(cx, |t, cx| t.push_with(title, body, kind, action, cx)));
                 });
             }
+            // Only the new interface takes toasts back.
+            crate::nav::Req::DropToast(_) => {}
             crate::nav::Req::OpenThread(id) => open_thread(cx, id),
             crate::nav::Req::Front => bring_to_front(cx),
             crate::nav::Req::ReloadProfile => crate::classic::profile::reload(cx),
@@ -511,6 +515,7 @@ impl AppView {
             media_view: None,
             edit_profile: None,
             archive: None,
+            quick_pick: None,
             accounts_open: false,
             onboard: crate::classic::settings::onboard_step(),
             back: Vec::new(),
@@ -1160,6 +1165,7 @@ impl AppView {
             || self.story.is_some()
             || self.edit_profile.as_ref().is_some_and(|e| !e.read(cx).is_closed())
             || self.archive.as_ref().is_some_and(|e| !e.read(cx).is_closed())
+            || self.quick_pick.as_ref().is_some_and(|e| !e.read(cx).is_closed())
             || self.accounts_open
             || self.more_open
             || self.panel.is_some()
@@ -1298,6 +1304,8 @@ impl AppView {
             Some("edit")
         } else if self.archive.is_some() {
             Some("archive")
+        } else if self.quick_pick.is_some() {
+            Some("quick")
         } else if self.accounts_open {
             Some("accounts")
         } else if self.more_open {
@@ -1339,7 +1347,7 @@ impl AppView {
     /// A navigation key: the open post dialog takes it, else the feed / profile grid under it;
     /// anything unhandled (or any overlay open) falls through to the normal key handling.
     fn nav(&mut self, k: NavKey, cx: &mut Context<Self>) {
-        let free = self.onboard.is_none() && !self.shortcuts && self.palette.is_none() && self.media_view.is_none() && self.story.is_none() && self.edit_profile.is_none() && self.archive.is_none() && !self.accounts_open && !self.more_open && self.panel.is_none() && !self.ctx_menu.read(cx).is_open();
+        let free = self.onboard.is_none() && !self.shortcuts && self.palette.is_none() && self.media_view.is_none() && self.story.is_none() && self.edit_profile.is_none() && self.archive.is_none() && self.quick_pick.is_none() && !self.accounts_open && !self.more_open && self.panel.is_none() && !self.ctx_menu.read(cx).is_open();
         let done = free
             && match self.post_view.clone().filter(|p| !p.read(cx).is_closed()) {
                 Some(pv) => pv.update(cx, |p, cx| p.nav(k, cx)),
@@ -1370,6 +1378,8 @@ impl AppView {
         } else if let Some(e) = self.edit_profile.as_ref().filter(|e| !e.read(cx).is_closed()) {
             e.update(cx, |e, cx| e.close(cx));
         } else if let Some(e) = self.archive.as_ref().filter(|e| !e.read(cx).is_closed()) {
+            e.update(cx, |e, cx| e.close(cx));
+        } else if let Some(e) = self.quick_pick.as_ref().filter(|e| !e.read(cx).is_closed()) {
             e.update(cx, |e, cx| e.close(cx));
         } else if self.accounts_open {
             self.accounts_open = false;
@@ -2022,6 +2032,11 @@ impl AppView {
         }
     }
 
+    pub(crate) fn pick_quick(&mut self, cx: &mut Context<Self>) {
+        self.quick_pick = Some(cx.new(|cx| crate::classic::widgets::Sheet::new(crate::classic::widgets::SheetKind::QuickSend, cx)));
+        cx.notify();
+    }
+
     fn settings(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use gpui_kit::StatefulInteractiveElement as _;
         let t = theme(cx).clone();
@@ -2310,6 +2325,9 @@ impl Render for AppView {
         if self.archive.as_ref().is_some_and(|m| m.read(cx).is_closed()) {
             self.archive = None;
         }
+        if self.quick_pick.as_ref().is_some_and(|m| m.read(cx).is_closed()) {
+            self.quick_pick = None;
+        }
         if self.media_view.as_ref().is_some_and(|m| m.read(cx).is_closed()) {
             self.media_view = None;
             window.focus(&self.focus, cx);
@@ -2470,6 +2488,7 @@ impl Render for AppView {
             .child(full_window(div().absolute().inset_0().child(self.toasts.clone()), window))
             // Each modal is a focus trap: Tab cycles inside it instead of reaching the page behind.
             .when_some(self.archive.clone(), |d, m| d.child(trapped("archive", m, window, cx)))
+            .when_some(self.quick_pick.clone(), |d, m| d.child(trapped("quick", m, window, cx)))
             .when_some(self.story.clone(), |d, s| d.child(trapped("story", s, window, cx)))
             .when_some(self.post_view.clone(), |d, p| d.child(trapped("post", p, window, cx)))
             .when_some(self.media_view.clone(), |d, m| d.child(trapped("media", m, window, cx)))

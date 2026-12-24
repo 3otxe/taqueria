@@ -50,13 +50,16 @@ pub struct ReelsView {
     vol_bar: Rc<Cell<Option<Bounds<Pixels>>>>,
     vol_drag: bool,
     _load: Option<Task<()>>,
+    _quick: gpui_kit::Subscription,
 }
 
 const GAP: f32 = 24.;
 
 impl ReelsView {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        crate::ink::quick_send::init(cx);
         Self {
+            _quick: crate::ink::quick_send::observe(cx),
             posts: Vec::new(),
             index: 0,
             rail: Animated::new(0., Spring::SMOOTH),
@@ -509,6 +512,13 @@ impl Render for ReelsView {
         let count = |n: u32| div().type_style(Type::Caption).text_color(t.text).child(mock::compact_count(n));
         let (pl, pr, ps, psv) = (p.clone(), p.clone(), p.clone(), p.clone());
         let vol_bar = self.vol_bar.clone();
+        // Classic gets no new features.
+        let quick = ui::ink::theme::hosting() && crate::ink::quick_send::has_picks(cx);
+        let share = IconButton::new("reel-share", "send").side(28.).color(t.text).on_click(cx.listener(move |this, _, _, cx| {
+            this.sheet = Some(cx.new(|cx| Sheet::new(SheetKind::Share(ps.clone()), cx)));
+            cx.notify();
+        }));
+        let share = if quick { crate::ink::quick_send::share(share.label("Share"), &p, window, cx) } else { share.tooltip("Share").into_any_element() };
         let actions = div()
             .flex()
             .flex_col()
@@ -517,10 +527,7 @@ impl Render for ReelsView {
             .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-like", if liked { "heart-fill" } else { "heart" }).side(28.).color(if liked { t.heart } else { t.text }).tooltip(if liked { "Unlike" } else { "Like" }).on_click(move |_, _, cx| crate::classic::data::set_liked(cx, &pl, !liked))).child(count(likes)))
             .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-comments", "message-circle").side(28.).color(t.text).tooltip("Comment").on_click(cx.listener(|this, _, window, cx| this.open_comments(window, cx)))).child(count(p.comments)))
             .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-repost", "repeat-2").side(28.).color(if reposted { t.accent } else { t.text }).tooltip("Repost").on_click(move |_, _, cx| crate::classic::data::set_reposted(cx, &pr, !reposted))).child(count(p.reposts + reposted as u32)))
-            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-share", "send").side(28.).color(t.text).tooltip("Share").on_click(cx.listener(move |this, _, _, cx| {
-                this.sheet = Some(cx.new(|cx| Sheet::new(SheetKind::Share(ps.clone()), cx)));
-                cx.notify();
-            }))).child(count(p.shares)))
+            .child(div().flex().flex_col().items_center().gap_1().child(share).child(count(p.shares)))
             .child(IconButton::new("reel-save", if saved { "bookmark-fill" } else { "bookmark" }).side(28.).color(t.text).tooltip(if saved { "Remove from saved" } else { "Save" }).on_click(move |_, _, cx| crate::classic::widgets::toggle_saved(cx, &psv)))
             // Volume: the speaker mutes; the bar beneath sets the level (drag or click).
             .child(
