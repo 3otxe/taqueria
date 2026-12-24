@@ -254,6 +254,10 @@ pub fn apply_appearance(cx: &mut App) {
     let mut a = *cx.global::<ui::Appearance>();
     a.system_dark = net::accent::system_dark();
     a.windows_accent = net::accent::windows_accent().unwrap_or(a.windows_accent);
+    // The new interface's Windows accent crossfades to the new colour.
+    if ui::ink::theme::set_windows_accent(a.windows_accent) && ui::ink::theme::spec().accent == ui::ink::theme::Accent::Windows {
+        ui::ink::theme::set_spec(ui::ink::theme::spec(), true);
+    }
     set_appearance(a, cx);
 }
 
@@ -336,6 +340,7 @@ fn main() {
 
         classic::bind_keys(cx);
         ink::bind_keys(cx);
+        ui::ink::theme::set_windows_accent(cx.global::<ui::Appearance>().windows_accent);
         ui::ink::theme::set_spec(settings::ink_spec(), false);
 
         // Where you left it, if that spot is still on a connected screen; else centered.
