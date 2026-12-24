@@ -183,6 +183,13 @@ pub fn main_window_visible() -> bool {
     main_window().is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() })
 }
 
+/// Visible and not minimized. Cheap enough to ask on a timer: the window is looked up once.
+pub fn main_window_on_screen() -> bool {
+    static MAIN: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+    let h = MAIN.get().copied().or_else(|| main_window().map(|h| *MAIN.get_or_init(|| h.0 as isize)));
+    h.map(|h| HWND(h as *mut _)).is_some_and(|h| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() })
+}
+
 /// Paint the window frame's own edges (border, resize area) dark or light to match the app's theme,
 /// not the system's, so a dark app never sits in a white frame.
 pub fn set_dark_frame(dark: bool) {

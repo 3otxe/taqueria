@@ -15,7 +15,7 @@ use mock::{Aspect, Message, MessageBody, Post, Story, Thread, User};
 use net::api::{self, Client};
 
 use crate::{
-    data::{ActivityItem, CollectionKey, CommentData, DataSource, GifItem, HighlightData, ProfileData, ProfileForm, SavedCollection, SearchHits, Suggestion},
+    data::{ActivityItem, CollectionKey, CommentData, DataSource, GifItem, HighlightData, ProfileData, ProfileForm, ReelEvent, SavedCollection, SearchHits, Suggestion},
     images::{image_seed, url_seed},
 };
 
@@ -52,6 +52,10 @@ struct Registry {
     /// Lumen message id → shared post's media id (forwarding shares).
     shares: HashMap<u64, String>,
     reels_cursor: Option<String>,
+    /// Lumen post id → what Instagram's loggers take about that reel; the newest [`REEL_LOGS`].
+    reel_logs: std::collections::VecDeque<(u64, api::ReelLog)>,
+    /// Reels shown since the last page was asked for (pks): the next request says so.
+    reels_shown: Vec<String>,
     explore_cursor: Option<String>,
     /// Lumen message id → Instagram message id (reactions).
     msgs: HashMap<u64, String>,
@@ -995,16 +999,42 @@ impl DataSource for InstagramDataSource {
         if more && after.is_none() {
             return Vec::new();
         }
-        match self.client.reels(after.as_deref()) {
+        let mut shown = std::mem::take(&mut self.reg.lock().unwrap().reels_shown);
+        if !crate::settings::watch_time() {
+            shown.clear();
+        }
+        match self.client.reels(after.as_deref(), &shown) {
             Ok(p) => {
-                self.reg.lock().unwrap().reels_cursor = p.next_cursor.clone();
+                {
+                    let mut reg = self.reg.lock().unwrap();
+                    reg.reels_cursor = p.next_cursor.clone();
+                    reg.reel_logs.extend(p.items.iter().filter_map(|x| Some((hash(&x.id), x.log.clone()?))));
+                    let old = reg.reel_logs.len().saturating_sub(REEL_LOGS);
+                    reg.reel_logs.drain(..old);
+                }
                 p.items.iter().filter_map(|x| self.post(x)).collect()
             }
             Err(e) => {
                 eprintln!("[live] reels: {e}");
+                // Not told: they go with the next try.
+                self.reg.lock().unwrap().reels_shown.splice(..0, shown);
                 Vec::new()
             }
         }
+    }
+
+    fn reel_event(&self, post: u64, index: usize, seq: u32, event: ReelEvent) {
+        let mut reg = self.reg.lock().unwrap();
+        let Some(log) = reg.reel_logs.iter().rev().find(|(id, _)| *id == post).map(|(_, l)| l.clone()) else { return };
+        if event == ReelEvent::Shown && !reg.reels_shown.contains(&log.pk) {
+            reg.reels_shown.push(log.pk.clone());
+        }
+        drop(reg);
+        self.client.net().reel(&reel_report(&log, index, seq, event));
+    }
+
+    fn closing(&self) {
+        self.client.net().leave_realtime();
     }
 
     fn explore(&self, more: bool) -> Vec<Post> {
@@ -1248,6 +1278,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reel_reports_are_in_seconds() {
+        let log = api::ReelLog { pk: "11".into(), owner: "22".into(), info: "i".into(), track: "t".into(), source: "s".into(), width: 720 };
+        let v = reel_report(&log, 3, 5, ReelEvent::Paused { from: 0, at: 4250, duration: 12_500, loops: 1 });
+        assert_eq!(v, serde_json::json!({ "what": "paused", "from": 0.0, "at": 4.25, "duration": 12.5, "loops": 1, "id": "11", "owner": "22", "info": "i", "track": "t", "source": "s", "width": 720, "index": 3, "seq": 5 }));
+        // Left before the video loaded: its length isn't known.
+        assert!(reel_report(&log, 3, 5, ReelEvent::Paused { from: 0, at: 0, duration: 0, loops: 0 })["duration"].is_null());
+    }
+
+    #[test]
     fn message_ids_never_look_like_unsent_bubbles() {
         assert!((0..10_000).all(|i| msg_id(&format!("mid.$cAAA{i}")) <= u64::MAX / 2));
     }
@@ -1290,6 +1329,32 @@ pub fn drop_cache(account: &str) {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// Reels whose log tokens are kept (about half a KB each): far more than anyone scrolls back.
+const REEL_LOGS: usize = 200;
+
+/// A reel event as `__lumenReel` in realtime.js takes it (positions in seconds, like a web video's).
+fn reel_report(log: &api::ReelLog, index: usize, seq: u32, event: ReelEvent) -> serde_json::Value {
+    let secs = |ms: u64| ms as f64 / 1000.;
+    let mut v = match event {
+        ReelEvent::Shown => serde_json::json!({ "what": "shown" }),
+        ReelEvent::Start { at } => serde_json::json!({ "what": "start", "at": secs(at) }),
+        ReelEvent::Started { at, delay } => serde_json::json!({ "what": "started", "at": secs(at), "delay": delay }),
+        ReelEvent::Paused { from, at, duration, loops } => {
+            serde_json::json!({ "what": "paused", "from": secs(from), "at": secs(at), "duration": (duration > 0).then(|| secs(duration)), "loops": loops })
+        }
+        ReelEvent::Left { ms } => serde_json::json!({ "what": "left", "ms": ms }),
+    };
+    v["id"] = log.pk.as_str().into();
+    v["owner"] = log.owner.as_str().into();
+    v["info"] = log.info.as_str().into();
+    v["track"] = log.track.as_str().into();
+    v["source"] = log.source.as_str().into();
+    v["width"] = log.width.into();
+    v["index"] = index.into();
+    v["seq"] = seq.into();
+    v
 }
 
 /// Calm feed (Settings): photos only, no reels or videos.

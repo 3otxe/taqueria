@@ -897,7 +897,7 @@ fn main() {
         }),
         // Counts only (read-only).
         "pages" => {
-            println!("reels: {:?}", c.reels(None).map(|p| (p.items.len(), p.items.iter().filter(|x| x.video_url.is_some()).count(), p.next_cursor.is_some())));
+            println!("reels: {:?}", c.reels(None, &[]).map(|p| (p.items.len(), p.items.iter().filter(|x| x.video_url.is_some()).count(), p.next_cursor.is_some())));
             println!("explore: {:?}", c.explore(None).map(|p| (p.items.len(), p.next_cursor.is_some())));
             println!("saved: {:?}", c.saved(None).map(|p| p.len()));
             println!("collections: {:?}", c.collections().map(|p| p.len()));

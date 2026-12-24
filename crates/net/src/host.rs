@@ -328,6 +328,18 @@ fn handle(cmd: Command) -> bool {
                 run_js(c, &format!("window.__lumenTyping&&window.__lumenTyping(\"{thread}\",{on})"));
             }
         }
+        Command::Reel(event) => {
+            if let Some(c) = &h.realtime {
+                run_js(c, &format!("window.__lumenReel&&window.__lumenReel({event})"));
+            }
+        }
+        Command::LeaveRealtime => {
+            if let Some(c) = &h.realtime {
+                unsafe {
+                    let _ = c.CoreWebView2().and_then(|wv| wv.Navigate(w!("about:blank")));
+                }
+            }
+        }
         Command::CallAnswer(join) => {
             if let Some(c) = &h.realtime {
                 run_js(c, &format!("window.__lumenAnswer&&window.__lumenAnswer({join})"));

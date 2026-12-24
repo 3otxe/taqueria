@@ -200,6 +200,10 @@ pub trait DataSource: Send + Sync + 'static {
     fn reels(&self, _more: bool) -> Vec<Post> {
         Vec::new()
     }
+    /// Something happened to the reel at `index` in the Reels tab: tell Instagram, like its website does.
+    fn reel_event(&self, _post: u64, _index: usize, _seq: u32, _event: ReelEvent) {}
+    /// The app is closing: Instagram's page saves the reports it hasn't sent yet.
+    fn closing(&self) {}
     /// Explore grid: first page, then (`more`) the next ones.
     fn explore(&self, _more: bool) -> Vec<Post> {
         Vec::new()
@@ -297,6 +301,21 @@ pub trait DataSource: Send + Sync + 'static {
     fn reconnect(&self) {}
     /// The logged-out banner's "Log in": Instagram's own login window.
     fn log_in(&self) {}
+}
+
+/// What Instagram's website reports about a reel. Video positions are in ms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReelEvent {
+    /// It came on screen.
+    Shown,
+    /// Its video was told to play…
+    Start { at: u64 },
+    /// …and did, `delay` ms later.
+    Started { at: u64, delay: u64 },
+    /// It paused or went away, having played on from `from` and looped `loops` times.
+    Paused { from: u64, at: u64, duration: u64, loops: u32 },
+    /// It left after `ms` on screen.
+    Left { ms: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]

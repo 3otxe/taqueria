@@ -134,6 +134,11 @@ pub fn calm_feed() -> bool {
     read()["calm_feed"].as_bool().unwrap_or(false)
 }
 
+/// Reels you watch, and for how long, are reported to Instagram like its website does (default on).
+pub fn watch_time() -> bool {
+    read()["watch_time"].as_bool().unwrap_or(true)
+}
+
 /// Your call devices: browser device ids for "mic", "cam", "speaker" (missing: Windows' default).
 pub fn call_devices() -> serde_json::Value {
     let d = read()["call_devices"].clone();

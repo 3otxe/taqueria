@@ -162,6 +162,10 @@ pub(crate) enum Command {
     CallAnswer(bool),
     /// Tell a 1:1 chat (its thread fbid) you're typing or stopped.
     Typing { thread: String, on: bool },
+    /// What you did with a reel, for Instagram's own loggers (JSON; see `__lumenReel` in realtime.js).
+    Reel(String),
+    /// Leave the realtime page, so Instagram's code there saves what it hasn't sent (quitting).
+    LeaveRealtime,
     Shutdown,
 }
 
@@ -248,6 +252,17 @@ impl Net {
         if !thread_fbid.is_empty() && thread_fbid.bytes().all(|b| b.is_ascii_digit()) {
             self.send(Command::Typing { thread: thread_fbid.to_owned(), on });
         }
+    }
+
+    /// Report something about a reel you're watching (see `__lumenReel` in realtime.js).
+    pub fn reel(&self, event: &serde_json::Value) {
+        self.send(Command::Reel(event.to_string()));
+    }
+
+    /// The app is quitting: let Instagram's code on the realtime page save what it hasn't sent. It
+    /// goes out when the page is next open.
+    pub fn leave_realtime(&self) {
+        self.send(Command::LeaveRealtime);
     }
 
     /// Development probe: show the webview window on `url`. Breaks API requests until restart.

@@ -138,6 +138,11 @@ pub fn progress(cx: &App, key: &str) -> Option<(u64, u64)> {
 
 /// Stop whatever plays (closing a story, leaving a chat…).
 pub fn stop(cx: &mut App) {
+    crate::reel_watch::leave(cx);
+    unload(cx);
+}
+
+fn unload(cx: &mut App) {
     let media = cx.default_global::<Media>();
     if let Some((_, img)) = media.now.take().and_then(|n| n.image) {
         media.to_drop.push(img);
@@ -204,7 +209,7 @@ pub fn toggle_video(cx: &mut App, key: &str, url: &str, w: f32, h: f32, looping:
     if toggle_current(cx, key) {
         return;
     }
-    stop(cx);
+    if crate::reel_watch::watching(cx, key) { unload(cx) } else { stop(cx) }
     // Frames at the physical size they're shown at (zoom and display scale included).
     let scale = ui::zoom::zoom() * cx.windows().first().and_then(|w| w.update(cx, |_, win, _| win.scale_factor()).ok()).unwrap_or(1.);
     let wake = cx.default_global::<Media>().wake.clone();
