@@ -190,6 +190,8 @@ impl DataSource for DemoSource {
                 comments: 4 + (i * 13 % 90) as u32,
                 reposts: (i * 7 % 40) as u32,
                 shares: (i * 11 % 120) as u32,
+                likes_hidden: i == 1,
+                shares_hidden: false,
                 posted_at: ago(1_800 + 5_400 * i as i64),
                 slides: if i == 2 { vec![1100, 1101, 1102] } else { Vec::new() },
                 video: None,

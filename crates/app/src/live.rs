@@ -164,6 +164,8 @@ impl InstagramDataSource {
             comments: p.comment_count.min(u32::MAX as u64) as u32,
             reposts: p.repost_count.min(u32::MAX as u64) as u32,
             shares: p.share_count.min(u32::MAX as u64) as u32,
+            likes_hidden: p.likes_hidden,
+            shares_hidden: p.shares_hidden,
             posted_at: p.taken_at,
             slides: p.slides.iter().skip(1).map(image_seed).collect(),
             video: p.video_url.clone(),

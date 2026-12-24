@@ -656,7 +656,7 @@ impl Render for PostView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .when(likes > 0, |d| {
+                    .when(likes > 0 || p.likes_hidden, |d| {
                         let post = p.clone();
                         d.child(
                             div()
@@ -665,7 +665,7 @@ impl Render for PostView {
                                 .type_style(Type::Body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.text)
-                                .child(format!("{} {}", grouped(likes as u64), if likes == 1 { "like" } else { "likes" }))
+                                .child(if p.likes_hidden { "Likes".to_owned() } else { format!("{} {}", grouped(likes as u64), if likes == 1 { "like" } else { "likes" }) })
                                 .on_click(cx.listener(move |this, _, window, cx| this.open_sheet(SheetKind::Likers(post.clone()), window, cx))),
                         )
                     })
