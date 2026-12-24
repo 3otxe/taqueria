@@ -3,7 +3,10 @@
 //! new preset is one line. Switching themes crossfades every token over 240 ms.
 
 use std::{
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Instant,
 };
 
@@ -52,9 +55,20 @@ impl Base {
     }
 }
 
-/// Accents share one lightness and chroma (Zeron's family): only the hue changes.
+/// Windows' accent colour as 0xRRGGBB, kept current by [`set_windows_accent`].
+static WINDOWS_ACCENT: AtomicU32 = AtomicU32::new(0x0078d4);
+
+/// Windows' accent changed (or was first read). `true` if it's a new colour.
+pub fn set_windows_accent(rgb: u32) -> bool {
+    WINDOWS_ACCENT.swap(rgb, Ordering::Relaxed) != rgb
+}
+
+/// Accents share one lightness and chroma (Zeron's family): only the hue changes. Windows' brings
+/// its own hue and chroma, at the family's lightness so text on it always reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accent {
+    /// Follows Windows' accent, live.
+    Windows,
     Orange,
     Salsa,
     Amber,
@@ -66,10 +80,15 @@ pub enum Accent {
 }
 
 impl Accent {
-    pub const ALL: [Accent; 8] = [Accent::Orange, Accent::Salsa, Accent::Amber, Accent::Green, Accent::Cyan, Accent::Blue, Accent::Violet, Accent::Pink];
+    pub const ALL: [Accent; 9] = [Accent::Windows, Accent::Orange, Accent::Salsa, Accent::Amber, Accent::Green, Accent::Cyan, Accent::Blue, Accent::Violet, Accent::Pink];
     /// (hue, chroma).
     fn hc(self) -> (f32, f32) {
         match self {
+            Accent::Windows => match hue_chroma(WINDOWS_ACCENT.load(Ordering::Relaxed)) {
+                // A grey accent has no hue of its own: what needs one (story rings) gets Orange's.
+                (_, c) if c < 0.01 => (48., c),
+                hc => hc,
+            },
             Accent::Orange => (48., 0.13),
             Accent::Salsa => (33., 0.18),
             Accent::Amber => (78., 0.13),
@@ -82,6 +101,7 @@ impl Accent {
     }
     pub fn label(self) -> &'static str {
         match self {
+            Accent::Windows => "Windows",
             Accent::Orange => "Orange",
             Accent::Salsa => "Salsa",
             Accent::Amber => "Amber",
@@ -94,6 +114,7 @@ impl Accent {
     }
     pub fn key(self) -> &'static str {
         match self {
+            Accent::Windows => "windows",
             Accent::Orange => "orange",
             Accent::Salsa => "salsa",
             Accent::Amber => "amber",
@@ -199,6 +220,20 @@ pub fn oklch(l: f32, c: f32, h: f32, alpha: f32) -> Hsla {
         }
         c *= 0.95;
     }
+}
+
+/// An sRGB colour's OKLCH hue (degrees) and chroma.
+fn hue_chroma(rgb: u32) -> (f32, f32) {
+    let [r, g, b] = [16, 8, 0].map(|s| {
+        let v = (rgb >> s & 0xff) as f32 / 255.;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    });
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    let a = 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s;
+    let b = 0.025_904_04 * l + 0.782_771_77 * m - 0.808_675_77 * s;
+    (b.atan2(a).to_degrees().rem_euclid(360.), a.hypot(b))
 }
 
 fn white(a: f32) -> Hsla {
@@ -342,7 +377,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_accent_keeps_its_hue() {
+        // Windows' default blue, its red and its yellow (hues from the OKLCH definition).
+        for (rgb, hue) in [(0x0078d4, 252.), (0xe81123, 25.), (0xffb900, 80.)] {
+            let (h, c) = hue_chroma(rgb);
+            assert!((h - hue).abs() < 5. && c > 0.1, "{rgb:06x}: {h} {c}");
+        }
+        assert!(hue_chroma(0x767676).1 < 0.01);
+    }
+
+    #[test]
     fn every_preset_reads() {
+        // The Windows accent can be any colour: greys, black and white too.
+        for windows in [0x0078d4, 0xffb900, 0x767676, 0xffffff, 0x000000, 0xe81123] {
+            set_windows_accent(windows);
+            presets_read();
+        }
+    }
+
+    fn presets_read() {
         for mode in [Mode::Dark, Mode::Light] {
             for base in Base::ALL {
                 for accent in Accent::ALL {
