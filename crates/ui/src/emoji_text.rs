@@ -71,10 +71,15 @@ impl EmojiText {
 
     /// Colour a byte range of the source text (e.g. a trailing "… more" in secondary).
     /// Must not overlap other styled ranges.
-    pub fn color_range(mut self, range: std::ops::Range<usize>, color: Hsla) -> Self {
+    pub fn color_range(self, range: std::ops::Range<usize>, color: Hsla) -> Self {
+        self.style_range(range, HighlightStyle { color: Some(color), ..Default::default() })
+    }
+
+    /// Style a byte range of the source text. Must not overlap other styled ranges.
+    pub fn style_range(mut self, range: std::ops::Range<usize>, style: HighlightStyle) -> Self {
         let map = |ix: usize| ix - self.shifts.iter().take_while(|(at, _)| *at < ix).map(|(_, n)| n).sum::<usize>();
         let range = map(range.start)..map(range.end);
-        self.highlights.push((range, HighlightStyle { color: Some(color), ..Default::default() }));
+        self.highlights.push((range, style));
         self
     }
 }
