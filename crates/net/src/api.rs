@@ -169,6 +169,23 @@ pub struct Post {
     pub is_verified: bool,
     /// Playable MP4 for videos and reels (`video_versions[0]`; a carousel's first video slide).
     pub video_url: Option<String>,
+    /// Reels tab only: what Instagram's own loggers take back about a reel you watched.
+    pub log: Option<ReelLog>,
+}
+
+/// Instagram sends these with each reel so its website can say what became of it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ReelLog {
+    pub pk: String,
+    pub owner: String,
+    /// `logging_info_token`
+    pub info: String,
+    /// `organic_tracking_token`
+    pub track: String,
+    /// `inventory_source`: which recommender picked it.
+    pub source: String,
+    /// `original_width`
+    pub width: u64,
 }
 
 /// A person in a list (likers, followers, search results).
@@ -886,18 +903,22 @@ impl Client {
         self.call(ANIMATED_SEND, &vars).map(drop)
     }
 
-    /// The Reels tab: a page of reels, then more from `after`.
-    pub fn reels(&self, after: Option<&str>) -> Result<Page<Post>, String> {
+    /// The Reels tab: a page of reels, then more from `after`. `seen`: the reels (pks) shown since
+    /// the last page, which Instagram's website sends along so they don't come again.
+    pub fn reels(&self, after: Option<&str>, seen: &[String]) -> Result<Page<Post>, String> {
         let mut vars = json!({ "data": { "container_module": "clips_tab_desktop_page" }, "first": 10 });
         if let Some(a) = after {
             vars["after"] = a.into();
+        }
+        if !seen.is_empty() {
+            vars["data"]["seen_reels"] = seen_reels(seen).into();
         }
         for k in ["PolarisProductTagIndicatorEnabled", "PolarisReelsRecoDebugOverlayEnabled", "PolarisShortDramaEnabled", "PolarisThreadsStyleCommentsEnabled"] {
             vars[format!("__relay_internal__pv__{k}relayprovider")] = false.into();
         }
         let v = self.call(REELS, &vars)?;
         let conn = &v["data"]["xdt_api__v1__clips__home__connection_v2"];
-        Ok(Page { items: edges(conn).filter_map(|n| parse_post(&n["media"])).collect(), next_cursor: cursor(conn) })
+        Ok(Page { items: edges(conn).filter_map(|n| parse_reel(&n["media"])).collect(), next_cursor: cursor(conn) })
     }
 
     /// The Explore grid (`/api/v1/discover/web/explore_grid/`).
@@ -1609,7 +1630,25 @@ pub fn parse_post(m: &Value) -> Option<Post> {
         slides,
         is_verified: m["user"]["is_verified"].as_bool().unwrap_or(false),
         video_url: video_url(m).or_else(|| m["carousel_media"].as_array().into_iter().flatten().find_map(video_url)),
+        log: None,
     })
+}
+
+fn parse_reel(m: &Value) -> Option<Post> {
+    let log = ReelLog {
+        pk: s(&m["pk"]),
+        owner: s(&m["user"]["pk"]),
+        info: s(&m["logging_info_token"]),
+        track: s(&m["organic_tracking_token"]),
+        source: s(&m["inventory_source"]),
+        width: m["original_width"].as_u64().unwrap_or(0),
+    };
+    Some(Post { log: Some(log), ..parse_post(m)? })
+}
+
+/// `seen_reels` as Instagram's website writes it: a JSON list inside a string.
+fn seen_reels(pks: &[String]) -> String {
+    Value::from(pks.iter().map(|pk| json!({ "id": pk })).collect::<Vec<_>>()).to_string()
 }
 
 pub fn parse_user(u: &Value) -> Option<UserRef> {
@@ -2310,6 +2349,16 @@ mod tests {
         let page = parse_feed(&serde_json::from_str(&text).unwrap());
         assert!(page.items.is_empty());
         assert!(page.next_cursor.is_some());
+    }
+
+    #[test]
+    fn reels_keep_what_the_loggers_take() {
+        let m = json!({"pk":"11","id":"11_22","code":"AbC","original_width":720,"logging_info_token":"i","organic_tracking_token":"t","inventory_source":"s",
+            "user":{"pk":"22","username":"ravi"},"image_versions2":{"candidates":[{"url":"p","width":9,"height":16}]},"video_versions":[{"url":"v"}]});
+        let p = parse_reel(&m).unwrap();
+        assert_eq!(p.log, Some(ReelLog { pk: "11".into(), owner: "22".into(), info: "i".into(), track: "t".into(), source: "s".into(), width: 720 }));
+        assert_eq!(parse_post(&m).unwrap().log, None);
+        assert_eq!(seen_reels(&["11".into(), "12".into()]), r#"[{"id":"11"},{"id":"12"}]"#);
     }
 
     #[test]

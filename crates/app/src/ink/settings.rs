@@ -162,15 +162,25 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                     ),
                 ]),
                 group("Feed"),
-                card(vec![row(
-                    "Calm feed",
-                    "Photos from people you follow. No reels, videos or suggestions.",
-                    switch("set-calm", crate::classic::settings::calm_feed(), |on, window, cx| {
-                        crate::classic::settings::set("calm_feed", on);
-                        window.dispatch_action(Box::new(crate::classic::shell::RefreshFeed), cx);
-                        cx.refresh_windows();
-                    }, window, cx),
-                )]),
+                card(vec![
+                    row(
+                        "Calm feed",
+                        "Photos from people you follow. No reels, videos or suggestions.",
+                        switch("set-calm", crate::classic::settings::calm_feed(), |on, window, cx| {
+                            crate::classic::settings::set("calm_feed", on);
+                            window.dispatch_action(Box::new(crate::classic::shell::RefreshFeed), cx);
+                            cx.refresh_windows();
+                        }, window, cx),
+                    ),
+                    row(
+                        "Share reel watch time",
+                        "Instagram sees which reels you watched and for how long, like on its website.",
+                        switch("set-watch", crate::classic::settings::watch_time(), |on, _, cx| {
+                            crate::classic::settings::set("watch_time", on);
+                            cx.refresh_windows();
+                        }, window, cx),
+                    ),
+                ]),
                 group("Storage"),
                 card(vec![row(
                     "Cache location",

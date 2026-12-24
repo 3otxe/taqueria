@@ -109,6 +109,7 @@ impl ReelsView {
         }
         crate::classic::media::stop(cx);
         self.index = next;
+        crate::reel_watch::show(cx, self.posts[next].id, next, &Self::key(&self.posts[next]));
         self.rail.animate_to(next as f32);
         self.started = None;
         self.last_step = Instant::now();
@@ -419,8 +420,10 @@ impl Render for ReelsView {
             && let Some(url) = p.video.clone()
         {
             self.started = Some(p.id);
+            crate::reel_watch::show(cx, p.id, self.index, &key);
             crate::classic::media::toggle_video(cx, &key, &url, w, h, true);
         }
+        crate::reel_watch::drawn(cx);
         let moving = self.rail.tick();
         let playing = crate::classic::media::is_playing(cx, &key);
         motion::drive(window, moving);

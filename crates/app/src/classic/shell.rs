@@ -2120,6 +2120,13 @@ impl AppView {
                 }))
             })
             .child({
+                let on = crate::classic::settings::watch_time();
+                row("set-watch", "Share reel watch time", if on { "On: Instagram sees which reels you watched and for how long, like on its website" } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::classic::settings::set("watch_time", !on);
+                    cx.notify();
+                }))
+            })
+            .child({
                 let on = crate::classic::settings::game_mode();
                 row("set-game", "Game mode", if on { "On: while a fullscreen game runs, no pop-ups and lighter background checks. Calls still ring." } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
                     crate::classic::settings::set("game_mode", !on);

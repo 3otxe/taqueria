@@ -1,8 +1,8 @@
 // Injected into the hidden realtime page (instagram.com/direct/inbox/). Instagram's own code opens
 // its own chat socket (wss://edge-chat.instagram.com/chat); this notices traffic on it and tells
 // Lumen "something happened", throttled. Typing and activity status come from Instagram's own
-// clients on this page, and your typing goes out through Instagram's own function. Nothing here
-// touches the socket itself.
+// clients on this page, and your typing and the reels you watch go out through Instagram's own
+// functions. Nothing here touches the socket itself.
 (() => {
   if (window.__lumenRt) return;
   window.__lumenRt = true;
@@ -156,6 +156,14 @@
     });
     messageHooked = true;
   };
+  // What Instagram's loggers hadn't sent when Lumen quit is saved, but they only pick it up on an
+  // animation frame, and a hidden page gets none: tell them the page is active instead.
+  let logsWoken = false;
+  const wakeLogs = () => {
+    req("FalcoLoggerInternal");
+    req("PersistedQueue").eventEmitter.emit("active", null);
+    logsWoken = true;
+  };
   const hooks = setInterval(() => {
     if (typeof window.require !== "function") return;
     try {
@@ -167,13 +175,74 @@
     try {
       if (!messageHooked) hookMessages();
     } catch {}
-    if (typingHooked && presenceHooked && messageHooked) clearInterval(hooks);
+    try {
+      if (!logsWoken) wakeLogs();
+    } catch {}
+    if (typingHooked && presenceHooked && messageHooked && logsWoken) clearInterval(hooks);
   }, 2000);
   // Instagram's composer calls this with the thread fbid; it only ever does it in 1:1 chats.
   window.__lumenTyping = (thread, on) => {
     try {
       req("IGDMAPISendTypingIndicator")(thread, on);
     } catch {}
+  };
+
+  // Reels: Lumen says what happened to a reel and Instagram's own loggers report it, with the calls
+  // its website makes for one: it came on screen, its video started, paused, and how long it was up.
+  const TAB = "reelsTab";
+  // This page is the inbox, but the reel was in the Reels tab: what the website says there.
+  const REELS_NAV = "PolarisClipsTabDesktopContainer:reelsTab:1:via_cold_start";
+  const reelLoggers = () => {
+    try {
+      const nav = req("IGNavChain").getInstance();
+      const { makeClipImpressionAction } = req("PolarisOrganicImpressionAction");
+      const { makeClipVpvdImpressionAction } = req("PolarisVpvdImpressionAction");
+      const video = req("polarisVideoEventLogger");
+      return nav && video && { nav, makeClipImpressionAction, makeClipVpvdImpressionAction, video };
+    } catch {
+      return null;
+    }
+  };
+  const logReel = (e, { nav, makeClipImpressionAction, makeClipVpvdImpressionAction, video }) => {
+    const play = { analyticsContext: TAB, currentVideoTime: e.at, duration: e.duration, id: e.id, isAd: false, ownerId: e.owner, sequenceNumber: e.seq, trackingToken: e.track, videoWidth: e.width };
+    const up = { percentVisible: 1, snapshotTime: 0, state: "entered" };
+    nav.getNavChainForSend = () => REELS_NAV;
+    try {
+      if (e.what === "shown") {
+        makeClipImpressionAction({ id: e.id, owner: { id: e.owner } }, TAB, e.info)(up);
+      } else if (e.what === "start") {
+        video.logVideoShouldStart(play);
+      } else if (e.what === "started") {
+        video.logVideoStartedPlaying({ ...play, lastShouldStartTime: Date.now() - e.delay });
+      } else if (e.what === "paused") {
+        video.logVideoPausedEvent({ ...play, lastStartPosition: e.from, loopsCount: e.loops });
+      } else if (e.what === "left") {
+        const seen = makeClipVpvdImpressionAction({ id: e.id, inventorySource: e.source }, e.index, TAB, e.info);
+        seen(up);
+        seen({ percentVisible: 0, snapshotTime: e.ms, state: "exited" });
+      }
+    } catch {
+    } finally {
+      // Back to the page's own.
+      delete nav.getNavChainForSend;
+    }
+  };
+  let reels = [];
+  let reelTimer = null;
+  const sendReels = () => {
+    reelTimer = null;
+    const loggers = reelLoggers();
+    if (loggers) {
+      for (const e of reels.splice(0)) logReel(e, loggers);
+    } else {
+      // Instagram's code loads after this script: wait for it, with no more than the latest few.
+      reels = reels.slice(-50);
+      reelTimer = setTimeout(sendReels, 2000);
+    }
+  };
+  window.__lumenReel = (e) => {
+    reels.push(e);
+    if (!reelTimer) sendReels();
   };
 
   // Joining opens the call in a new tab: hand its URL to taqueria's hidden call webview instead.
