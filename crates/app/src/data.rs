@@ -75,6 +75,10 @@ pub trait DataSource: Send + Sync + 'static {
     fn highlight_frames(&self, key: &str) -> Vec<(u64, Option<String>)>;
     /// Comments under a post, oldest first as Instagram lists them.
     fn comments(&self, post: &Post) -> Vec<CommentData>;
+    /// How often a reel was played (`None`: its author hides that).
+    fn views(&self, _post: &Post) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
     /// Your current note, for the notes tray.
     fn my_note(&self) -> Option<String> {
         None

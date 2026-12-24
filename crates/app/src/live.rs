@@ -579,6 +579,10 @@ impl DataSource for InstagramDataSource {
             .collect()
     }
 
+    fn views(&self, post: &Post) -> Result<Option<u32>, String> {
+        Ok(self.client.views(&self.media_pk(post)?)?.map(|n| n.min(u32::MAX as u64) as u32))
+    }
+
     fn replies(&self, post: &Post, comment: &CommentData) -> Vec<CommentData> {
         let Some(pk) = self.reg.lock().unwrap().media.get(&post.id).cloned() else { return Vec::new() };
         let rows = self.client.replies(&pk, &comment.key).unwrap_or_else(|e| {

@@ -777,6 +777,15 @@ impl Client {
 
     /// One post or reel by media id (a shared post in DMs).
     pub fn media(&self, media_id: &str) -> Result<Post, String> {
+        parse_post(&self.media_info(media_id)?).ok_or_else(|| "media info: no item".to_owned())
+    }
+
+    /// How often a reel was played; `None` when its author hides that. The Reels tab's pages leave it out.
+    pub fn views(&self, media_id: &str) -> Result<Option<u64>, String> {
+        self.media_info(media_id).map(|m| parse_views(&m))
+    }
+
+    fn media_info(&self, media_id: &str) -> Result<Value, String> {
         if media_id.is_empty() || !media_id.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
             return Err("bad media id".into());
         }
@@ -785,7 +794,7 @@ impl Client {
             return Err(format!("media info: HTTP {}", r.status));
         }
         let v: Value = serde_json::from_str(&r.body).map_err(|_| "media info: non-JSON body".to_owned())?;
-        v["items"].get(0).and_then(parse_post).ok_or_else(|| "media info: no item".to_owned())
+        v["items"].get(0).cloned().ok_or_else(|| "media info: no item".to_owned())
     }
 
     /// Posts someone is tagged in.
@@ -1612,6 +1621,10 @@ pub fn parse_post(m: &Value) -> Option<Post> {
     })
 }
 
+fn parse_views(m: &Value) -> Option<u64> {
+    m["play_count"].as_u64().filter(|_| m["like_and_view_counts_disabled"].as_bool() != Some(true))
+}
+
 pub fn parse_user(u: &Value) -> Option<UserRef> {
     let username = u["username"].as_str().filter(|s| !s.is_empty())?.to_owned();
     Some(UserRef {
@@ -2283,6 +2296,13 @@ mod tests {
         let p = media_list(&v);
         assert_eq!(p.iter().map(|p| p.code.as_str()).collect::<Vec<_>>(), ["C", "D"]);
         assert!(media_list(&serde_json::json!({"users": [{"username": "a"}]})).is_empty());
+    }
+
+    #[test]
+    fn views_unless_hidden() {
+        assert_eq!(parse_views(&json!({"play_count":112366,"like_and_view_counts_disabled":false})), Some(112366));
+        assert_eq!(parse_views(&json!({"play_count":2361,"like_and_view_counts_disabled":true})), None);
+        assert_eq!(parse_views(&json!({"play_count":null})), None);
     }
 
     #[test]
