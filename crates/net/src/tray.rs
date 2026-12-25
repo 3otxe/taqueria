@@ -160,6 +160,17 @@ pub fn claim_single_instance(wait: bool, quiet: bool) -> bool {
     }
 }
 
+/// The Downloads folder, wherever Windows has it (it can be moved to another drive).
+pub fn downloads_dir() -> Option<std::path::PathBuf> {
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath}};
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None).ok()?;
+        let dir = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        dir.map(Into::into)
+    }
+}
+
 /// Hide Lumen's window (it keeps running in the tray).
 pub fn hide_main_window() {
     if let Some(h) = main_window() {

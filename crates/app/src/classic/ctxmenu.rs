@@ -2,7 +2,15 @@
 //! for posts, media and profiles. Opens at the cursor, closes on Esc / click outside / a pick;
 //! Up/Down/Enter drive it from the keyboard.
 
-use std::path::PathBuf;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 
 use gpui_kit::{
     AnyElement, App, Context, ElementId, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
@@ -204,39 +212,116 @@ fn background<T: Send + 'static>(cx: &mut App, work: impl FnOnce() -> T + Send +
     .detach();
 }
 
-fn downloads() -> PathBuf {
-    std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads")).unwrap_or_else(std::env::temp_dir)
-}
-
-/// `name` + `ext` in Downloads, or "name (2).ext" if taken. Blocking file I/O: workers only.
-fn save_bytes(bytes: &[u8], name: &str, ext: &str) -> Result<PathBuf, String> {
-    let dir = downloads();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+/// `name` + `ext` in the download folder, or "name (2).ext" if taken. Blocking file I/O: workers only.
+fn free_path(name: &str, ext: &str) -> Result<PathBuf, String> {
+    let dir = crate::settings::download_dir();
+    // A drive that isn't plugged in, say.
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        eprintln!("[action] download folder {}: {e}", dir.display());
+        "Can't open the download folder".to_owned()
+    })?;
     let mut path = dir.join(format!("{name}.{ext}"));
     let mut n = 1;
     while path.exists() {
         n += 1;
         path = dir.join(format!("{name} ({n}).{ext}"));
     }
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
-/// Full-resolution file of a photo or video, into Downloads; a toast says how it went.
-fn save(cx: &mut App, url: String, video: bool, name: String) {
+fn saved(cx: &mut App, path: PathBuf) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // A whole drive has no folder name.
+    let dir = path.parent().map(|d| d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().into_owned())).unwrap_or_default();
+    crate::classic::shell::toast_open(cx, format!("Saved to {dir}"), name, 0, None, move |cx| cx.reveal_path(&path));
+}
+
+/// Full-resolution file of a photo, into the download folder; a toast says how it went.
+fn save_image(cx: &mut App, url: String, name: String) {
     background(
         cx,
         move || {
-            // The original rendition; a photo is also likely in the image cache already.
-            let bytes = if video { net::cdn::get(&url) } else { crate::classic::images::fetch(&url).map(|b| b.to_vec()).ok_or_else(|| "download failed".to_owned()) }?;
-            let ext = if video { "mp4" } else { url.split('?').next().and_then(|p| p.rsplit_once('.')).map(|(_, e)| e).filter(|e| e.len() <= 4).unwrap_or("jpg") };
-            save_bytes(&bytes, &name, ext)
+            // The original rendition, likely in the image cache already.
+            let bytes = crate::classic::images::fetch(&url).ok_or_else(|| "download failed".to_owned())?;
+            let ext = url.split('?').next().and_then(|p| p.rsplit_once('.')).map(|(_, e)| e).filter(|e| e.len() <= 4).unwrap_or("jpg");
+            let path = free_path(&name, ext)?;
+            std::fs::write(&path, &bytes[..]).map_err(|e| e.to_string())?;
+            Ok(path)
         },
-        move |r, cx| match r {
-            Ok(p) => crate::classic::shell::toast(cx, "Saved to Downloads", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), 0),
+        |r: Result<PathBuf, String>, cx| match r {
+            Ok(p) => saved(cx, p),
             Err(e) => {
-                eprintln!("[action] save media: {e}");
-                crate::classic::shell::toast(cx, if video { "Couldn't save video" } else { "Couldn't save image" }, e, 3);
+                eprintln!("[action] save image: {e}");
+                crate::classic::shell::toast(cx, "Couldn't save image", e, 3);
+            }
+        },
+    );
+}
+
+/// Videos being saved: file URL → percent so far.
+#[derive(Default)]
+struct Saving(HashMap<String, Arc<AtomicU32>>);
+impl gpui_kit::Global for Saving {}
+
+/// How much of this video is saved, in percent, while it's being saved.
+pub fn saving(cx: &App, url: &str) -> Option<u32> {
+    cx.try_global::<Saving>()?.0.get(url).map(|p| p.load(Relaxed))
+}
+
+/// Full-resolution file of a video, into the download folder; a toast says how it went. Asking again while
+/// it's on its way does nothing.
+pub fn save_video(cx: &mut App, url: String, name: String) {
+    if saving(cx, &url).is_some() {
+        return;
+    }
+    let percent = Arc::new(AtomicU32::new(0));
+    cx.default_global::<Saving>().0.insert(url.clone(), percent.clone());
+    cx.refresh_windows();
+    // The number on the button.
+    let (u, shown) = (url.clone(), percent.clone());
+    cx.spawn(async move |cx| {
+        let mut last = 0;
+        loop {
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+            let now = shown.load(Relaxed);
+            let going = cx.update(|cx| {
+                if now != last {
+                    cx.refresh_windows();
+                }
+                saving(cx, &u).is_some()
+            });
+            last = now;
+            if !going {
+                break;
+            }
+        }
+    })
+    .detach();
+    let u = url.clone();
+    background(
+        cx,
+        move || {
+            // Under another name until it's whole, so a half video never looks finished.
+            let part = free_path(&name, "mp4.part")?;
+            let r = std::fs::File::create(&part)
+                .map_err(|e| e.to_string())
+                .and_then(|mut f| net::cdn::download(&u, &mut f, |p| percent.store(p, Relaxed)))
+                .and_then(|()| free_path(&name, "mp4"))
+                .and_then(|path| std::fs::rename(&part, &path).map(|()| path).map_err(|e| e.to_string()));
+            if r.is_err() {
+                let _ = std::fs::remove_file(&part);
+            }
+            r
+        },
+        move |r, cx| {
+            cx.default_global::<Saving>().0.remove(&url);
+            cx.refresh_windows();
+            match r {
+                Ok(p) => saved(cx, p),
+                Err(e) => {
+                    eprintln!("[action] save video: {e}");
+                    crate::classic::shell::toast(cx, "Couldn't save video", e, 3);
+                }
             }
         },
     );
@@ -277,10 +362,10 @@ fn media_items(items: &mut Vec<Item>, seed: u64, video: Option<String>, name: St
     let image = crate::classic::images::original(seed);
     if let Some(v) = video.clone() {
         let name = name.clone();
-        items.push(item("Save video", move |cx| save(cx, v, true, name)));
+        items.push(item("Save video", move |cx| save_video(cx, v, name)));
     } else if let Some(u) = image.clone() {
         let name = name.clone();
-        items.push(item("Save image", move |cx| save(cx, u, false, name)));
+        items.push(item("Save image", move |cx| save_image(cx, u, name)));
     }
     // A video's cover is still a photo worth copying.
     if let Some(u) = image.clone() {
@@ -298,17 +383,26 @@ pub fn media_menu(cx: &mut App, pos: Point<Pixels>, seed: u64, video: Option<Str
     crate::classic::shell::context_menu(cx, pos, items);
 }
 
+fn post_link(cx: &App, post: &mock::Post) -> Option<String> {
+    cx.global::<Data>().0.post_link(post).map(|l| if post.video.is_some() { l.replace("/p/", "/reel/") } else { l })
+}
+
+/// What a post's file is called when saved: who posted it and its short code.
+pub fn file_name(cx: &App, post: &mock::Post) -> String {
+    let link = post_link(cx, post);
+    let code = link.as_deref().and_then(|l| l.trim_end_matches('/').rsplit('/').next()).unwrap_or("post");
+    format!("{}_{code}", data::user(cx, post.user).username)
+}
+
 /// Post (feed card, post view, reel, grid tile).
 pub fn post_menu(cx: &mut App, pos: Point<Pixels>, post: &mock::Post) {
-    let data = cx.global::<Data>().0.clone();
     let user = data::user(cx, post.user).clone();
-    let link = data.post_link(post).map(|l| if post.video.is_some() { l.replace("/p/", "/reel/") } else { l });
-    let code = link.as_deref().and_then(|l| l.trim_end_matches('/').rsplit('/').next()).unwrap_or("post").to_owned();
+    let link = post_link(cx, post);
     let mut items = Vec::new();
     if let Some(l) = link.clone() {
         items.push(item("Copy link", move |cx| copy_text(cx, l, "Link copied to clipboard")));
     }
-    media_items(&mut items, post.image_seed, post.video.clone(), format!("{}_{code}", user.username), link);
+    media_items(&mut items, post.image_seed, post.video.clone(), file_name(cx, post), link);
     let uid = post.user;
     items.push(item(format!("Go to @{}", user.username), move |cx| crate::classic::shell::open_profile(cx, uid)));
     let saved = data::is_saved(cx, post.id, false);

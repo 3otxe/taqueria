@@ -221,6 +221,23 @@ pub fn default_cache_dir() -> PathBuf {
     path().with_file_name("cache")
 }
 
+/// Where saved photos and videos go: Windows' Downloads folder unless you picked another.
+pub fn download_dir() -> PathBuf {
+    custom_download_dir().unwrap_or_else(|| {
+        let home = || std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads"));
+        net::tray::downloads_dir().or_else(home).unwrap_or_else(std::env::temp_dir)
+    })
+}
+
+pub fn custom_download_dir() -> Option<PathBuf> {
+    read()["download_dir"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+/// `None`: back to Downloads.
+pub fn set_download_dir(dir: Option<PathBuf>) {
+    set_str("download_dir", &dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default());
+}
+
 /// Move the cache into `<picked>\taqueria-cache` (or back to the default with `None`). Blocking:
 /// files move by rename on the same drive, else copy then delete. Returns the new folder.
 pub fn move_cache(picked: Option<PathBuf>) -> Result<PathBuf, String> {

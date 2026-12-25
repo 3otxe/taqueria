@@ -254,6 +254,20 @@ pub fn move_cache(pick: bool, cx: &mut gpui_kit::App) {
     .detach();
 }
 
+/// Pick the folder saved photos and videos go to.
+pub fn pick_download_dir(cx: &mut gpui_kit::App) {
+    let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Save here".into()) });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(mut paths))) = picked.await else { return };
+        let Some(dir) = paths.pop() else { return };
+        cx.update(|cx| {
+            crate::classic::settings::set_download_dir(Some(dir));
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
 /// A toast that runs `f` when clicked (a new message opens its chat).
 /// `face`: whose profile picture the toast shows (a new message's sender).
 pub fn toast_open(cx: &mut gpui_kit::App, title: impl Into<SharedString>, body: impl Into<SharedString>, kind: usize, face: Option<u64>, f: impl Fn(&mut gpui_kit::App) + 'static) {
