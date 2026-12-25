@@ -522,6 +522,26 @@ impl Render for ReelsView {
                 cx.notify();
             }))).child(count(p.shares)))
             .child(IconButton::new("reel-save", if saved { "bookmark-fill" } else { "bookmark" }).side(28.).color(t.text).tooltip(if saved { "Remove from saved" } else { "Save" }).on_click(move |_, _, cx| crate::classic::widgets::toggle_saved(cx, &psv)))
+            // Classic gets no new features.
+            .when_some(p.video.clone().filter(|_| ui::ink::theme::hosting()), |d, url| {
+                let saving = crate::classic::ctxmenu::saving(cx, &url);
+                let name = crate::classic::ctxmenu::file_name(cx, &p);
+                d.child(
+                    div()
+                        .relative()
+                        .child(
+                            IconButton::new("reel-download", "download")
+                                .side(28.)
+                                .color(if saving.is_some() { t.text_tertiary } else { t.text })
+                                .tooltip(if saving.is_some() { "Downloading" } else { "Download" })
+                                .on_click(move |_, _, cx| crate::classic::ctxmenu::save_video(cx, url.clone(), name.clone())),
+                        )
+                        // In the gap below, so nothing moves when it shows.
+                        .when_some(saving, |d, n| {
+                            d.child(div().absolute().left_0().right_0().top_full().flex().justify_center().type_style(Type::Caption).text_color(t.text_secondary).child(format!("{n}%")))
+                        }),
+                )
+            })
             // Volume: the speaker mutes; the bar beneath sets the level (drag or click).
             .child(
                 div()

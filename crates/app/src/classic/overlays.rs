@@ -1323,11 +1323,12 @@ impl Render for Toasts {
                     })
                     .child(match t.face {
                         Some(uid) => user_avatar(&crate::classic::data::user(cx, uid).clone(), 32., window, cx).into_any_element(),
-                        None => icon(glyph, 18., color).into_any_element(),
+                        None => icon(glyph, 18., color).flex_shrink_0().into_any_element(),
                     })
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .child(div().type_style(Type::BodyStrong).text_color(th.text).child(t.title.clone()))
