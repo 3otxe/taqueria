@@ -73,6 +73,11 @@ pub struct Photo {
     radius: [Pixels; 4],
 }
 
+/// Get a [`photo`] of this size ready before it's drawn.
+pub fn load_photo(seed: u64, w: f32, h: f32, window: &Window, cx: &mut App) {
+    images::get(ImageKey::new(seed, w, h, window.scale_factor() * ui::zoom::zoom()), cx);
+}
+
 pub fn photo(id: impl Into<ElementId>, seed: u64, w: f32, h: f32) -> Photo {
     Photo { id: id.into(), seed, w, h, radius: [px(0.); 4] }
 }

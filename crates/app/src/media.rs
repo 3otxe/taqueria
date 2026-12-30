@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use gpui_kit::{App, EntityId, Global, RenderImage, Task, Window};
+use gpui_kit::{App, AppContext as _, EntityId, Global, RenderImage, Task, Window};
 use net::media::Player;
 
 /// How often views showing an audio clip's progress redraw (audio has no frames to wake them).
@@ -29,6 +29,19 @@ impl NowPlaying {
     fn new(key: &str, player: Player) -> Self {
         Self { key: key.to_owned(), player, image: None, watchers: Vec::new(), _tick: None }
     }
+
+    /// The newest frame as an image, and the one it replaces (for its GPU tile to be freed).
+    fn newest(&mut self) -> (Option<Arc<RenderImage>>, Option<Arc<RenderImage>>) {
+        let shown = self.image.as_ref();
+        if self.player.frame_seq() == shown.map_or(0, |(s, _)| *s) {
+            return (shown.map(|(_, i)| i.clone()), None);
+        }
+        // Taken, not copied; None if this frame's number is out but its pixels aren't stored yet.
+        let Some(f) = self.player.take_frame() else { return (shown.map(|(_, i)| i.clone()), None) };
+        let Some(img) = ui::assets::bgra_to_render_image(f.width, f.height, f.bgra) else { return (None, None) };
+        let old = self.image.replace((f.seq, img.clone()));
+        (Some(img), old.map(|(_, i)| i))
+    }
 }
 
 #[derive(Default)]
@@ -39,6 +52,13 @@ struct Wake {
 
 pub struct Media {
     now: Option<NowPlaying>,
+    /// The next reel, paused on its first frame, and what loads it (see [`preload`]).
+    next: Option<NowPlaying>,
+    loading: Option<(String, Task<()>)>,
+    /// The reel to play as soon as its first frame is there.
+    wanted: Option<String>,
+    /// The reel just left and its last frame, shown while it slides away.
+    last: Option<(String, Arc<RenderImage>)>,
     wake: Arc<Mutex<Wake>>,
     /// Volume for everything that plays (0 – 1), kept across videos and runs.
     volume: f32,
@@ -52,7 +72,7 @@ pub struct Media {
 impl Default for Media {
     fn default() -> Self {
         let (volume, muted) = crate::settings::sound();
-        Self { now: None, wake: Arc::default(), volume, muted, to_drop: Vec::new() }
+        Self { now: None, next: None, loading: None, wanted: None, last: None, wake: Arc::default(), volume, muted, to_drop: Vec::new() }
     }
 }
 
@@ -103,6 +123,7 @@ pub fn init(cx: &mut App) {
 /// Redraw the views showing what plays. Before any view has registered (the click that started it
 /// may not have redrawn yet), fall back to redrawing every window once so the first frame shows.
 fn redraw_watchers(cx: &mut App) {
+    start_wanted(cx);
     let watchers = cx.try_global::<Media>().and_then(|m| m.now.as_ref()).map(|n| n.watchers.clone()).unwrap_or_default();
     if watchers.is_empty() {
         cx.refresh_windows();
@@ -122,13 +143,17 @@ pub fn watch(window: &Window, cx: &mut App, key: &str) {
     }
 }
 
-/// Is `key` the thing loaded (playing or paused)?
+/// Is `key` the thing loaded (playing or paused), or about to be?
 pub fn is_current(cx: &App, key: &str) -> bool {
-    cx.try_global::<Media>().and_then(|m| m.now.as_ref()).is_some_and(|n| n.key == key)
+    is_wanted(cx, key) || cx.try_global::<Media>().and_then(|m| m.now.as_ref()).is_some_and(|n| n.key == key)
 }
 
 pub fn is_playing(cx: &App, key: &str) -> bool {
-    cx.try_global::<Media>().and_then(|m| m.now.as_ref()).is_some_and(|n| n.key == key && n.player.is_playing())
+    is_wanted(cx, key) || cx.try_global::<Media>().and_then(|m| m.now.as_ref()).is_some_and(|n| n.key == key && n.player.is_playing())
+}
+
+fn is_wanted(cx: &App, key: &str) -> bool {
+    cx.try_global::<Media>().and_then(|m| m.wanted.as_deref()) == Some(key)
 }
 
 /// (position, duration) in ms of `key`, if it's loaded.
@@ -138,14 +163,113 @@ pub fn progress(cx: &App, key: &str) -> Option<(u64, u64)> {
 
 /// Stop whatever plays (closing a story, leaving a chat…).
 pub fn stop(cx: &mut App) {
+    unload(cx);
+    drop_preloaded(cx);
+}
+
+fn unload(cx: &mut App) {
     let media = cx.default_global::<Media>();
+    media.wanted = None;
     if let Some((_, img)) = media.now.take().and_then(|n| n.image) {
         media.to_drop.push(img);
     }
 }
 
+/// Stop this reel and move on: the one loaded ahead stays, and so does this one's last frame.
+pub fn stop_for_next(cx: &mut App) {
+    drop_last(cx);
+    let media = cx.default_global::<Media>();
+    media.wanted = None;
+    media.last = media.now.take().and_then(|n| Some((n.key, n.image?.1)));
+}
+
+/// The reel just left is out of sight.
+pub fn drop_last(cx: &mut App) {
+    let media = cx.default_global::<Media>();
+    if let Some((_, img)) = media.last.take() {
+        media.to_drop.push(img);
+    }
+}
+
+/// Free what's loaded ahead: you left Reels, or the app went to the tray.
+fn drop_preloaded(cx: &mut App) {
+    drop_last(cx);
+    let media = cx.default_global::<Media>();
+    if media.wanted.is_none() {
+        media.loading = None;
+        media.to_drop.extend(media.next.take().and_then(|n| Some(n.image?.1)));
+    }
+}
+
+/// Load a reel up to its first frame, behind the one playing, so [`play_reel`] starts it at once.
+/// One at a time: a second player is about 10 MB. A memory trim leaves it alone, it plays next.
+pub fn preload(cx: &mut App, key: &str, url: &str, w: f32, h: f32) {
+    if cx.default_global::<Media>().loading.as_ref().is_some_and(|(k, _)| k == key) {
+        return;
+    }
+    let (w, h) = frame_size(cx, w, h);
+    let on_frame = on_frame(cx);
+    let (k, url) = (key.to_owned(), url.to_owned());
+    // Windows takes 20 ms and up to open one: not on the UI thread.
+    let player = cx.background_spawn(async move { Player::video(&url, w, h, true, on_frame) });
+    let task = cx.spawn(async move |cx| {
+        let player = player.await;
+        cx.update(|cx| match player {
+            Ok(p) => {
+                cx.default_global::<Media>().next = Some(NowPlaying::new(&k, p));
+                redraw_watchers(cx);
+            }
+            Err(e) => {
+                eprintln!("[media] video: {e}");
+                if is_wanted(cx, &k) {
+                    crate::nav::toast(cx, "Couldn't play this video", "", 3);
+                } else {
+                    // Tried again when you get to it.
+                    cx.default_global::<Media>().loading = None;
+                }
+            }
+        });
+    });
+    let media = cx.default_global::<Media>();
+    media.to_drop.extend(media.next.take().and_then(|n| Some(n.image?.1)));
+    media.loading = Some((key.to_owned(), task));
+}
+
+/// Play a reel: at once if it was loaded ahead, else as soon as it is. Never holds up the UI.
+pub fn play_reel(cx: &mut App, key: &str, url: &str, w: f32, h: f32) {
+    unload(cx);
+    preload(cx, key, url, w, h);
+    cx.default_global::<Media>().wanted = Some(key.to_owned());
+    start_wanted(cx);
+}
+
+/// Start the reel that's waited for. Only once its first frame is there: until then Windows is
+/// opening it, and anything asked of the player waits for that.
+fn start_wanted(cx: &mut App) {
+    let media = cx.default_global::<Media>();
+    let Some(now) = media.next.take_if(|n| media.wanted.as_ref() == Some(&n.key) && n.player.frame_seq() > 0) else { return };
+    (media.wanted, media.loading) = (None, None);
+    apply_sound(cx, &now.player);
+    now.player.play();
+    cx.default_global::<Media>().now = Some(now);
+}
+
+/// A reel beside the one playing: the last frame of the one just left, the first of the one loaded ahead.
+pub fn still(cx: &mut App, key: &str) -> Option<Arc<RenderImage>> {
+    let media = cx.default_global::<Media>();
+    if let Some((_, img)) = media.last.as_ref().filter(|(k, _)| k == key) {
+        return Some(img.clone());
+    }
+    let (img, old) = media.next.as_mut().filter(|n| n.key == key)?.newest();
+    media.to_drop.extend(old);
+    img
+}
+
 /// Pause whatever plays (hiding to the tray); a click resumes it.
 pub fn pause(cx: &mut App) {
+    // A reel still loading must not start in the tray.
+    cx.default_global::<Media>().wanted = None;
+    drop_preloaded(cx);
     if let Some(n) = cx.try_global::<Media>().and_then(|m| m.now.as_ref())
         && n.player.is_playing()
     {
@@ -205,24 +329,35 @@ pub fn toggle_video(cx: &mut App, key: &str, url: &str, w: f32, h: f32, looping:
         return;
     }
     stop(cx);
-    // Frames at the physical size they're shown at (zoom and display scale included).
-    let scale = ui::zoom::zoom() * cx.windows().first().and_then(|w| w.update(cx, |_, win, _| win.scale_factor()).ok()).unwrap_or(1.);
-    let wake = cx.default_global::<Media>().wake.clone();
-    let on_frame = move || {
-        let mut w = wake.lock().unwrap();
-        w.dirty = true;
-        if let Some(waker) = w.waker.take() {
-            waker.wake();
-        }
-    };
-    match Player::video(url, (w * scale) as u32, (h * scale) as u32, looping, on_frame) {
+    let (w, h) = frame_size(cx, w, h);
+    let on_frame = on_frame(cx);
+    match Player::video(url, w, h, looping, on_frame) {
         Ok(player) => {
             apply_sound(cx, &player);
+            player.play();
             cx.default_global::<Media>().now = Some(NowPlaying::new(key, player));
         }
         Err(e) => {
             eprintln!("[media] video: {e}");
             crate::nav::toast(cx, "Couldn't play this video", "", 3);
+        }
+    }
+}
+
+/// Frames at the physical size they're shown at (zoom and display scale included).
+fn frame_size(cx: &mut App, w: f32, h: f32) -> (u32, u32) {
+    let scale = ui::zoom::zoom() * cx.windows().first().and_then(|w| w.update(cx, |_, win, _| win.scale_factor()).ok()).unwrap_or(1.);
+    ((w * scale) as u32, (h * scale) as u32)
+}
+
+/// What a player calls on each new frame, from its own thread: wakes the repaint loop.
+fn on_frame(cx: &mut App) -> impl Fn() + Send + Sync + use<> {
+    let wake = cx.default_global::<Media>().wake.clone();
+    move || {
+        let mut w = wake.lock().unwrap();
+        w.dirty = true;
+        if let Some(waker) = w.waker.take() {
+            waker.wake();
         }
     }
 }
@@ -281,23 +416,12 @@ pub fn frame(window: &mut Window, cx: &mut App, key: &str) -> Option<Arc<RenderI
         cx.drop_image(img, Some(window));
     }
     let media = cx.default_global::<Media>();
-    let n = media.now.as_mut().filter(|n| n.key == key)?;
-    let seq = n.player.frame_seq();
-    if seq == 0 {
-        return None;
-    }
-    if n.image.as_ref().is_some_and(|(s, _)| *s == seq) {
-        return n.image.as_ref().map(|(_, i)| i.clone());
-    }
-    // Taken, not copied; None if this frame's number is out but its pixels aren't stored yet.
-    let Some(f) = n.player.take_frame() else { return n.image.as_ref().map(|(_, i)| i.clone()) };
-    let img = ui::assets::bgra_to_render_image(f.width, f.height, f.bgra)?;
-    let old = n.image.replace((f.seq, img.clone()));
-    if let Some((_, old)) = old {
+    let (img, old) = media.now.as_mut().filter(|n| n.key == key)?.newest();
+    if let Some(old) = old {
         // This runs mid-render: pass the window, or its atlas keeps every frame (gigabytes per minute).
         cx.drop_image(old, Some(window));
     }
-    Some(img)
+    img
 }
 
 /// A feed video drawn in the last frame and how much of it showed (0 – 1).
