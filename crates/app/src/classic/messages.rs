@@ -360,8 +360,11 @@ pub(crate) fn new_incoming<'a>(old: &[Thread], new: &'a [Thread]) -> Vec<&'a Thr
         .collect()
 }
 
+/// Instagram may hand a message back with other spacing, or an emoji with or without its
+/// "draw me in colour" mark (❤ / ❤️): still the same text.
 pub(crate) fn same_text(a: &Message, b: &Message) -> bool {
-    matches!((&a.body, &b.body), (MessageBody::Text(x), MessageBody::Text(y)) if x.trim() == y.trim())
+    let plain = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").replace(['\u{fe0e}', '\u{fe0f}'], "");
+    matches!((&a.body, &b.body), (MessageBody::Text(x), MessageBody::Text(y)) if plain(x) == plain(y))
 }
 
 impl MessagesView {
@@ -5237,6 +5240,8 @@ mod tests {
         let server = vec![msg(1, false, "hi"), msg(2, true, "sent ")];
         let ids: Vec<u64> = merge_pending(&local, server).iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![1, 2, u64::MAX - 1]);
+        assert!(same_text(&msg(1, true, "love it \u{2764}\u{fe0f}  ok"), &msg(2, true, "love it \u{2764} ok")));
+        assert!(!same_text(&msg(1, true, "yes"), &msg(2, true, "yes yes")));
     }
 }
 

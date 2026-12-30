@@ -517,8 +517,11 @@ impl Global for Ping {}
 pub fn message_sound(cx: &mut App) {
     const MESSAGE: &[u8] = include_bytes!("../../../assets/sounds/message.m4a");
     const FAHH: &[u8] = include_bytes!("../../../assets/sounds/fahh.m4a");
+    if !crate::settings::message_sound() {
+        return;
+    }
     let roll = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos() / 1000 % 10).unwrap_or(1);
-    let (name, bytes) = if roll == 0 { ("fahh.m4a", FAHH) } else { ("message.m4a", MESSAGE) };
+    let (name, bytes) = if roll == 0 && crate::settings::fahh() { ("fahh.m4a", FAHH) } else { ("message.m4a", MESSAGE) };
     match Player::bundled(name, bytes, false) {
         Ok(p) => cx.default_global::<Ping>().0 = Some(p),
         Err(e) => eprintln!("[media] message sound: {e}"),

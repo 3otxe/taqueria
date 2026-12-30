@@ -161,6 +161,29 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                         }, window, cx),
                     ),
                 ]),
+                group("Sounds"),
+                card({
+                    let sound = crate::classic::settings::message_sound();
+                    let mut rows = vec![row(
+                        "Message sound",
+                        "Plays when a new message comes in.",
+                        switch("set-sound", sound, |on, _, cx| {
+                            crate::classic::settings::set("message_sound", on);
+                            cx.refresh_windows();
+                        }, window, cx),
+                    )];
+                    if sound {
+                        rows.push(row(
+                            "Fahh",
+                            "About one message in ten goes fahh instead.",
+                            switch("set-fahh", crate::classic::settings::fahh(), |on, _, cx| {
+                                crate::classic::settings::set("fahh", on);
+                                cx.refresh_windows();
+                            }, window, cx),
+                        ));
+                    }
+                    rows
+                }),
                 group("Feed"),
                 card(vec![row(
                     "Calm feed",
@@ -204,6 +227,18 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                         .when(custom, |d| d.child(Button::new("set-cache-reset", "Use default").ghost().on_click(|_, _, cx| crate::classic::shell::move_cache(false, cx))))
                         .child(Button::new("set-cache", "Move…").on_click(|_, _, cx| crate::classic::shell::move_cache(true, cx))),
                 )]),
+                group("About"),
+                card(vec![
+                    row("Accounts", "Switch, add or remove the accounts on this PC.", Button::new("set-accounts", "Manage…").on_click(|_, _, cx| crate::classic::shell::open_accounts(cx))),
+                    {
+                        let me = cx.entity().downgrade();
+                        row(
+                            SharedString::from(format!("taqueria {}", env!("CARGO_PKG_VERSION"))),
+                            "New versions also show up on their own.",
+                            Button::new("set-check-update", if app.update_checking { "Checking…" } else { "Check for updates" }).on_click(move |_, _, cx| drop(me.update(cx, |a, cx| a.check_updates(cx)))),
+                        )
+                    },
+                ]),
             ]
         }
         Section::Voice => {

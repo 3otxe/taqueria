@@ -325,6 +325,11 @@ pub fn overlay_done(cx: &mut gpui_kit::App) {
     });
 }
 
+/// A newer release, downloaded and verified: (version, setup, notes). Blocking.
+fn newer_release() -> Result<Option<(String, std::path::PathBuf, Vec<String>)>, String> {
+    net::update::check()?.map(|r| net::update::download(&r).map(|p| (r.version, p, r.notes))).transpose()
+}
+
 /// The "Switch accounts" dialog.
 pub fn open_accounts(cx: &mut gpui_kit::App) {
     let Some(app) = cx.try_global::<Navigator>().map(|n| n.app.clone()) else { return };
@@ -418,6 +423,10 @@ pub struct AppView {
     quick_pick: Option<Entity<crate::classic::widgets::Sheet>>,
     /// "Switch accounts" dialog.
     accounts_open: bool,
+    /// The account whose "Remove" was clicked once.
+    account_remove: Option<String>,
+    /// "Check for updates" is on its way.
+    pub(crate) update_checking: bool,
     /// Mouse back / forward stacks; `navigating` while a history move replays a place.
     back: Vec<Place>,
     fwd: Vec<Place>,
@@ -531,6 +540,8 @@ impl AppView {
             archive: None,
             quick_pick: None,
             accounts_open: false,
+            account_remove: None,
+            update_checking: false,
             onboard: crate::classic::settings::onboard_step(),
             back: Vec::new(),
             fwd: Vec::new(),
@@ -964,9 +975,7 @@ impl AppView {
             }
             cx.background_executor().timer(std::time::Duration::from_secs(30)).await;
             loop {
-                let got = cx
-                    .background_spawn(async { net::update::check().and_then(|r| r.map(|r| net::update::download(&r).map(|p| (r.version.clone(), p, r.notes.clone()))).transpose()) })
-                    .await;
+                let got = cx.background_spawn(async { newer_release() }).await;
                 match got {
                     Ok(Some(ready)) => {
                         let _ = this.update(cx, |v, cx| {
@@ -982,6 +991,37 @@ impl AppView {
                 cx.background_executor().timer(std::time::Duration::from_secs(6 * 3600)).await;
             }
         }));
+    }
+
+    /// "Check for updates": the same check, now, and it says how it went.
+    pub(crate) fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if self.update_ready.is_some() {
+            self.update_prompt = true;
+            return cx.notify();
+        }
+        if std::mem::replace(&mut self.update_checking, true) {
+            return;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let got = cx.background_spawn(async { newer_release() }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.update_checking = false;
+                match got {
+                    Ok(Some(ready)) => {
+                        v.update_ready = Some(ready);
+                        v.update_prompt = true;
+                    }
+                    Ok(None) => crate::nav::toast(cx, "You're on the latest version", format!("taqueria {}", env!("CARGO_PKG_VERSION")), 0),
+                    Err(e) => {
+                        eprintln!("[update] {e}");
+                        crate::nav::toast(cx, "Couldn't check for updates", "Try again in a moment.", 3);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn start_health_watch(&mut self, cx: &mut Context<Self>) {
@@ -1078,6 +1118,8 @@ impl AppView {
                 let name = if here { me.username.to_string() } else if username.is_empty() { "Account".to_owned() } else { username.clone() };
                 let row = ui::Pressable::new(gpui_kit::ElementId::Name(format!("acct-{id}").into()))
                     .radius(radius::LG)
+                    .flex_1()
+                    .min_w_0()
                     .h(px(56.))
                     .px_3()
                     .flex()
@@ -1085,9 +1127,33 @@ impl AppView {
                     .items_center()
                     .gap_3()
                     .child(if here { user_avatar(&me, 40., window, cx).into_any_element() } else { div().size(px(40.)).rounded(radius::FULL).bg(t.surface3).flex().items_center().justify_center().type_style(Type::BodyStrong).text_color(t.text).child(name.chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element() })
-                    .child(div().flex_1().type_style(Type::BodyStrong).text_color(t.text).child(name))
+                    .child(div().flex_1().min_w_0().truncate().type_style(Type::BodyStrong).text_color(t.text).child(name))
                     .when(here, |d| d.child(icon("circle-check", 20., t.accent)));
-                if here { row.into_any_element() } else { row.on_click(switch(id)).into_any_element() }
+                if here {
+                    return div().flex().child(row).into_any_element();
+                }
+                // Two clicks: removing deletes its sign-in.
+                let sure = self.account_remove.as_ref() == Some(&id);
+                let gone = id.clone();
+                let remove = ui::Pressable::new(gpui_kit::ElementId::Name(format!("acct-remove-{id}").into()))
+                    .radius(radius::FULL)
+                    .h(px(32.))
+                    .px(px(12.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(div().type_style(Type::Callout).text_color(if sure { t.danger } else { t.text_secondary }).child(if sure { "Remove from this PC?" } else { "Remove" }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.account_remove.as_ref() == Some(&gone) {
+                            this.account_remove = None;
+                            crate::classic::settings::forget_account(&gone);
+                            crate::classic::settings::delete_removed();
+                        } else {
+                            this.account_remove = Some(gone.clone());
+                        }
+                        cx.notify();
+                    }));
+                div().flex().items_center().gap_1().child(row.on_click(switch(id))).child(remove).into_any_element()
             })
             .collect();
         let new_id = format!("a{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
@@ -1103,6 +1169,7 @@ impl AppView {
                 .justify_center()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.accounts_open = false;
+                    this.account_remove = None;
                     cx.notify();
                 }))
                 .child(
@@ -1397,6 +1464,7 @@ impl AppView {
             e.update(cx, |e, cx| e.close(cx));
         } else if self.accounts_open {
             self.accounts_open = false;
+            self.account_remove = None;
         } else if self.more_open {
             self.more_open = false;
         } else if self.section == Section::Messages && self.messages.update(cx, |m, cx| m.drop_attachment(cx)) {
@@ -2166,6 +2234,21 @@ impl AppView {
                     cx.notify();
                 }))
             })
+            .child({
+                let on = crate::classic::settings::message_sound();
+                row("set-sound", "Message sound", if on { "On: new messages play a sound" } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::classic::settings::set("message_sound", !on);
+                    cx.notify();
+                }))
+            })
+            .when(crate::classic::settings::message_sound(), |d| {
+                let on = crate::classic::settings::fahh();
+                d.child(row("set-fahh", "Fahh", if on { "On: about one message in ten goes fahh" } else { "Off: always the normal sound" }).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::classic::settings::set("fahh", !on);
+                    cx.notify();
+                })))
+            })
+            .child(row("set-check-update", "Check for updates", &if self.update_checking { "Checking…".to_owned() } else { format!("You have taqueria {}", env!("CARGO_PKG_VERSION")) }).on_click(cx.listener(|this, _, _, cx| this.check_updates(cx))))
             .child(div().type_style(Type::Micro).text_color(t.text_tertiary).mt_4().child("VOICE"))
             .child({
                 let key = crate::classic::settings::ptt_key();

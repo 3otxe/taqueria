@@ -381,6 +381,11 @@ impl Ink {
         } else {
             (text, oklch(0.32, bc, bh, 1.), oklch(0.12, bc, bh, 1.), white(1.))
         };
+        // The faintest text firms up until it reads (>= 4.5:1) on the window and the page.
+        let mut faint = 0.42 + 0.14 * k;
+        while [window, page].iter().any(|bg| contrast(mix(*bg, text, faint), *bg) < 4.5) && faint < 0.9 {
+            faint += 0.01;
+        }
         // See-through surfaces are the same colours thinned out, so every base keeps its lean.
         let shows = |from: SeeThrough| s.effect != Effect::Solid && (s.see_through == SeeThrough::Everything || s.see_through == from);
         let (side_a, card_a) = if dark { (0.44, 0.22) } else { (0.55, 0.35) };
@@ -406,8 +411,8 @@ impl Ink {
             scrim: black(if dark { 0.55 } else { 0.32 }),
             scrim_viewer: Hsla { a: 0.94, ..window },
             text,
-            text2: text.opacity(0.56 + 0.16 * k),
-            text3: text.opacity(0.42 + 0.14 * k),
+            text2: text.opacity((0.56 + 0.16 * k).max(faint + 0.08)),
+            text3: text.opacity(faint),
             text_off: text.opacity(0.28),
             accent,
             accent_hover: oklch(if dark { 0.75 } else { 0.50 }, ac, ah, 1.),

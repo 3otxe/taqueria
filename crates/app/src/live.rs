@@ -1283,6 +1283,7 @@ fn cache_path(account: &str, what: &str) -> Option<std::path::PathBuf> {
 }
 
 fn save_cache(what: &str, v: &serde_json::Value) {
+    let Ok(_io) = crate::settings::CACHE_IO.try_read() else { return };
     let Some(p) = cache_path(&crate::settings::account(), what) else { return };
     let _ = std::fs::create_dir_all(p.parent().unwrap());
     // Write then rename, so a crash mid-write never leaves a half file to parse next launch.
@@ -1293,6 +1294,7 @@ fn save_cache(what: &str, v: &serde_json::Value) {
 }
 
 fn load_cache(what: &str) -> Option<serde_json::Value> {
+    let _io = crate::settings::CACHE_IO.try_read().ok()?;
     serde_json::from_slice(&std::fs::read(cache_path(&crate::settings::account(), what)?).ok()?).ok()
 }
 

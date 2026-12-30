@@ -19,6 +19,11 @@ const TAU: f32 = 0.045;
 /// A next step this late isn't coming: gpui can drop what was to run on the next frame.
 const LOST: Duration = Duration::from_millis(150);
 
+/// Ctrl + wheel zooms a step per this many px: about one notch.
+const ZOOM_STEP: f32 = 40.;
+
+thread_local!(static ZOOMING: Cell<f32> = const { Cell::new(0.) });
+
 #[derive(Default)]
 struct Glide {
     /// Pixels still to scroll.
@@ -98,7 +103,21 @@ pub fn hook() -> impl IntoElement {
                 }
             });
             window.on_mouse_event(|e: &ScrollEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture || REPLAYING.get() || e.delta.precise() || e.modifiers.control {
+                if phase != DispatchPhase::Capture || REPLAYING.get() {
+                    return;
+                }
+                if e.modifiers.control {
+                    cx.stop_propagation();
+                    let turned = ZOOMING.get() + e.delta.pixel_delta(window.line_height()).y.as_f32();
+                    let step = turned.abs() >= ZOOM_STEP;
+                    ZOOMING.set(if step { 0. } else { turned });
+                    if step {
+                        let action: Box<dyn gpui_kit::Action> = if turned > 0. { Box::new(super::shell::ZoomIn) } else { Box::new(super::shell::ZoomOut) };
+                        window.dispatch_action(action, cx);
+                    }
+                    return;
+                }
+                if e.delta.precise() {
                     return;
                 }
                 cx.stop_propagation();

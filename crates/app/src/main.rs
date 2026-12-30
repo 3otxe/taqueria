@@ -165,6 +165,7 @@ fn start_live() -> live::InstagramDataSource {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(mock::NOW, |d| d.as_secs() as i64);
     mock::set_now(now);
     mock::set_utc_offset(net::local_utc_offset());
+    settings::finish_removals();
     let net = net::Net::start(settings::profile_dir(net::Net::default_profile_dir(), &settings::account()), |event| {
         if let net::Event::NewMessage { thread } = &event {
             eprintln!("[rt] message {:?}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 100_000).unwrap_or(0));

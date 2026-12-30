@@ -129,6 +129,16 @@ pub fn tray() -> bool {
     read()["tray"].as_bool().unwrap_or(true)
 }
 
+/// New messages play a sound (default on).
+pub fn message_sound() -> bool {
+    read()["message_sound"].as_bool().unwrap_or(true)
+}
+
+/// Now and then that sound is the "fahh" (default on).
+pub fn fahh() -> bool {
+    read()["fahh"].as_bool().unwrap_or(true)
+}
+
 /// Calm feed: no reels or videos, no suggested posts or people (default off).
 pub fn calm_feed() -> bool {
     read()["calm_feed"].as_bool().unwrap_or(false)
@@ -238,6 +248,10 @@ pub fn set_download_dir(dir: Option<PathBuf>) {
     set_str("download_dir", &dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default());
 }
 
+/// Held for reading by whoever uses the disk cache, for writing while it moves. Users only ever
+/// `try_read`: during a move they do without the disk instead of waiting for it.
+pub static CACHE_IO: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// Move the cache into `<picked>\taqueria-cache` (or back to the default with `None`). Blocking:
 /// files move by rename on the same drive, else copy then delete. Returns the new folder.
 pub fn move_cache(picked: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -250,7 +264,12 @@ pub fn move_cache(picked: Option<PathBuf>) -> Result<PathBuf, String> {
         return Err("That folder is inside the current cache".into());
     }
     std::fs::create_dir_all(&new).map_err(|e| format!("Can't use that folder: {e}"))?;
-    move_tree(&old, &new).map_err(|e| format!("Moving the cache failed: {e}"))?;
+    let _io = CACHE_IO.write().unwrap_or_else(|e| e.into_inner());
+    if let Err(e) = move_tree(&old, &new) {
+        // What did move goes back, so the cache isn't split over two folders.
+        let _ = move_tree(&new, &old);
+        return Err(format!("Moving the cache failed: {e}"));
+    }
     let mut v = read();
     v["cache_dir"] = if new == default_cache_dir() { serde_json::Value::Null } else { new.to_string_lossy().into_owned().into() };
     write(&v);
@@ -270,7 +289,10 @@ fn move_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()
             std::fs::create_dir_all(&dst)?;
             move_tree(&src, &dst)?;
         } else if std::fs::rename(&src, &dst).is_err() {
-            std::fs::copy(&src, &dst)?;
+            if let Err(e) = std::fs::copy(&src, &dst) {
+                let _ = std::fs::remove_file(&dst);
+                return Err(e);
+            }
             let _ = std::fs::remove_file(&src);
         }
     }
@@ -285,14 +307,20 @@ pub fn profile_dir(base: std::path::PathBuf, id: &str) -> std::path::PathBuf {
 /// Accounts you've signed in to here: (id, username).
 pub fn accounts() -> Vec<(String, String)> {
     let mut list: Vec<(String, String)> = read()["accounts"].as_array().into_iter().flatten().filter_map(|a| Some((a["id"].as_str()?.to_owned(), a["username"].as_str().unwrap_or("").to_owned()))).collect();
-    if !list.iter().any(|(id, _)| id == "main") {
-        list.insert(0, ("main".into(), String::new()));
+    // The one running, before it has signed in.
+    let me = account();
+    if !list.iter().any(|(id, _)| *id == me) && !is_removed(&me) {
+        list.insert(0, (me, String::new()));
     }
     list
 }
 
 /// Remember which username an account id is signed in as.
 pub fn remember_account(id: &str, username: &str) {
+    // Logged out, about to quit.
+    if is_removed(id) {
+        return;
+    }
     let mut list = accounts();
     match list.iter_mut().find(|(i, _)| i == id) {
         Some(a) if a.1 == username => return,
@@ -301,16 +329,90 @@ pub fn remember_account(id: &str, username: &str) {
     }
     let mut v = read();
     v["accounts"] = list.iter().map(|(id, u)| serde_json::json!({ "id": id, "username": u })).collect::<Vec<_>>().into();
+    // The account a plain launch opened is gone: open this one.
+    let default = default_account();
+    if !list.iter().any(|(i, _)| *i == default) {
+        v["default_account"] = id.into();
+    }
     write(&v);
 }
 
-/// Drop an account from the saved list (its WebView2 profile stays on disk).
+/// Remove an account from this PC: its place in the list, what's cached, and its sign-in (the
+/// WebView2 profile, deleted by [`delete_removed`] once nothing uses it).
 pub fn forget_account(id: &str) {
     let list: Vec<_> = accounts().into_iter().filter(|(i, _)| i != id).collect();
     let mut v = read();
     v["accounts"] = list.iter().map(|(id, u)| serde_json::json!({ "id": id, "username": u })).collect::<Vec<_>>().into();
+    let mut gone = removed();
+    if !gone.iter().any(|g| g == id) {
+        gone.push(id.to_owned());
+    }
+    v["removed_accounts"] = gone.into();
+    if let Some(picks) = v["quick_send"].as_object_mut() {
+        picks.remove(id);
+    }
+    if default_account() == id {
+        v["default_account"] = list.first().map_or("main", |(i, _)| i.as_str()).into();
+    }
     write(&v);
     crate::live::drop_cache(id);
+}
+
+/// Removed accounts whose sign-in may still be on disk.
+fn removed() -> Vec<String> {
+    read()["removed_accounts"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).map(str::to_owned).collect()
+}
+
+fn is_removed(id: &str) -> bool {
+    removed().iter().any(|g| g == id)
+}
+
+/// Delete the sign-ins of removed accounts. Windows keeps a profile's files open for a moment after
+/// its taqueria quits, so this retries.
+fn delete_profiles(ids: Vec<String>) {
+    // The demo's accounts are made up; the folder is your real one.
+    if crate::demo::on() {
+        return;
+    }
+    for id in ids {
+        let dir = profile_dir(net::Net::default_profile_dir(), &id);
+        for _ in 0..20 {
+            if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if dir.exists() {
+            eprintln!("[settings] couldn't delete the sign-in of a removed account, trying again next start");
+        }
+    }
+}
+
+/// An account was just removed: delete its sign-in in the background.
+pub fn delete_removed() {
+    let me = account();
+    let ids: Vec<String> = removed().into_iter().filter(|id| *id != me).collect();
+    if !ids.is_empty() {
+        std::thread::spawn(move || delete_profiles(ids));
+    }
+}
+
+/// At startup, before the browser opens a profile: finish removing accounts.
+pub fn finish_removals() {
+    let gone = removed();
+    if gone.is_empty() {
+        return;
+    }
+    // Opened again under a removed id (a plain launch with no account left): it starts signed out.
+    let me = account();
+    if gone.contains(&me) {
+        delete_profiles(vec![me.clone()]);
+    }
+    let left: Vec<String> = gone.into_iter().filter(|id| *id != me && profile_dir(net::Net::default_profile_dir(), id).exists()).collect();
+    let mut v = read();
+    v["removed_accounts"] = left.into();
+    write(&v);
+    delete_removed();
 }
 
 /// Restart Lumen signed in as account `id` (a new id: Instagram's sign-in opens for it).
@@ -357,4 +459,45 @@ pub fn set_quick_send(picks: Vec<serde_json::Value>) {
     let mut v = read();
     v["quick_send"][account()] = picks.into();
     write(&v);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removing_an_account_deletes_its_sign_in() {
+        let tmp = std::env::temp_dir().join(format!("taqueria-test-{}", std::process::id()));
+        // SAFETY: only this test changes the environment, before it reads or writes any setting.
+        unsafe { std::env::set_var("LOCALAPPDATA", &tmp) };
+        let base = net::Net::default_profile_dir();
+        assert!(base.starts_with(&tmp));
+        let (a1, a2) = (profile_dir(base.clone(), "a1"), profile_dir(base.clone(), "a2"));
+        for d in [&base, &a1, &a2] {
+            std::fs::create_dir_all(d.join("Default")).unwrap();
+        }
+        // Running as main; a1 is what a plain launch opens.
+        write(&serde_json::json!({}));
+        assert_eq!(account(), "main");
+        write(&serde_json::json!({ "default_account": "a1", "accounts": [{ "id": "main", "username": "alex" }, { "id": "a1", "username": "sam" }, { "id": "a2", "username": "kim" }], "quick_send": { "a1": [] } }));
+
+        forget_account("a1");
+        delete_profiles(removed());
+        assert!(!a1.exists() && a2.exists() && base.exists());
+        assert_eq!(accounts().into_iter().map(|a| a.0).collect::<Vec<_>>(), ["main", "a2"]);
+        assert_eq!(default_account(), "main");
+        assert!(read()["quick_send"]["a1"].is_null());
+
+        // The first account can go too, and stays gone while its taqueria is still quitting.
+        forget_account("main");
+        remember_account("main", "alex");
+        assert_eq!(accounts().into_iter().map(|a| a.0).collect::<Vec<_>>(), ["a2"]);
+        assert_eq!(default_account(), "a2");
+        // Opened again under that id: signed out, and an account like any other.
+        finish_removals();
+        assert!(!base.exists() && a2.exists());
+        remember_account("main", "new");
+        assert!(accounts().contains(&("main".into(), "new".into())));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

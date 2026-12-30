@@ -265,7 +265,7 @@ pub fn set_start_with_windows(on: bool) -> Result<(), String> {
 
 /// Hide WebView2's own "… is sharing your screen · Stop sharing / Hide" bar (what its Hide link
 /// does). Only visible top-level windows of taqueria's own WebView2 processes. `true` once hidden.
-/// shortcut: matches the English title only, match by window size too if other languages need it.
+/// The title is English on every Windows: `host::create` sets the browser's language.
 pub fn hide_share_bar() -> bool {
     struct Find {
         pids: Vec<u32>,

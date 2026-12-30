@@ -34,7 +34,7 @@ unsafe fn add_probe(wv: &ICoreWebView2) {
     }
 }
 /// Instagram's own web app runs here, hidden, only so its chat socket pushes "new activity" to Lumen.
-const REALTIME_URL: &str = "https://www.instagram.com/direct/inbox/";
+const REALTIME_URL: &str = "https://www.instagram.com/direct/inbox/?hl=en";
 const IDLE_URL: &str = "https://www.instagram.com/robots.txt";
 const LOGIN_URL: &str = "https://www.instagram.com/accounts/login/";
 const LOGIN_SIZE: (i32, i32) = (460, 720);
@@ -44,7 +44,7 @@ const LOGIN_SIZE: (i32, i32) = (460, 720);
 /// The realtime page is never on screen: keep its timers (socket keepalives) from being throttled.
 /// `creen` auto-picks the whole screen for a call's screen share (no picker can show on a hidden
 /// page): it matches "Entire screen" and "Screen 1" by substring.
-/// shortcut: English screen names only, capture natively (Windows.Graphics.Capture) if other languages need it.
+/// English screen names: `create` sets the browser's language.
 const BROWSER_ARGS: &str = "--js-flags=--lite-mode --disable-gpu --disable-gpu-compositing --in-process-gpu --renderer-process-limit=1 --enable-features=NetworkServiceInProcess2 --disable-features=msEdgeTranslate,IntensiveWakeUpThrottling,BackgroundVideoTrackOptimization,BackgroundVideoPauseOptimization --disable-background-timer-throttling --disable-renderer-backgrounding --autoplay-policy=no-user-gesture-required --auto-select-desktop-capture-source=creen";
 
 type Reply = Sender<Result<Response, String>>;
@@ -120,7 +120,11 @@ fn create(profile_dir: &std::path::Path) -> Result<Host, String> {
     let options = CoreWebView2EnvironmentOptions::default();
     // LUMEN_WEBVIEW2_ARGS overrides the flags, for memory experiments without a rebuild.
     let args = std::env::var("LUMEN_WEBVIEW2_ARGS").unwrap_or_else(|_| BROWSER_ARGS.into());
-    unsafe { options.set_additional_browser_arguments(args) };
+    unsafe {
+        options.set_additional_browser_arguments(args);
+        // Calls and screen sharing find Instagram's buttons and Edge's own bar by their English text.
+        options.set_language("en-US".into());
+    }
     let options: ICoreWebView2EnvironmentOptions = options.into();
     let folder = CoTaskMemPWSTR::from(profile_dir.to_string_lossy().as_ref());
     let (tx, rx) = std::sync::mpsc::channel();
