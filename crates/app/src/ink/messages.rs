@@ -44,6 +44,9 @@ impl MessagesView {
             .w(px(list_w))
             .h_full()
             .flex_shrink_0()
+            // Its own card once the window effect shows around it; on a solid window, the same colour.
+            .rounded(px(radius::R12))
+            .bg(i.list)
             .flex()
             .flex_col()
             .when(self.requests, |d| d.child(self.ink_requests(window, cx)))
@@ -53,7 +56,7 @@ impl MessagesView {
             .min_w_0()
             .h_full()
             .rounded(px(radius::R12))
-            .bg(i.page)
+            .bg(i.card)
             .border_1()
             .border_color(i.edge)
             .overflow_hidden()
@@ -321,16 +324,19 @@ impl MessagesView {
         let solid = |c: gpui_kit::Hsla| ui::ink::theme::mix(base, gpui_kit::Hsla { a: 1., ..c }, c.a);
         let (rest, over) = if selected { (solid(i.selected), solid(i.selected)) } else { (base, solid(i.hover)) };
         let ramp = |c: gpui_kit::Hsla| gpui_kit::linear_gradient(90., gpui_kit::linear_color_stop(c.opacity(0.), 0.), gpui_kit::linear_color_stop(c, 1.));
+        // Nothing to fade into over a see-through list: there the name ends in "…".
+        let fades = self.dock || i.list.a >= 1.;
         let name_el = div()
             .flex_1()
             .min_w_0()
             .relative()
             .overflow_hidden()
             .whitespace_nowrap()
+            .when(!fades, |d| d.text_ellipsis())
             .ink(T::BodyStrong)
             .text_color(i.text)
             .child(thread_name(cx, &thread))
-            .child(div().absolute().top_0().bottom_0().right_0().w(px(24.)).bg(ramp(rest)).group_hover("inbox-row", move |s| s.bg(ramp(over))));
+            .when(fades, |d| d.child(div().absolute().top_0().bottom_0().right_0().w(px(24.)).bg(ramp(rest)).group_hover("inbox-row", move |s| s.bg(ramp(over)))));
         let row_id = ElementId::NamedInteger("inbox-row".into(), id);
         let el = div()
             .id(row_id.clone())
@@ -880,7 +886,7 @@ impl MessagesView {
             .px(px(10.))
             .pt(px(8.))
             .pb(px(10.))
-            .bg(i.window)
+            .bg(i.bar)
             .border_t_1()
             .border_color(i.edge)
             .children(picker)
@@ -967,7 +973,7 @@ impl MessagesView {
                         .w(px(W))
                         .h_full()
                         .rounded(px(radius::R12))
-                        .bg(i.page)
+                        .bg(i.side)
                         .border_1()
                         .border_color(i.edge)
                         .overflow_hidden()

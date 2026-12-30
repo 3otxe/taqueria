@@ -2331,7 +2331,8 @@ impl Render for AppView {
             .relative()
             .font_family(ui::font())
             .text_color(t.text)
-            .bg(t.bg_window)
+            // With a window effect on, the new shell's own cards are the background.
+            .when(!self.embedded || ui::ink::ink().backdrop.a >= 1., |d| d.bg(t.bg_window))
             .on_action(cx.listener(|this, _: &TogglePalette, w, cx| this.toggle_palette(w, cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, w, cx| this.set_zoom(ui::zoom::step(1), w, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, w, cx| this.set_zoom(ui::zoom::step(-1), w, cx)))

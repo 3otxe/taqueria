@@ -3263,7 +3263,8 @@ impl MessagesView {
                                         .relative()
                                         .when(folded, |d| d.max_h(px(12. * 20.)).overflow_hidden())
                                         .child(text_el)
-                                        .when(folded, |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(30.)).bg(gpui_kit::linear_gradient(180., gpui_kit::linear_color_stop(solid.opacity(0.), 0.), gpui_kit::linear_color_stop(solid, 1.))))),
+                                        // A see-through page has no one colour to fade into: just cut there.
+                                        .when(folded && (mine || under.card.a >= 1.), |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(30.)).bg(gpui_kit::linear_gradient(180., gpui_kit::linear_color_stop(solid.opacity(0.), 0.), gpui_kit::linear_color_stop(solid, 1.))))),
                                 )
                                 .child(
                                     div()
