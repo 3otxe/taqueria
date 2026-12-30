@@ -4,11 +4,13 @@
 //! replaced one by one in the next phases.
 
 mod columns;
+pub(crate) mod effect;
 mod messages;
 mod notifications;
 #[cfg(feature = "demo")]
 mod kitchen;
 mod palette;
+pub(crate) mod quick_send;
 pub(crate) mod settings;
 
 use gpui_kit::{
@@ -34,10 +36,15 @@ actions!(ink, [TogglePalette, Dismiss, ToggleMode, GoHome, GoExplore, GoReels, G
 
 /// Change the theme (saved), crossfading every token.
 pub fn set_theme(f: impl FnOnce(&mut ui::ink::theme::Spec), cx: &mut App) {
-    let mut s = ui::ink::theme::spec();
+    let was = ui::ink::theme::spec();
+    let mut s = was;
     f(&mut s);
-    ui::ink::theme::set_spec(s, true);
+    // Windows swaps its material at once, so the surfaces over it do too.
+    ui::ink::theme::set_spec(s, (s.effect, s.see_through) == (was.effect, was.see_through));
     crate::settings::save_ink_spec(s);
+    if (s.effect, s.mode) != (was.effect, was.mode) {
+        crate::reapply_effect(cx);
+    }
     cx.refresh_windows();
 }
 
@@ -173,7 +180,7 @@ impl Shell {
                 }
             }
             // Screens that answer these arrive with the messages / profile phases.
-            crate::nav::Req::OpenThread(_) | crate::nav::Req::ReloadProfile | crate::nav::Req::Jump(_) => {}
+            crate::nav::Req::DropToast(_) | crate::nav::Req::OpenThread(_) | crate::nav::Req::ReloadProfile | crate::nav::Req::Jump(_) => {}
         });
         let handle = ShellHandle(cx.entity().downgrade(), window.window_handle());
         cx.set_global(handle);
@@ -187,6 +194,10 @@ impl Shell {
                 cx.defer(move |cx| {
                     let _ = t.update(cx, |t, cx| t.push(title, body, Tone::from_kind(kind), action.map(|(l, a)| (l, std::rc::Rc::new(move |_: &mut Window, cx: &mut App| a(cx)) as ui::ink::overlay::Act)), cx));
                 });
+            }
+            crate::nav::Req::DropToast(title) => {
+                let t = t.clone();
+                cx.defer(move |cx| drop(t.update(cx, |t, cx| t.dismiss_titled(&title, cx))));
             }
             crate::nav::Req::OpenThread(id) => crate::classic::shell::open_thread(cx, id),
             crate::nav::Req::Front => crate::classic::shell::bring_to_front(cx),
@@ -740,6 +751,7 @@ impl Shell {
             Run::Base(b) => set_theme(|s| s.base = b, cx),
             Run::Accent(a) => set_theme(|s| s.accent = a, cx),
             Run::Contrast(k) => set_theme(|s| s.contrast = k, cx),
+            Run::Effect(e) => set_theme(|s| s.effect = e, cx),
             Run::PersonProfile(user) => crate::classic::shell::open_profile(cx, user),
             Run::Collection(key) => crate::classic::shell::open_collection(cx, key),
             Run::ClearRecent => {}
@@ -812,7 +824,6 @@ impl Shell {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .bg(i.window)
             // Back / forward through screens (mouse 4 / 5 too); outside the drag area so they click.
             .child(div().pl(px(6.)).flex().items_center().gap(px(2.)).children([(false, "nav-back", "chevron-left", "Back", back), (true, "nav-fwd", "chevron-right", "Forward", fwd)].map(|(forward, id, icon, label, can)| {
                 div().when(!can, |d| d.opacity(0.4)).child(IconButton::new(id, icon).size(28.).on_surface(i.window).tooltip(label).on_click(cx.listener(move |this, _, w, cx| {
@@ -897,7 +908,7 @@ impl Render for Shell {
             .relative()
             .flex()
             .flex_col()
-            .bg(i.window)
+            .bg(i.backdrop)
             .font_family(ui::ink::FONT)
             .text_color(i.text)
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| this.toggle_palette(window, cx)))
@@ -1012,16 +1023,17 @@ impl Shell {
         let dw = if takeover { area_w } else { self.detail_w };
         let main_w = if takeover { area_w } else { (area_w - (dw + columns::GAP) * p).max(0.) };
         ui::ink::theme::set_page_width(main_w);
-        let card = |d: gpui_kit::Div| d.rounded(px(radius::R12)).bg(ink().page).border_1().border_color(ink().edge).overflow_hidden();
+        let card = |d: gpui_kit::Div, fill: gpui_kit::Hsla| d.rounded(px(radius::R12)).bg(fill).border_1().border_color(ink().edge).overflow_hidden();
         // Messages lays out its own columns (inbox on the window, chat and details on cards).
         let bare = self.place == Place::Messages;
         let frame = div().absolute().left_0().top_0().bottom(px(4.)).w(px(main_w));
-        let page = if bare { frame } else { card(frame) }.child(div().size_full().relative().top(px(shift)).opacity(s).child(self.body(cx)));
+        let page = if bare { frame } else { card(frame, i.card) }.child(div().size_full().relative().top(px(shift)).opacity(s).child(self.body(cx)));
         let left = if takeover { area_w * (1. - p) } else { main_w + columns::GAP };
         let c = self.detail_c.value();
         let detail = (p > 0.001).then(|| {
             // Laid out at its full width and clipped while the space opens: nothing inside squeezes.
-            let frame = card(div().absolute().top_0().bottom(px(4.)).left(px(left)).w(px(dw)));
+            // Over the page (a narrow window), it has to cover it.
+            let frame = card(div().absolute().top_0().bottom(px(4.)).left(px(left)).w(px(dw)), if takeover { i.page } else { i.side });
             frame
                 .flex()
                 .flex_col()
@@ -1053,33 +1065,39 @@ pub(crate) fn appearance(window: &mut Window, cx: &mut App) -> AnyElement {
     div().w(px(640.)).child(settings::card(appearance_rows(window, cx))).into_any_element()
 }
 
-/// Which interface, and the theme's four inputs.
+/// Which interface, and the theme's inputs.
 pub(crate) fn appearance_rows(window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
-    use ui::ink::theme::{Accent, Base};
+    use ui::ink::theme::{Accent, Base, Effect, SeeThrough};
     let i = ink();
     let spec = ui::ink::theme::spec();
     let row = |label: &'static str, hint: &'static str, control: AnyElement| settings::row(label, hint, control);
     let accents = div()
         .flex()
+        .items_center()
         .gap(px(8.))
         .children(Accent::ALL.map(|a| {
             let on = spec.accent == a;
             let el = div()
                 .id(SharedString::from(format!("accent-{}", a.key())))
-                .size(px(28.))
-                .p(px(3.))
+                .h(px(28.))
                 .rounded(px(radius::FULL))
                 .border_2()
                 .border_color(if on { i.text } else { gpui_kit::transparent_black() })
                 .hover(|s| s.border_color(ink().edge_strong))
                 .role(gpui_kit::Role::Button)
                 .aria_label(a.label())
-                .child(div().size_full().rounded(px(radius::FULL)).bg(a.swatch()))
+                .map(|d| match a {
+                    // A setting more than a colour, so it's named; the dot is Windows' accent right now.
+                    Accent::Windows => d.px(px(10.)).flex().items_center().gap(px(7.)).bg(i.wash2).child(div().size(px(10.)).rounded(px(radius::FULL)).bg(a.swatch())).child(div().ink(T::Body).font_weight(gpui_kit::FontWeight::MEDIUM).text_color(if on { i.text } else { i.text2 }).child("Auto")),
+                    _ => d.w(px(28.)).p(px(3.)).child(div().size_full().rounded(px(radius::FULL)).bg(a.swatch())),
+                })
                 .on_click(move |_, _, cx| set_theme(|s| s.accent = a, cx));
-            ui::ink::tooltip(el, Some(a.label().into()), None)
+            let el = ui::ink::tooltip(el, Some(if a == Accent::Windows { "Same as Windows".into() } else { a.label().into() }), None);
+            div().flex().items_center().gap(px(8.)).child(el).when(a == Accent::Windows, |d| d.child(div().w(px(1.)).h(px(16.)).bg(i.edge_strong)))
         }))
         .into_any_element();
-    vec![
+    let effects: Vec<Effect> = effect::offered().collect();
+    let mut rows = vec![
         row(
             "Interface",
             "The classic look stays available; switch back any time",
@@ -1092,8 +1110,21 @@ pub(crate) fn appearance_rows(window: &mut Window, cx: &mut App) -> Vec<AnyEleme
         row("Mode", "Light or dark.", ui::ink::segmented("set-mode", &["Dark", "Light"], (spec.mode == Mode::Light) as usize, |ix, _, cx| set_theme(|s| s.mode = if ix == 0 { Mode::Dark } else { Mode::Light }, cx), window, cx)),
         row("Theme", "Every colour is generated from these.", ui::ink::segmented("set-base", &Base::ALL.map(|b| b.label()), Base::ALL.iter().position(|b| *b == spec.base).unwrap_or(0), |ix, _, cx| set_theme(|s| s.base = Base::ALL[ix], cx), window, cx)),
         row("Contrast", "How far text and edges stand apart.", ui::ink::segmented("set-contrast", &["Soft", "Normal", "High"], if spec.contrast < 0.3 { 0 } else if spec.contrast < 0.8 { 1 } else { 2 }, |ix, _, cx| set_theme(|s| s.contrast = [0.15, 0.5, 1.0][ix], cx), window, cx)),
-        row("Accent", "Marks what matters: unread, selection, likes.", accents),
-    ]
+        row("Accent", if spec.accent == Accent::Windows { "Follows your Windows accent, live." } else { "Marks what matters: unread, selection, likes." }, accents),
+        row(
+            "Window effect",
+            spec.effect.hint(),
+            ui::ink::segmented("set-effect", &effects.iter().map(|e| e.label()).collect::<Vec<_>>(), effects.iter().position(|e| *e == spec.effect).unwrap_or(0), move |ix, _, cx| set_theme(|s| s.effect = effects[ix], cx), window, cx),
+        ),
+    ];
+    if spec.effect != Effect::Solid {
+        rows.push(row(
+            "See-through",
+            spec.see_through.hint(),
+            ui::ink::segmented("set-see-through", &SeeThrough::ALL.map(|s| s.label()), SeeThrough::ALL.iter().position(|s| *s == spec.see_through).unwrap_or(0), |ix, _, cx| set_theme(|s| s.see_through = SeeThrough::ALL[ix], cx), window, cx),
+        ));
+    }
+    rows
 }
 
 /// The new shell's window and view, for opening its overlays from anywhere.

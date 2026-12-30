@@ -3,7 +3,10 @@
 //! texture of the size Lumen shows it at, read back to memory, and handed out as BGRA bytes.
 //! Audio-only playback (voice notes, music notes) is the same player without frames.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use windows::{
     Foundation::{TimeSpan, TypedEventHandler, Uri},
@@ -19,7 +22,7 @@ use windows::{
             Direct3D11::{
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
                 D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
-                ID3D11DeviceContext, ID3D11Texture2D,
+                ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
             },
             Dxgi::{Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC}, IDXGISurface},
         },
@@ -53,7 +56,11 @@ fn gpu() -> Option<&'static Mutex<Gpu>> {
         D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))
             .map_err(|e| eprintln!("[media] no Direct3D device: {e}"))
             .ok()?;
-        Some(Mutex::new(Gpu { device: device?, ctx: ctx? }))
+        let (device, ctx) = (device?, ctx?);
+        // Windows draws every player's frames with this device, from threads of its own. With two
+        // players at once (the next reel loading behind this one) that crashes without this.
+        let _ = ctx.cast::<ID3D11Multithread>().ok()?.SetMultithreadProtected(true);
+        Some(Mutex::new(Gpu { device, ctx }))
     })
     .as_ref()
 }
@@ -73,6 +80,10 @@ pub struct Player {
     frame: Arc<Mutex<Option<Frame>>>,
     /// Sequence number of the newest frame (0 before the first).
     seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Told to play while Windows still says paused: it needs a moment to start.
+    starting: AtomicBool,
+    /// Waits without the keyboard's media keys, which belong to what plays.
+    keyless: AtomicBool,
 }
 
 impl Player {
@@ -83,12 +94,15 @@ impl Player {
         Ok(p)
     }
 
-    /// Video drawn at `width × height` px (the frame is scaled into it). `on_frame` runs on a
-    /// Windows worker thread after each new frame; forward it, don't block.
+    /// Video drawn at `width × height` px (the frame is scaled into it), paused on its first frame
+    /// until [`Player::play`]. `on_frame` runs on a Windows worker thread after each new frame;
+    /// forward it, don't block.
     pub fn video(url: &str, width: u32, height: u32, looping: bool, on_frame: impl Fn() + Send + Sync + 'static) -> Result<Player, String> {
         let gpu = gpu().ok_or("no Direct3D device")?;
         let p = Self::open(url, looping)?;
         p.player.SetIsVideoFrameServerEnabled(true).map_err(|e| e.to_string())?;
+        let _ = p.player.CommandManager().and_then(|c| c.SetIsEnabled(false));
+        p.keyless.store(true, Ordering::Relaxed);
         let (width, height) = (width.clamp(16, 1920), height.clamp(16, 1920));
         let tex = unsafe { textures(gpu, width, height)? };
         let frame = p.frame.clone();
@@ -130,7 +144,6 @@ impl Player {
                 Ok(())
             }))
             .map_err(|e| e.to_string())?;
-        p.player.Play().map_err(|e| e.to_string())?;
         Ok(p)
     }
 
@@ -148,7 +161,7 @@ impl Player {
         player.SetSource(&MediaSource::CreateFromUri(&uri).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         player.SetIsLoopingEnabled(looping).map_err(|e| e.to_string())?;
         player.Play().map_err(|e| e.to_string())?;
-        Ok(Player { player, frame: Arc::default(), seq: Arc::default() })
+        Ok(Player { player, frame: Arc::default(), seq: Arc::default(), starting: AtomicBool::new(false), keyless: AtomicBool::new(false) })
     }
 
     fn open(url: &str, looping: bool) -> Result<Player, String> {
@@ -163,7 +176,7 @@ impl Player {
         let uri = Uri::CreateUri(&HSTRING::from(url)).map_err(|e| e.to_string())?;
         player.SetSource(&MediaSource::CreateFromUri(&uri).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         player.SetIsLoopingEnabled(looping).map_err(|e| e.to_string())?;
-        Ok(Player { player, frame: Arc::default(), seq: Arc::default() })
+        Ok(Player { player, frame: Arc::default(), seq: Arc::default(), starting: AtomicBool::new(false), keyless: AtomicBool::new(false) })
     }
 
     /// Take the newest frame (videos only); None until a newer one arrives. Moves the pixels out
@@ -178,15 +191,31 @@ impl Player {
     }
 
     pub fn play(&self) {
+        if self.keyless.swap(false, Ordering::Relaxed) {
+            // On another thread: Windows redraws the window while this waits for an answer, and gpui
+            // drops what was to run on the next frame when that comes in the middle of an update.
+            let player = self.player.clone();
+            std::thread::spawn(move || player.CommandManager().and_then(|c| c.SetIsEnabled(true)));
+        }
+        self.starting.store(true, Ordering::Relaxed);
         let _ = self.player.Play();
     }
 
     pub fn pause(&self) {
+        self.starting.store(false, Ordering::Relaxed);
         let _ = self.player.Pause();
     }
 
     pub fn is_playing(&self) -> bool {
-        self.player.PlaybackSession().and_then(|s| s.PlaybackState()).is_ok_and(|s| s == MediaPlaybackState::Playing || s == MediaPlaybackState::Opening || s == MediaPlaybackState::Buffering)
+        match self.player.PlaybackSession().and_then(|s| s.PlaybackState()) {
+            Ok(MediaPlaybackState::Playing) => {
+                self.starting.store(false, Ordering::Relaxed);
+                true
+            }
+            Ok(MediaPlaybackState::Opening | MediaPlaybackState::Buffering) => true,
+            Ok(MediaPlaybackState::Paused) => self.starting.load(Ordering::Relaxed),
+            _ => false,
+        }
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -225,8 +254,14 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        let _ = self.player.Pause();
-        let _ = self.player.Close();
+        // On another thread: closing can take Windows 0.3 s (many seconds for a video that's still
+        // opening), and the next reel slides in meanwhile.
+        let player = self.player.clone();
+        std::thread::spawn(move || {
+            let _ = player.SetIsMuted(true);
+            let _ = player.Pause();
+            let _ = player.Close();
+        });
     }
 }
 

@@ -102,6 +102,11 @@ pub fn url_seed(url: &str) -> u64 {
     seed
 }
 
+/// The link behind a [`url_seed`], to remember a picture between runs.
+pub fn seed_url(seed: u64) -> Option<String> {
+    urls().read().unwrap().get(&seed).cloned()
+}
+
 /// Seed for an API image that also lists smaller sizes: each display size downloads the smallest
 /// rendition that still covers it (a 300 px grid tile no longer pulls the 1080 px original).
 pub fn image_seed(img: &net::api::Image) -> u64 {
@@ -207,31 +212,41 @@ pub fn reset_disk_dir() {
     *DISK_DIR.lock().unwrap() = None;
 }
 
+/// Use the disk cache's folder, unless it's being moved right now.
+fn on_disk<T>(f: impl FnOnce(PathBuf) -> Option<T>) -> Option<T> {
+    let _io = crate::settings::CACHE_IO.try_read().ok()?;
+    f(disk_dir()?)
+}
+
 /// Encoded bytes of a CDN image: memory, then disk, then the network (which fills both).
 pub fn fetch(url: &str) -> Option<Arc<[u8]>> {
     let key = blob_key(url);
     if let Some(b) = blobs().lock().unwrap().get(key) {
         return Some(b);
     }
-    let path = disk_dir().map(|d| d.join(format!("{key:016x}")));
-    let on_disk = path.as_ref().and_then(|p| std::fs::read(p).ok()).filter(|b| !b.is_empty());
-    let bytes: Arc<[u8]> = match on_disk {
-        Some(b) => {
-            // Mark it recently used so the startup trim keeps it.
-            if let Some(f) = path.as_ref().and_then(|p| std::fs::File::options().write(true).open(p).ok()) {
-                let _ = f.set_modified(SystemTime::now());
-            }
-            b.into()
+    let name = format!("{key:016x}");
+    let saved = on_disk(|d| {
+        let p = d.join(&name);
+        let b = std::fs::read(&p).ok().filter(|b| !b.is_empty())?;
+        // Mark it recently used so the startup trim keeps it.
+        if let Ok(f) = std::fs::File::options().write(true).open(&p) {
+            let _ = f.set_modified(SystemTime::now());
         }
+        Some(b)
+    });
+    let bytes: Arc<[u8]> = match saved {
+        Some(b) => b.into(),
         None => {
             let b: Arc<[u8]> = net::cdn::get(url).ok()?.into();
             // Write then rename, so a crash never leaves a half file under the real name.
-            if let Some(p) = &path {
+            on_disk(|d| {
+                let p = d.join(&name);
                 let part = p.with_extension("part");
-                if std::fs::write(&part, &b).is_ok() && std::fs::rename(&part, p).is_err() {
+                if std::fs::write(&part, &b).is_ok() && std::fs::rename(&part, &p).is_err() {
                     let _ = std::fs::remove_file(&part);
                 }
-            }
+                Some(())
+            });
             b
         }
     };
@@ -243,14 +258,13 @@ pub fn fetch(url: &str) -> Option<Arc<[u8]>> {
 fn forget(url: &str) {
     let key = blob_key(url);
     blobs().lock().unwrap().remove(key);
-    if let Some(d) = disk_dir() {
-        let _ = std::fs::remove_file(d.join(format!("{key:016x}")));
-    }
+    on_disk(|d| std::fs::remove_file(d.join(format!("{key:016x}"))).ok());
 }
 
 /// Keep the disk cache under its budget: delete leftover partial files, then the least recently
 /// used files until it is back to 3/4 of the budget.
 fn trim_disk() {
+    let Ok(_io) = crate::settings::CACHE_IO.try_read() else { return };
     let Some(dir) = disk_dir() else { return };
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();

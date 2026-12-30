@@ -360,8 +360,11 @@ pub(crate) fn new_incoming<'a>(old: &[Thread], new: &'a [Thread]) -> Vec<&'a Thr
         .collect()
 }
 
+/// Instagram may hand a message back with other spacing, or an emoji with or without its
+/// "draw me in colour" mark (❤ / ❤️): still the same text.
 pub(crate) fn same_text(a: &Message, b: &Message) -> bool {
-    matches!((&a.body, &b.body), (MessageBody::Text(x), MessageBody::Text(y)) if x.trim() == y.trim())
+    let plain = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").replace(['\u{fe0e}', '\u{fe0f}'], "");
+    matches!((&a.body, &b.body), (MessageBody::Text(x), MessageBody::Text(y)) if plain(x) == plain(y))
 }
 
 impl MessagesView {
@@ -730,6 +733,7 @@ impl MessagesView {
                 v.my_note_audio = tray.iter().find(|(u, ..)| *u == 0).and_then(|(.., a)| a.clone());
                 v.tray = tray.into_iter().filter(|(u, ..)| *u != 0).collect();
                 v.inbox_next = next;
+                crate::ink::quick_send::refresh(&threads, cx);
                 let mut threads = threads;
                 pin_sort(&mut threads);
                 v.inbox.reset(threads.len());
@@ -3263,7 +3267,8 @@ impl MessagesView {
                                         .relative()
                                         .when(folded, |d| d.max_h(px(12. * 20.)).overflow_hidden())
                                         .child(text_el)
-                                        .when(folded, |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(30.)).bg(gpui_kit::linear_gradient(180., gpui_kit::linear_color_stop(solid.opacity(0.), 0.), gpui_kit::linear_color_stop(solid, 1.))))),
+                                        // A see-through page has no one colour to fade into: just cut there.
+                                        .when(folded && (mine || under.card.a >= 1.), |d| d.child(div().absolute().left_0().right_0().bottom_0().h(px(30.)).bg(gpui_kit::linear_gradient(180., gpui_kit::linear_color_stop(solid.opacity(0.), 0.), gpui_kit::linear_color_stop(solid, 1.))))),
                                 )
                                 .child(
                                     div()
@@ -5235,6 +5240,8 @@ mod tests {
         let server = vec![msg(1, false, "hi"), msg(2, true, "sent ")];
         let ids: Vec<u64> = merge_pending(&local, server).iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![1, 2, u64::MAX - 1]);
+        assert!(same_text(&msg(1, true, "love it \u{2764}\u{fe0f}  ok"), &msg(2, true, "love it \u{2764} ok")));
+        assert!(!same_text(&msg(1, true, "yes"), &msg(2, true, "yes yes")));
     }
 }
 

@@ -1,7 +1,7 @@
 //! How you watched the reel on screen, told to Instagram the way its website does: that it came up,
 //! when its video started and stopped, how often it looped, and how long it was on screen. So it
 //! can stop repeating reels, and creators get their numbers. Nothing is kept here: once a reel is
-//! gone, so is what was measured. Off with "Share reel watch time" in Settings.
+//! gone, so is what was measured. Off, measuring included, unless "Stop repeating reels" is on in Settings.
 
 use std::time::{Duration, Instant};
 
@@ -148,6 +148,9 @@ pub fn show(cx: &mut App, post: u64, index: usize, key: &str) {
         return;
     }
     leave(cx);
+    if !crate::settings::watch_time() {
+        return;
+    }
     let tick = cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(TICK).await;
@@ -186,8 +189,10 @@ fn look(cx: &mut App) {
 }
 
 fn video(cx: &App, key: &str) -> Option<Video> {
-    let (at, duration) = crate::media::progress(cx, key)?;
-    Some(Video { playing: crate::media::is_playing(cx, key), at, duration })
+    let playing = crate::media::is_playing(cx, key);
+    // Told to play but still loading: at the start, its length not known yet.
+    let (at, duration) = crate::media::progress(cx, key).or(playing.then_some((0, 0)))?;
+    Some(Video { playing, at, duration })
 }
 
 fn tell(cx: &mut App, post: u64, index: usize, seq: &mut u32, events: Vec<ReelEvent>) {

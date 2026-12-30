@@ -11,6 +11,8 @@ pub type Action = Rc<dyn Fn(&mut App)>;
 pub enum Req {
     /// `kind`: 0 success, 1 saved, 2 info, 3 error. `action`: a button (label, what it runs).
     Toast { title: SharedString, body: SharedString, kind: usize, action: Option<(SharedString, Action)> },
+    /// Take back the newest toast with this title: what it said stopped being true.
+    DropToast(SharedString),
     OpenThread(u64),
     /// Restore and focus the window (a Windows notification was clicked).
     Front,
@@ -40,6 +42,10 @@ pub fn toast(cx: &mut App, title: impl Into<SharedString>, body: impl Into<Share
 
 pub fn toast_with(cx: &mut App, title: impl Into<SharedString>, body: impl Into<SharedString>, kind: usize, label: &'static str, f: impl Fn(&mut App) + 'static) {
     send(cx, Req::Toast { title: title.into(), body: body.into(), kind, action: Some((label.into(), Rc::new(f))) });
+}
+
+pub fn drop_toast(cx: &mut App, title: impl Into<SharedString>) {
+    send(cx, Req::DropToast(title.into()));
 }
 
 pub fn open_thread(cx: &mut App, thread: u64) {

@@ -54,7 +54,7 @@ pub(crate) fn card(rows: Vec<AnyElement>) -> AnyElement {
     div()
         .w_full()
         .rounded(px(radius::R12))
-        .bg(i.page)
+        .bg(i.card)
         .border_1()
         .border_color(i.edge)
         .overflow_hidden()
@@ -161,28 +161,74 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                         }, window, cx),
                     ),
                 ]),
-                group("Feed"),
-                card(vec![
-                    row(
-                        "Calm feed",
-                        "Photos from people you follow. No reels, videos or suggestions.",
-                        switch("set-calm", crate::classic::settings::calm_feed(), |on, window, cx| {
-                            crate::classic::settings::set("calm_feed", on);
-                            window.dispatch_action(Box::new(crate::classic::shell::RefreshFeed), cx);
+                group("Sounds"),
+                card({
+                    let sound = crate::classic::settings::message_sound();
+                    let mut rows = vec![row(
+                        "Message sound",
+                        "Plays when a new message comes in.",
+                        switch("set-sound", sound, |on, _, cx| {
+                            crate::classic::settings::set("message_sound", on);
                             cx.refresh_windows();
                         }, window, cx),
-                    ),
+                    )];
+                    if sound {
+                        rows.push(row(
+                            "Fahh",
+                            "About one message in ten goes fahh instead.",
+                            switch("set-fahh", crate::classic::settings::fahh(), |on, _, cx| {
+                                crate::classic::settings::set("fahh", on);
+                                cx.refresh_windows();
+                            }, window, cx),
+                        ));
+                    }
+                    rows
+                }),
+                group("Feed"),
+                card(vec![row(
+                    "Calm feed",
+                    "Photos from people you follow. No reels, videos or suggestions.",
+                    switch("set-calm", crate::classic::settings::calm_feed(), |on, window, cx| {
+                        crate::classic::settings::set("calm_feed", on);
+                        window.dispatch_action(Box::new(crate::classic::shell::RefreshFeed), cx);
+                        cx.refresh_windows();
+                    }, window, cx),
+                )]),
+                group("Reels"),
+                card(vec![
                     row(
-                        "Share reel watch time",
-                        "Instagram sees which reels you watched and for how long, like on its website.",
+                        "Stop repeating reels",
+                        "Tells Instagram which reels you watched and for how long, like its website does.",
                         switch("set-watch", crate::classic::settings::watch_time(), |on, _, cx| {
                             crate::classic::settings::set("watch_time", on);
                             cx.refresh_windows();
                         }, window, cx),
                     ),
+                    {
+                        let me = cx.entity().downgrade();
+                        let faces = super::quick_send::picked_faces(window, cx);
+                        row(
+                            "Quick send",
+                            super::quick_send::summary(cx),
+                            div().flex().items_center().gap(px(6.)).children(faces).child(div().w(px(6.))).child(Button::new("set-quick", "Choose…").on_click(move |_, _, cx| drop(me.update(cx, |a, cx| a.pick_quick(cx))))),
+                        )
+                    },
                 ]),
                 group("Storage"),
                 card(vec![row(
+                    "Download location",
+                    SharedString::from(format!("Where saved photos and videos go. {}", crate::classic::settings::download_dir().display())),
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .when(crate::classic::settings::custom_download_dir().is_some(), |d| {
+                            d.child(Button::new("set-download-reset", "Use default").ghost().on_click(|_, _, cx| {
+                                crate::classic::settings::set_download_dir(None);
+                                cx.refresh_windows();
+                            }))
+                        })
+                        .child(Button::new("set-download", "Change…").on_click(|_, _, cx| crate::classic::shell::pick_download_dir(cx))),
+                ), row(
                     "Cache location",
                     SharedString::from(format!("Images and your inbox, so taqueria opens instantly. {}", dir.display())),
                     div()
@@ -191,6 +237,18 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                         .when(custom, |d| d.child(Button::new("set-cache-reset", "Use default").ghost().on_click(|_, _, cx| crate::classic::shell::move_cache(false, cx))))
                         .child(Button::new("set-cache", "Move…").on_click(|_, _, cx| crate::classic::shell::move_cache(true, cx))),
                 )]),
+                group("About"),
+                card(vec![
+                    row("Accounts", "Switch, add or remove the accounts on this PC.", Button::new("set-accounts", "Manage…").on_click(|_, _, cx| crate::classic::shell::open_accounts(cx))),
+                    {
+                        let me = cx.entity().downgrade();
+                        row(
+                            SharedString::from(format!("taqueria {}", env!("CARGO_PKG_VERSION"))),
+                            "New versions also show up on their own.",
+                            Button::new("set-check-update", if app.update_checking { "Checking…" } else { "Check for updates" }).on_click(move |_, _, cx| drop(me.update(cx, |a, cx| a.check_updates(cx)))),
+                        )
+                    },
+                ]),
             ]
         }
         Section::Voice => {

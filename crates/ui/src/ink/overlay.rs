@@ -456,6 +456,13 @@ impl Toasts {
         }
     }
 
+    /// Dismiss the newest toast titled `title`.
+    pub fn dismiss_titled(&mut self, title: &str, cx: &mut Context<Self>) {
+        if let Some(key) = self.list.iter().rev().find(|t| !t.leaving && t.title.as_ref() == title).map(|t| t.key) {
+            self.dismiss(key, cx);
+        }
+    }
+
     fn height(t: &Toast) -> f32 {
         if t.body.is_empty() { 44. } else { 60. }
     }

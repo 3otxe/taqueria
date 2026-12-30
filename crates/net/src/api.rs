@@ -156,6 +156,10 @@ pub struct Post {
     pub repost_count: u64,
     /// `reshare_count` (sends to DMs/stories)
     pub share_count: u64,
+    /// The author hides the like count (`like_and_view_counts_disabled`); `like_count` is a made up 3 then.
+    pub likes_hidden: bool,
+    /// Same for the share count (`share_count_disabled`), which is left out then.
+    pub shares_hidden: bool,
     pub has_liked: bool,
     pub taken_at: i64,
     /// 1 image, 2 video, 8 carousel.
@@ -794,6 +798,15 @@ impl Client {
 
     /// One post or reel by media id (a shared post in DMs).
     pub fn media(&self, media_id: &str) -> Result<Post, String> {
+        parse_post(&self.media_info(media_id)?).ok_or_else(|| "media info: no item".to_owned())
+    }
+
+    /// How often a reel was played; `None` when its author hides that. The Reels tab's pages leave it out.
+    pub fn views(&self, media_id: &str) -> Result<Option<u64>, String> {
+        self.media_info(media_id).map(|m| parse_views(&m))
+    }
+
+    fn media_info(&self, media_id: &str) -> Result<Value, String> {
         if media_id.is_empty() || !media_id.bytes().all(|b| b.is_ascii_digit() || b == b'_') {
             return Err("bad media id".into());
         }
@@ -802,7 +815,7 @@ impl Client {
             return Err(format!("media info: HTTP {}", r.status));
         }
         let v: Value = serde_json::from_str(&r.body).map_err(|_| "media info: non-JSON body".to_owned())?;
-        v["items"].get(0).and_then(parse_post).ok_or_else(|| "media info: no item".to_owned())
+        v["items"].get(0).cloned().ok_or_else(|| "media info: no item".to_owned())
     }
 
     /// Posts someone is tagged in.
@@ -1622,6 +1635,8 @@ pub fn parse_post(m: &Value) -> Option<Post> {
         comment_count: m["comment_count"].as_u64().unwrap_or(0),
         repost_count: m["media_repost_count"].as_u64().unwrap_or(0),
         share_count: m["reshare_count"].as_u64().unwrap_or(0),
+        likes_hidden: m["like_and_view_counts_disabled"].as_bool().unwrap_or(false),
+        shares_hidden: m["share_count_disabled"].as_bool().unwrap_or(false),
         has_liked: m["has_liked"].as_bool().unwrap_or(false),
         taken_at: m["taken_at"].as_i64().unwrap_or(0),
         media_type: m["media_type"].as_u64().unwrap_or(1) as u8,
@@ -1649,6 +1664,10 @@ fn parse_reel(m: &Value) -> Option<Post> {
 /// `seen_reels` as Instagram's website writes it: a JSON list inside a string.
 fn seen_reels(pks: &[String]) -> String {
     Value::from(pks.iter().map(|pk| json!({ "id": pk })).collect::<Vec<_>>()).to_string()
+}
+
+fn parse_views(m: &Value) -> Option<u64> {
+    m["play_count"].as_u64().filter(|_| m["like_and_view_counts_disabled"].as_bool() != Some(true))
 }
 
 pub fn parse_user(u: &Value) -> Option<UserRef> {
@@ -2322,6 +2341,21 @@ mod tests {
         let p = media_list(&v);
         assert_eq!(p.iter().map(|p| p.code.as_str()).collect::<Vec<_>>(), ["C", "D"]);
         assert!(media_list(&serde_json::json!({"users": [{"username": "a"}]})).is_empty());
+    }
+
+    #[test]
+    fn hidden_counts() {
+        let post = |likes: bool, shares: bool| parse_post(&json!({"id":"1_2","like_count":3,"like_and_view_counts_disabled":likes,"share_count_disabled":shares})).map(|p| (p.likes_hidden, p.shares_hidden));
+        assert_eq!(post(true, false), Some((true, false)));
+        assert_eq!(post(false, true), Some((false, true)));
+        assert_eq!(parse_post(&json!({"id":"1_2","like_count":3})).map(|p| (p.likes_hidden, p.shares_hidden)), Some((false, false)));
+    }
+
+    #[test]
+    fn views_unless_hidden() {
+        assert_eq!(parse_views(&json!({"play_count":112366,"like_and_view_counts_disabled":false})), Some(112366));
+        assert_eq!(parse_views(&json!({"play_count":2361,"like_and_view_counts_disabled":true})), None);
+        assert_eq!(parse_views(&json!({"play_count":null})), None);
     }
 
     #[test]

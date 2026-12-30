@@ -157,7 +157,8 @@
     messageHooked = true;
   };
   // What Instagram's loggers hadn't sent when Lumen quit is saved, but they only pick it up on an
-  // animation frame, and a hidden page gets none: tell them the page is active instead.
+  // animation frame, and a hidden page gets none: tell them the page is active instead. Only once
+  // there's a reel to report, so with reports off this page's loggers are left alone.
   let logsWoken = false;
   const wakeLogs = () => {
     req("FalcoLoggerInternal");
@@ -175,10 +176,7 @@
     try {
       if (!messageHooked) hookMessages();
     } catch {}
-    try {
-      if (!logsWoken) wakeLogs();
-    } catch {}
-    if (typingHooked && presenceHooked && messageHooked && logsWoken) clearInterval(hooks);
+    if (typingHooked && presenceHooked && messageHooked) clearInterval(hooks);
   }, 2000);
   // Instagram's composer calls this with the thread fbid; it only ever does it in 1:1 chats.
   window.__lumenTyping = (thread, on) => {
@@ -233,6 +231,9 @@
     reelTimer = null;
     const loggers = reelLoggers();
     if (loggers) {
+      try {
+        if (!logsWoken) wakeLogs();
+      } catch {}
       for (const e of reels.splice(0)) logReel(e, loggers);
     } else {
       // Instagram's code loads after this script: wait for it, with no more than the latest few.

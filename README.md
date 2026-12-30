@@ -66,8 +66,8 @@ so taqueria is rust drawn on the gpu with [gpui](https://www.gpui.rs). no electr
 
 #### feed n reels
 - home feed with the stories tray, carousels n videos that autoplay n pause as u scroll
-- reels one at a time with sound, comments next to them
-- instagram gets ur reel watch time like on its website, so it knows what u already saw. u can turn it off
+- reels one at a time with sound, comments next to them, download em to ur pc
+- reels keep repeating? u can let instagram know what u watched, like its website does. off unless u turn it on
 - stories with the next ppl peeking in at the sides. reply, like, highlights
 - explore grid, search, hashtags n places
 - like, save, comment, repost n share show up instantly. if instagram says no they roll back n the toast has a retry button

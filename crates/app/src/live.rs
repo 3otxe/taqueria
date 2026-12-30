@@ -168,6 +168,8 @@ impl InstagramDataSource {
             comments: p.comment_count.min(u32::MAX as u64) as u32,
             reposts: p.repost_count.min(u32::MAX as u64) as u32,
             shares: p.share_count.min(u32::MAX as u64) as u32,
+            likes_hidden: p.likes_hidden,
+            shares_hidden: p.shares_hidden,
             posted_at: p.taken_at,
             slides: p.slides.iter().skip(1).map(image_seed).collect(),
             video: p.video_url.clone(),
@@ -581,6 +583,10 @@ impl DataSource for InstagramDataSource {
         rows.iter()
             .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, replies: c.replies, gif: c.gif.as_ref().map(|(u, w, h)| (u.clone(), *w as f32 / (*h).max(1) as f32)) })
             .collect()
+    }
+
+    fn views(&self, post: &Post) -> Result<Option<u32>, String> {
+        Ok(self.client.views(&self.media_pk(post)?)?.map(|n| n.min(u32::MAX as u64) as u32))
     }
 
     fn replies(&self, post: &Post, comment: &CommentData) -> Vec<CommentData> {
@@ -1173,6 +1179,14 @@ impl DataSource for InstagramDataSource {
         }
     }
 
+    fn chat_id(&self, thread: &Thread) -> Option<String> {
+        self.thread(thread.id).ok().map(|t| t.fbid)
+    }
+
+    fn share_to(&self, post: &Post, chat: &str) -> Result<(), String> {
+        self.client.share_media(&self.media_pk(post)?, Some(chat), "")
+    }
+
     fn post_link(&self, post: &Post) -> Option<String> {
         self.reg.lock().unwrap().codes.get(&post.id).map(|c| format!("https://www.instagram.com/p/{c}/"))
     }
@@ -1308,6 +1322,7 @@ fn cache_path(account: &str, what: &str) -> Option<std::path::PathBuf> {
 }
 
 fn save_cache(what: &str, v: &serde_json::Value) {
+    let Ok(_io) = crate::settings::CACHE_IO.try_read() else { return };
     let Some(p) = cache_path(&crate::settings::account(), what) else { return };
     let _ = std::fs::create_dir_all(p.parent().unwrap());
     // Write then rename, so a crash mid-write never leaves a half file to parse next launch.
@@ -1318,6 +1333,7 @@ fn save_cache(what: &str, v: &serde_json::Value) {
 }
 
 fn load_cache(what: &str) -> Option<serde_json::Value> {
+    let _io = crate::settings::CACHE_IO.try_read().ok()?;
     serde_json::from_slice(&std::fs::read(cache_path(&crate::settings::account(), what)?).ok()?).ok()
 }
 

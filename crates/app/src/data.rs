@@ -75,6 +75,10 @@ pub trait DataSource: Send + Sync + 'static {
     fn highlight_frames(&self, key: &str) -> Vec<(u64, Option<String>)>;
     /// Comments under a post, oldest first as Instagram lists them.
     fn comments(&self, post: &Post) -> Vec<CommentData>;
+    /// How often a reel was played (`None`: its author hides that).
+    fn views(&self, _post: &Post) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
     /// Your current note, for the notes tray.
     fn my_note(&self) -> Option<String> {
         None
@@ -276,6 +280,14 @@ pub trait DataSource: Send + Sync + 'static {
     }
     /// Send a post into a conversation.
     fn share_post(&self, _post: &Post, _thread: &Thread) -> Result<(), String> {
+        Ok(())
+    }
+    /// Instagram's own id for a chat, the same on every run (`None`: it doesn't exist there yet).
+    fn chat_id(&self, thread: &Thread) -> Option<String> {
+        Some(thread.id.to_string())
+    }
+    /// Send a post into the chat with this [`chat_id`](Self::chat_id), loaded this run or not.
+    fn share_to(&self, _post: &Post, _chat: &str) -> Result<(), String> {
         Ok(())
     }
     /// The post's web address (Copy link).

@@ -72,11 +72,14 @@ impl Root {
             Interface::Classic => {
                 ui::ink::theme::set_hosting(false);
                 set_appearance(*cx.global::<ui::Appearance>(), cx);
+                // Classic's surfaces are all solid.
+                ink::effect::apply(ui::ink::theme::Effect::Solid, window, cx);
                 Ui::Classic(cx.new(|cx| classic::shell::AppView::new(window, cx)))
             }
             Interface::New => {
                 ui::ink::theme::set_hosting(true);
                 set_appearance(*cx.global::<ui::Appearance>(), cx);
+                ink::effect::apply(ui::ink::theme::spec().effect, window, cx);
                 Ui::New(cx.new(|cx| ink::Shell::new(ask, window, cx)))
             }
         }
@@ -132,6 +135,12 @@ pub fn switch_interface(i: Interface, cx: &mut App) {
     });
 }
 
+/// The window effect or the mode changed: put the new interface's effect behind the window again.
+pub fn reapply_effect(cx: &mut App) {
+    let Some(window) = cx.try_global::<RootHandle>().map(|r| r.1) else { return };
+    cx.defer(move |cx| drop(window.update(cx, |_, window, cx| ink::effect::apply(ui::ink::theme::spec().effect, window, cx))));
+}
+
 /// Lumen icons/fonts/emoji first, then gpui-kit's component icons.
 struct Assets;
 impl AssetSource for Assets {
@@ -157,6 +166,7 @@ fn start_live() -> live::InstagramDataSource {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(mock::NOW, |d| d.as_secs() as i64);
     mock::set_now(now);
     mock::set_utc_offset(net::local_utc_offset());
+    settings::finish_removals();
     let net = net::Net::start(settings::profile_dir(net::Net::default_profile_dir(), &settings::account()), |event| {
         if let net::Event::NewMessage { thread } = &event {
             eprintln!("[rt] message {:?}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 100_000).unwrap_or(0));
@@ -255,6 +265,10 @@ pub fn apply_appearance(cx: &mut App) {
     let mut a = *cx.global::<ui::Appearance>();
     a.system_dark = net::accent::system_dark();
     a.windows_accent = net::accent::windows_accent().unwrap_or(a.windows_accent);
+    // The new interface's Windows accent crossfades to the new colour.
+    if ui::ink::theme::set_windows_accent(a.windows_accent) && ui::ink::theme::spec().accent == ui::ink::theme::Accent::Windows {
+        ui::ink::theme::set_spec(ui::ink::theme::spec(), true);
+    }
     set_appearance(a, cx);
 }
 
@@ -338,6 +352,7 @@ fn main() {
 
         classic::bind_keys(cx);
         ink::bind_keys(cx);
+        ui::ink::theme::set_windows_accent(cx.global::<ui::Appearance>().windows_accent);
         ui::ink::theme::set_spec(settings::ink_spec(), false);
 
         // Where you left it, if that spot is still on a connected screen; else centered.
