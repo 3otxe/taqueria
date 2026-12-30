@@ -1061,22 +1061,27 @@ pub(crate) fn appearance_rows(window: &mut Window, cx: &mut App) -> Vec<AnyEleme
     let row = |label: &'static str, hint: &'static str, control: AnyElement| settings::row(label, hint, control);
     let accents = div()
         .flex()
+        .items_center()
         .gap(px(8.))
         .children(Accent::ALL.map(|a| {
             let on = spec.accent == a;
             let el = div()
                 .id(SharedString::from(format!("accent-{}", a.key())))
-                .size(px(28.))
-                .p(px(3.))
+                .h(px(28.))
                 .rounded(px(radius::FULL))
                 .border_2()
                 .border_color(if on { i.text } else { gpui_kit::transparent_black() })
                 .hover(|s| s.border_color(ink().edge_strong))
                 .role(gpui_kit::Role::Button)
                 .aria_label(a.label())
-                .child(div().size_full().rounded(px(radius::FULL)).bg(a.swatch()))
+                .map(|d| match a {
+                    // A setting more than a colour, so it's named; the dot is Windows' accent right now.
+                    Accent::Windows => d.px(px(10.)).flex().items_center().gap(px(7.)).bg(i.wash2).child(div().size(px(10.)).rounded(px(radius::FULL)).bg(a.swatch())).child(div().ink(T::Body).font_weight(gpui_kit::FontWeight::MEDIUM).text_color(if on { i.text } else { i.text2 }).child("Auto")),
+                    _ => d.w(px(28.)).p(px(3.)).child(div().size_full().rounded(px(radius::FULL)).bg(a.swatch())),
+                })
                 .on_click(move |_, _, cx| set_theme(|s| s.accent = a, cx));
-            ui::ink::tooltip(el, Some(a.label().into()), None)
+            let el = ui::ink::tooltip(el, Some(if a == Accent::Windows { "Same as Windows".into() } else { a.label().into() }), None);
+            div().flex().items_center().gap(px(8.)).child(el).when(a == Accent::Windows, |d| d.child(div().w(px(1.)).h(px(16.)).bg(i.edge_strong)))
         }))
         .into_any_element();
     vec![
@@ -1092,7 +1097,7 @@ pub(crate) fn appearance_rows(window: &mut Window, cx: &mut App) -> Vec<AnyEleme
         row("Mode", "Light or dark.", ui::ink::segmented("set-mode", &["Dark", "Light"], (spec.mode == Mode::Light) as usize, |ix, _, cx| set_theme(|s| s.mode = if ix == 0 { Mode::Dark } else { Mode::Light }, cx), window, cx)),
         row("Theme", "Every colour is generated from these.", ui::ink::segmented("set-base", &Base::ALL.map(|b| b.label()), Base::ALL.iter().position(|b| *b == spec.base).unwrap_or(0), |ix, _, cx| set_theme(|s| s.base = Base::ALL[ix], cx), window, cx)),
         row("Contrast", "How far text and edges stand apart.", ui::ink::segmented("set-contrast", &["Soft", "Normal", "High"], if spec.contrast < 0.3 { 0 } else if spec.contrast < 0.8 { 1 } else { 2 }, |ix, _, cx| set_theme(|s| s.contrast = [0.15, 0.5, 1.0][ix], cx), window, cx)),
-        row("Accent", "Marks what matters: unread, selection, likes.", accents),
+        row("Accent", if spec.accent == Accent::Windows { "Follows your Windows accent, live." } else { "Marks what matters: unread, selection, likes." }, accents),
     ]
 }
 
