@@ -7,7 +7,7 @@ use windows::{
         Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM},
         System::{
             LibraryLoader::GetModuleHandleW,
-            Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW},
+            Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW},
             Threading::{CreateMutexW, GetCurrentProcessId, WaitForSingleObject},
         },
         UI::{
@@ -191,6 +191,41 @@ pub fn set_dark_frame(dark: bool) {
     let on = windows::core::BOOL::from(dark);
     // SAFETY: `on` is a BOOL that outlives the call and the size matches.
     let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, std::mem::size_of_val(&on) as u32) };
+}
+
+/// Windows' own backdrop materials (22H2 and later). `None` clears it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Material {
+    None,
+    Mica,
+    MicaAlt,
+    Acrylic,
+}
+
+/// Put `m` behind the main window. `false` where this Windows has no such materials.
+pub fn set_material(m: Material) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute};
+    let Some(hwnd) = main_window() else { return false };
+    let kind = match m {
+        Material::None => DWMSBT_NONE,
+        Material::Mica => DWMSBT_MAINWINDOW,
+        Material::MicaAlt => DWMSBT_TABBEDWINDOW,
+        Material::Acrylic => DWMSBT_TRANSIENTWINDOW,
+    };
+    // SAFETY: `kind` outlives the call and the size matches.
+    unsafe { DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const _ as _, std::mem::size_of_val(&kind) as u32) }.is_ok()
+}
+
+/// This Windows has the backdrop materials (build 22621, Windows 11 22H2, or later).
+pub fn has_materials() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        let mut buf = [0u16; 16];
+        let mut len = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: `buf` / `len` outlive the call and `len` is the size of `buf` in bytes.
+        let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) };
+        r.is_ok() && String::from_utf16_lossy(&buf).trim_end_matches('\0').parse::<u32>().is_ok_and(|b| b >= 22621)
+    })
 }
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
