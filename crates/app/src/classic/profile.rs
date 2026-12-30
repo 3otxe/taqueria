@@ -367,7 +367,7 @@ fn post_grid_sel(prefix: &'static str, posts: &[Post], cols: usize, tile_w: f32,
                                 .gap_6()
                                 .type_style(Type::BodyStrong)
                                 .text_color(gpui_kit::white())
-                                .child(div().flex().flex_row().items_center().gap_2().child(icon("heart-fill", 20., gpui_kit::white())).child(mock::compact_count(post.likes)))
+                                .when(!post.likes_hidden, |d| d.child(div().flex().flex_row().items_center().gap_2().child(icon("heart-fill", 20., gpui_kit::white())).child(mock::compact_count(post.likes))))
                                 .child(div().flex().flex_row().items_center().gap_2().child(icon("message-circle-fill", 20., gpui_kit::white())).child(mock::compact_count(post.comments))),
                         )
                 }))
