@@ -163,6 +163,7 @@ pub fn progress(cx: &App, key: &str) -> Option<(u64, u64)> {
 
 /// Stop whatever plays (closing a story, leaving a chat…).
 pub fn stop(cx: &mut App) {
+    crate::reel_watch::leave(cx);
     unload(cx);
     drop_preloaded(cx);
 }
@@ -177,6 +178,7 @@ fn unload(cx: &mut App) {
 
 /// Stop this reel and move on: the one loaded ahead stays, and so does this one's last frame.
 pub fn stop_for_next(cx: &mut App) {
+    crate::reel_watch::leave(cx);
     drop_last(cx);
     let media = cx.default_global::<Media>();
     media.wanted = None;
@@ -331,7 +333,11 @@ pub fn toggle_video(cx: &mut App, key: &str, url: &str, w: f32, h: f32, looping:
     if crate::demo::on() || toggle_current(cx, key) {
         return;
     }
-    stop(cx);
+    if !crate::reel_watch::watching(cx, key) {
+        crate::reel_watch::leave(cx);
+    }
+    unload(cx);
+    drop_preloaded(cx);
     let (w, h) = frame_size(cx, w, h);
     let on_frame = on_frame(cx);
     match Player::video(url, w, h, looping, on_frame) {

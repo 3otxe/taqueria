@@ -24,6 +24,7 @@ mod live;
 mod media;
 mod nav;
 mod presence;
+mod reel_watch;
 mod settings;
 
 use std::sync::Arc;
@@ -341,6 +342,7 @@ fn main() {
         cx.set_global(Data(source));
         images::init(cx);
         media::init(cx);
+        reel_watch::init(cx);
         classic::emoji_picker::init(cx);
         call::init(cx);
         presence::init(cx);

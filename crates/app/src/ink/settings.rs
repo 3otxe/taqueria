@@ -195,15 +195,25 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                     }, window, cx),
                 )]),
                 group("Reels"),
-                card(vec![{
-                    let me = cx.entity().downgrade();
-                    let faces = super::quick_send::picked_faces(window, cx);
+                card(vec![
                     row(
-                        "Quick send",
-                        super::quick_send::summary(cx),
-                        div().flex().items_center().gap(px(6.)).children(faces).child(div().w(px(6.))).child(Button::new("set-quick", "Choose…").on_click(move |_, _, cx| drop(me.update(cx, |a, cx| a.pick_quick(cx))))),
-                    )
-                }]),
+                        "Stop repeating reels",
+                        "Tells Instagram which reels you watched and for how long, like its website does.",
+                        switch("set-watch", crate::classic::settings::watch_time(), |on, _, cx| {
+                            crate::classic::settings::set("watch_time", on);
+                            cx.refresh_windows();
+                        }, window, cx),
+                    ),
+                    {
+                        let me = cx.entity().downgrade();
+                        let faces = super::quick_send::picked_faces(window, cx);
+                        row(
+                            "Quick send",
+                            super::quick_send::summary(cx),
+                            div().flex().items_center().gap(px(6.)).children(faces).child(div().w(px(6.))).child(Button::new("set-quick", "Choose…").on_click(move |_, _, cx| drop(me.update(cx, |a, cx| a.pick_quick(cx))))),
+                        )
+                    },
+                ]),
                 group("Storage"),
                 card(vec![row(
                     "Download location",
