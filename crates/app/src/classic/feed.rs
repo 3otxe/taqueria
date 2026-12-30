@@ -627,7 +627,7 @@ impl FeedView {
         let count = |n: u32| (n > 0).then(|| semi(Type::Body, t.text).mr_2().child(mock::compact_count(n)));
         let avatar = user_avatar(&u, 32., window, cx);
         let avatar = if unseen_story { ui::story_ring_close(avatar, 32., false, close_story(cx, u.id), t.bg_app, cx) } else { avatar };
-        let clip = (!self.expanded.contains(&p.id)).then(|| clip_caption(&p.caption)).flatten();
+        let clip = (!self.expanded.contains(&p.id)).then(|| clip_caption(&p.caption, 120)).flatten();
         const MORE: &str = "… more";
         let caption = match clip {
             Some(c) => format!("{}  {c}{MORE}", u.username),
@@ -748,11 +748,11 @@ impl FeedView {
     }
 }
 
-/// Instagram's feed caption cut: first newline, or 120 chars backed off to a word boundary.
+/// Instagram's caption cut: first newline, or `max` chars backed off to a word boundary.
 /// None when the whole caption fits.
-fn clip_caption(s: &str) -> Option<&str> {
+pub(crate) fn clip_caption(s: &str, max: usize) -> Option<&str> {
     let mut end = s.find('\n').unwrap_or(s.len());
-    if let Some((b, _)) = s[..end].char_indices().nth(120) {
+    if let Some((b, _)) = s[..end].char_indices().nth(max) {
         end = s[..b].rfind(' ').unwrap_or(b);
     }
     (end < s.len()).then(|| s[..end].trim_end())
@@ -760,11 +760,12 @@ fn clip_caption(s: &str) -> Option<&str> {
 
 #[test]
 fn clip_caption_cuts() {
-    assert_eq!(clip_caption("short"), None);
-    assert_eq!(clip_caption("line one\nline two"), Some("line one"));
+    assert_eq!(clip_caption("short", 120), None);
+    assert_eq!(clip_caption("line one\nline two", 120), Some("line one"));
     let long = "word ".repeat(40);
-    let c = clip_caption(&long).unwrap();
+    let c = clip_caption(&long, 120).unwrap();
     assert!(c.len() <= 120 && c.ends_with("word"));
+    assert_eq!(clip_caption(&long, 12), Some("word word"));
 }
 
 /// rolling digits: changed characters leave upward, new ones rise from +12 px.

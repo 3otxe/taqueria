@@ -54,6 +54,9 @@ pub struct ReelsView {
     /// Instagram refused: no more asking until then.
     views_wait: Option<Instant>,
     _views: Option<Task<()>>,
+    /// This reel's caption is open in full.
+    caption_open: bool,
+    caption_scroll: gpui_kit::ScrollHandle,
     _load: Option<Task<()>>,
 }
 
@@ -79,6 +82,8 @@ impl ReelsView {
             views: HashMap::new(),
             views_wait: None,
             _views: None,
+            caption_open: false,
+            caption_scroll: gpui_kit::ScrollHandle::new(),
             _load: None,
         }
     }
@@ -162,6 +167,7 @@ impl ReelsView {
         self.index = next;
         self.rail.animate_to(next as f32);
         self.started = None;
+        self.caption_open = false;
         self.last_step = Instant::now();
         // The panel follows the reel on screen.
         if self.comments.is_some() {
@@ -514,12 +520,30 @@ impl Render for ReelsView {
                 None => card.child(photo(ElementId::NamedInteger("reel-still".into(), q.id), q.image_seed, w, h)),
             };
             if current {
+                // Closed, a caption is about two lines and "… more", like on Instagram.
+                const MORE: &str = "more";
+                // The view count and its gap sit beside it in the new interface.
+                let beside = if ui::ink::theme::hosting() { 72. } else { 0. };
+                let caption = q.caption.trim();
+                let clip = crate::classic::feed::clip_caption(caption, ((w - 32. - beside) / 3.6) as usize);
+                let open = self.caption_open && clip.is_some();
+                let caption = match clip.filter(|_| !open) {
+                    Some(c) => {
+                        // Underlined so it reads as a button; the hard space keeps it with the "…".
+                        let text = format!("{c}…\u{a0}{MORE}");
+                        let underline = Some(gpui_kit::UnderlineStyle { thickness: px(1.), ..Default::default() });
+                        ui::emoji_text(&text).style_range(text.len() - MORE.len()..text.len(), gpui_kit::HighlightStyle { font_weight: Some(gpui_kit::FontWeight::SEMIBOLD), underline, ..Default::default() })
+                    }
+                    None => ui::emoji_text(caption),
+                };
                 card = card
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx)))
                     .when(!playing, |d| {
                         d.child(div().absolute().inset_0().flex().items_center().justify_center().child(div().size(px(64.)).rounded(radius::FULL).bg(gpui_kit::hsla(0., 0., 0., 0.4)).flex().items_center().justify_center().child(icon("play", 30., white))))
                     })
+                    // A whole caption reaches up over the video: darken it so the text reads.
+                    .when(open, |d| d.child(div().absolute().inset_0().bg(gpui_kit::hsla(0., 0., 0., 0.5))))
                     .child(
                         div()
                             .absolute()
@@ -560,7 +584,29 @@ impl Render for ReelsView {
                                                     .child(user_avatar(&u, 32., window, cx))
                                                     .child(div().type_style(Type::BodyStrong).text_color(white).child(u.username.clone())),
                                             )
-                                            .when(!q.caption.is_empty(), |d| d.child(div().type_style(Type::Callout).text_color(white).line_clamp(2).child(q.caption.clone()))),
+                                            .when(!q.caption.trim().is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("reel-caption")
+                                                        .type_style(Type::Callout)
+                                                        .text_color(white)
+                                                        .when(clip.is_some(), |d| {
+                                                            d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                                                this.caption_open = !this.caption_open;
+                                                                this.caption_scroll.set_offset(Default::default());
+                                                                cx.stop_propagation();
+                                                                cx.notify();
+                                                            }))
+                                                        })
+                                                        // Scrolling a long caption doesn't move to the next reel.
+                                                        .on_scroll(cx.listener(|this, _, _, cx| {
+                                                            if this.caption_open && this.caption_scroll.max_offset().y > px(0.) {
+                                                                cx.stop_propagation();
+                                                            }
+                                                        }))
+                                                        .child(div().id("reel-caption-text").max_h(px(h * 0.5)).overflow_y_scroll().track_scroll(&self.caption_scroll).child(caption)),
+                                                )
+                                            }),
                                     )
                                     // Its room is always kept, so the caption doesn't rewrap when the number arrives.
                                     .when(ui::ink::theme::hosting(), |d| {
