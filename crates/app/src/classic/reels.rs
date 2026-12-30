@@ -2,7 +2,7 @@
 //! (wheel, ↑ ↓, J K, or the arrows). Space or a click pauses, M mutes. Beside it: like, comments
 //! (a side panel, like Instagram web), repost, share, save and a volume slider.
 
-use std::{cell::Cell, collections::HashSet, rc::Rc, time::Instant};
+use std::{cell::Cell, collections::{HashMap, HashSet}, rc::Rc, time::{Duration, Instant}};
 
 use gpui_kit::{
     AppContext as _, Bounds, Context, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -49,6 +49,11 @@ pub struct ReelsView {
     /// Volume slider bounds (last layout) and whether it's being dragged.
     vol_bar: Rc<Cell<Option<Bounds<Pixels>>>>,
     vol_drag: bool,
+    /// Views by post id, for every reel asked about (`None`: hidden, or not here yet).
+    views: HashMap<u64, Option<u32>>,
+    /// Instagram refused: no more asking until then.
+    views_wait: Option<Instant>,
+    _views: Option<Task<()>>,
     _load: Option<Task<()>>,
 }
 
@@ -71,6 +76,9 @@ impl ReelsView {
             sheet: None,
             vol_bar: Rc::default(),
             vol_drag: false,
+            views: HashMap::new(),
+            views_wait: None,
+            _views: None,
             _load: None,
         }
     }
@@ -92,7 +100,50 @@ impl ReelsView {
                 // Reels without a video can't play here.
                 let seen: HashSet<u64> = v.posts.iter().map(|p| p.id).collect();
                 v.posts.extend(posts.into_iter().filter(|p| p.video.is_some() && !seen.contains(&p.id)));
+                v.load_views(cx);
                 cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Asks for the views of this reel and the next one, once each, after a moment: flicking past
+    /// reels asks for nothing.
+    fn load_views(&mut self, cx: &mut Context<Self>) {
+        // Classic gets no new features.
+        if !ui::ink::theme::hosting() {
+            return;
+        }
+        self._views = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            this.update(cx, |v, cx| {
+                if v.views_wait.is_some_and(|t| t > Instant::now()) {
+                    return;
+                }
+                for p in v.posts.iter().skip(v.index).take(2) {
+                    if v.views.contains_key(&p.id) {
+                        continue;
+                    }
+                    v.views.insert(p.id, None);
+                    let (data, p) = (cx.global::<Data>().0.clone(), p.clone());
+                    cx.spawn(async move |this, cx| {
+                        let id = p.id;
+                        let views = cx.background_spawn(async move { data.views(&p) }).await;
+                        this.update(cx, |v, cx| {
+                            match views {
+                                Ok(n) => drop(v.views.insert(id, n)),
+                                Err(e) => {
+                                    eprintln!("[reels] views: {e}");
+                                    v.views.remove(&id);
+                                    v.views_wait = Some(Instant::now() + Duration::from_secs(60));
+                                }
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
             })
             .ok();
         }));
@@ -119,6 +170,7 @@ impl ReelsView {
         if self.index + 3 >= self.posts.len() {
             self.load(true, cx);
         }
+        self.load_views(cx);
         cx.notify();
     }
 
@@ -483,20 +535,49 @@ impl Render for ReelsView {
                             .gap_2()
                             .child(
                                 div()
-                                    .id("reel-author")
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        crate::classic::shell::open_profile(cx, author);
-                                    })
-                                    .child(user_avatar(&u, 32., window, cx))
-                                    .child(div().type_style(Type::BodyStrong).text_color(white).child(u.username.clone())),
+                                    .items_end()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("reel-author")
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .cursor_pointer()
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        crate::classic::shell::open_profile(cx, author);
+                                                    })
+                                                    .child(user_avatar(&u, 32., window, cx))
+                                                    .child(div().type_style(Type::BodyStrong).text_color(white).child(u.username.clone())),
+                                            )
+                                            .when(!q.caption.is_empty(), |d| d.child(div().type_style(Type::Callout).text_color(white).line_clamp(2).child(q.caption.clone()))),
+                                    )
+                                    // Its room is always kept, so the caption doesn't rewrap when the number arrives.
+                                    .when(ui::ink::theme::hosting(), |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .min_w(px(60.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap_1()
+                                                .when_some(self.views.get(&q.id).copied().flatten(), |d, n| {
+                                                    d.child(icon("eye", 18., white)).child(div().type_style(Type::CalloutStrong).text_color(white).child(mock::compact_count(n)))
+                                                }),
+                                        )
+                                    }),
                             )
-                            .when(!q.caption.is_empty(), |d| d.child(div().type_style(Type::Callout).text_color(white).line_clamp(2).child(q.caption.clone())))
                             .child(div().h(px(2.)).w_full().rounded(radius::FULL).bg(gpui_kit::hsla(0., 0., 1., 0.25)).child(div().h_full().w(gpui_kit::relative(if dur > 0 { pos as f32 / dur as f32 } else { 0. })).rounded(radius::FULL).bg(white))),
                     );
             }
