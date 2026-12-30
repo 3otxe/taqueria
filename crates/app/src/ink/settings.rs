@@ -54,7 +54,7 @@ pub(crate) fn card(rows: Vec<AnyElement>) -> AnyElement {
     div()
         .w_full()
         .rounded(px(radius::R12))
-        .bg(i.page)
+        .bg(i.card)
         .border_1()
         .border_color(i.edge)
         .overflow_hidden()

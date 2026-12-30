@@ -691,7 +691,7 @@ impl FeedView {
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_like(ix, false, cx))),
                     )
                     // Counts sit beside their icons, as on Instagram web; the like count opens "Likes".
-                    .when(like_count > 0, |d| {
+                    .when(like_count > 0 && !p.likes_hidden, |d| {
                         let post = p.clone();
                         d.child(
                             div()
