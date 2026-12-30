@@ -120,6 +120,9 @@ pub struct Post {
     pub comments: u32,
     pub reposts: u32,
     pub shares: u32,
+    /// The author hides these counts: `likes` / `shares` aren't the real numbers, don't show them.
+    pub likes_hidden: bool,
+    pub shares_hidden: bool,
     pub posted_at: i64,
     /// Carousel: image seeds of slides 2.. (`image_seed` is slide 1). Empty for a single photo.
     pub slides: Vec<u64>,
