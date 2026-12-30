@@ -2,7 +2,7 @@
 //! (wheel, ↑ ↓, J K, or the arrows). Space or a click pauses, M mutes. Beside it: like, comments
 //! (a side panel, like Instagram web), repost, share, save and a volume slider.
 
-use std::{cell::Cell, collections::HashSet, rc::Rc, time::{Duration, Instant}};
+use std::{cell::Cell, collections::{HashMap, HashSet}, rc::Rc, time::{Duration, Instant}};
 
 use gpui_kit::{
     AppContext as _, Bounds, Context, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -52,6 +52,14 @@ pub struct ReelsView {
     /// Volume slider bounds (last layout) and whether it's being dragged.
     vol_bar: Rc<Cell<Option<Bounds<Pixels>>>>,
     vol_drag: bool,
+    /// Views by post id, for every reel asked about (`None`: hidden, or not here yet).
+    views: HashMap<u64, Option<u32>>,
+    /// Instagram refused: no more asking until then.
+    views_wait: Option<Instant>,
+    _views: Option<Task<()>>,
+    /// This reel's caption is open in full.
+    caption_open: bool,
+    caption_scroll: gpui_kit::ScrollHandle,
     _load: Option<Task<()>>,
 }
 
@@ -117,6 +125,11 @@ impl ReelsView {
             sheet: None,
             vol_bar: Rc::default(),
             vol_drag: false,
+            views: HashMap::new(),
+            views_wait: None,
+            _views: None,
+            caption_open: false,
+            caption_scroll: gpui_kit::ScrollHandle::new(),
             _load: None,
         }
     }
@@ -142,7 +155,50 @@ impl ReelsView {
                 if v.posts.len() > before {
                     v.more_if_few(cx);
                 }
+                v.load_views(cx);
                 cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Asks for the views of this reel and the next one, once each, after a moment: flicking past
+    /// reels asks for nothing.
+    fn load_views(&mut self, cx: &mut Context<Self>) {
+        // Classic gets no new features.
+        if !ui::ink::theme::hosting() {
+            return;
+        }
+        self._views = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(400)).await;
+            this.update(cx, |v, cx| {
+                if v.views_wait.is_some_and(|t| t > Instant::now()) {
+                    return;
+                }
+                for p in v.posts.iter().skip(v.index).take(2) {
+                    if v.views.contains_key(&p.id) {
+                        continue;
+                    }
+                    v.views.insert(p.id, None);
+                    let (data, p) = (cx.global::<Data>().0.clone(), p.clone());
+                    cx.spawn(async move |this, cx| {
+                        let id = p.id;
+                        let views = cx.background_spawn(async move { data.views(&p) }).await;
+                        this.update(cx, |v, cx| {
+                            match views {
+                                Ok(n) => drop(v.views.insert(id, n)),
+                                Err(e) => {
+                                    eprintln!("[reels] views: {e}");
+                                    v.views.remove(&id);
+                                    v.views_wait = Some(Instant::now() + Duration::from_secs(60));
+                                }
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
+                }
             })
             .ok();
         }));
@@ -168,11 +224,13 @@ impl ReelsView {
         self.dir = dir;
         self.rail.animate_to(next as f32);
         self.started = None;
+        self.caption_open = false;
         // The panel follows the reel on screen.
         if self.comments.is_some() {
             self.comments = None;
         }
         self.more_if_few(cx);
+        self.load_views(cx);
         cx.notify();
     }
 
@@ -534,12 +592,30 @@ impl Render for ReelsView {
                 None => card.child(photo(ElementId::NamedInteger("reel-still".into(), q.id), q.image_seed, w, h)),
             };
             if current {
+                // Closed, a caption is about two lines and "… more", like on Instagram.
+                const MORE: &str = "more";
+                // The view count and its gap sit beside it in the new interface.
+                let beside = if ui::ink::theme::hosting() { 72. } else { 0. };
+                let caption = q.caption.trim();
+                let clip = crate::classic::feed::clip_caption(caption, ((w - 32. - beside) / 3.6) as usize);
+                let open = self.caption_open && clip.is_some();
+                let caption = match clip.filter(|_| !open) {
+                    Some(c) => {
+                        // Underlined so it reads as a button; the hard space keeps it with the "…".
+                        let text = format!("{c}…\u{a0}{MORE}");
+                        let underline = Some(gpui_kit::UnderlineStyle { thickness: px(1.), ..Default::default() });
+                        ui::emoji_text(&text).style_range(text.len() - MORE.len()..text.len(), gpui_kit::HighlightStyle { font_weight: Some(gpui_kit::FontWeight::SEMIBOLD), underline, ..Default::default() })
+                    }
+                    None => ui::emoji_text(caption),
+                };
                 card = card
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx)))
                     .when(!playing, |d| {
                         d.child(div().absolute().inset_0().flex().items_center().justify_center().child(div().size(px(64.)).rounded(radius::FULL).bg(gpui_kit::hsla(0., 0., 0., 0.4)).flex().items_center().justify_center().child(icon("play", 30., white))))
                     })
+                    // A whole caption reaches up over the video: darken it so the text reads.
+                    .when(open, |d| d.child(div().absolute().inset_0().bg(gpui_kit::hsla(0., 0., 0., 0.5))))
                     .child(
                         div()
                             .absolute()
@@ -555,20 +631,71 @@ impl Render for ReelsView {
                             .gap_2()
                             .child(
                                 div()
-                                    .id("reel-author")
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        crate::classic::shell::open_profile(cx, author);
-                                    })
-                                    .child(user_avatar(&u, 32., window, cx))
-                                    .child(div().type_style(Type::BodyStrong).text_color(white).child(u.username.clone())),
+                                    .items_end()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("reel-author")
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .cursor_pointer()
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        crate::classic::shell::open_profile(cx, author);
+                                                    })
+                                                    .child(user_avatar(&u, 32., window, cx))
+                                                    .child(div().type_style(Type::BodyStrong).text_color(white).child(u.username.clone())),
+                                            )
+                                            .when(!q.caption.trim().is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .id("reel-caption")
+                                                        .type_style(Type::Callout)
+                                                        .text_color(white)
+                                                        .when(clip.is_some(), |d| {
+                                                            d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                                                this.caption_open = !this.caption_open;
+                                                                this.caption_scroll.set_offset(Default::default());
+                                                                cx.stop_propagation();
+                                                                cx.notify();
+                                                            }))
+                                                        })
+                                                        // Scrolling a long caption doesn't move to the next reel.
+                                                        .on_scroll(cx.listener(|this, _, _, cx| {
+                                                            if this.caption_open && this.caption_scroll.max_offset().y > px(0.) {
+                                                                cx.stop_propagation();
+                                                            }
+                                                        }))
+                                                        .child(div().id("reel-caption-text").max_h(px(h * 0.5)).overflow_y_scroll().track_scroll(&self.caption_scroll).child(caption)),
+                                                )
+                                            }),
+                                    )
+                                    // Its room is always kept, so the caption doesn't rewrap when the number arrives.
+                                    .when(ui::ink::theme::hosting(), |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .min_w(px(60.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap_1()
+                                                .when_some(self.views.get(&q.id).copied().flatten(), |d, n| {
+                                                    d.child(icon("eye", 18., white)).child(div().type_style(Type::CalloutStrong).text_color(white).child(mock::compact_count(n)))
+                                                }),
+                                        )
+                                    }),
                             )
-                            .when(!q.caption.is_empty(), |d| d.child(div().type_style(Type::Callout).text_color(white).line_clamp(2).child(q.caption.clone())))
                             .child(div().h(px(2.)).w_full().rounded(radius::FULL).bg(gpui_kit::hsla(0., 0., 1., 0.25)).child(div().h_full().w(gpui_kit::relative(if dur > 0 { pos as f32 / dur as f32 } else { 0. })).rounded(radius::FULL).bg(white))),
                     );
             }
@@ -586,13 +713,13 @@ impl Render for ReelsView {
             .flex_col()
             .items_center()
             .gap_4()
-            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-like", if liked { "heart-fill" } else { "heart" }).side(28.).color(if liked { t.heart } else { t.text }).tooltip(if liked { "Unlike" } else { "Like" }).on_click(move |_, _, cx| crate::classic::data::set_liked(cx, &pl, !liked))).child(count(likes)))
+            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-like", if liked { "heart-fill" } else { "heart" }).side(28.).color(if liked { t.heart } else { t.text }).tooltip(if liked { "Unlike" } else { "Like" }).on_click(move |_, _, cx| crate::classic::data::set_liked(cx, &pl, !liked))).child(if p.likes_hidden { div().type_style(Type::Caption).text_color(t.text).child("Likes") } else { count(likes) }))
             .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-comments", "message-circle").side(28.).color(t.text).tooltip("Comment").on_click(cx.listener(|this, _, window, cx| this.open_comments(window, cx)))).child(count(p.comments)))
             .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-repost", "repeat-2").side(28.).color(if reposted { t.accent } else { t.text }).tooltip("Repost").on_click(move |_, _, cx| crate::classic::data::set_reposted(cx, &pr, !reposted))).child(count(p.reposts + reposted as u32)))
             .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-share", "send").side(28.).color(t.text).tooltip("Share").on_click(cx.listener(move |this, _, _, cx| {
                 this.sheet = Some(cx.new(|cx| Sheet::new(SheetKind::Share(ps.clone()), cx)));
                 cx.notify();
-            }))).child(count(p.shares)))
+            }))).when(!p.shares_hidden, |d| d.child(count(p.shares))))
             .child(IconButton::new("reel-save", if saved { "bookmark-fill" } else { "bookmark" }).side(28.).color(t.text).tooltip(if saved { "Remove from saved" } else { "Save" }).on_click(move |_, _, cx| crate::classic::widgets::toggle_saved(cx, &psv)))
             // Volume: the speaker mutes; the bar beneath sets the level (drag or click).
             .child(
