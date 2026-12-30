@@ -241,14 +241,21 @@ fn civil(z: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// "1,234" / "12.4K" style counts.
+/// "1,234" / "12.4K" / "1.7M" style counts, cut like on Instagram: down (never rounded up), with a
+/// decimal only below 100 and only when it isn't 0.
 pub fn compact_count(n: u32) -> String {
     match n {
         0..10_000 => {
             let s = n.to_string();
             if s.len() > 3 { format!("{},{}", &s[..s.len() - 3], &s[s.len() - 3..]) } else { s }
         }
-        _ => format!("{:.1}K", n as f32 / 1000.0),
+        _ => {
+            let (unit, s) = if n < 1_000_000 { (1_000, "K") } else if n < 1_000_000_000 { (1_000_000, "M") } else { (1_000_000_000, "B") };
+            match (n / unit, n % unit / (unit / 10)) {
+                (whole, tenth) if whole < 100 && tenth > 0 => format!("{whole}.{tenth}{s}"),
+                (whole, _) => format!("{whole}{s}"),
+            }
+        }
     }
 }
 
@@ -269,5 +276,11 @@ mod tests {
         assert_eq!(time_break_label(NOW - 365 * 86_400 - 12 * 3600), "12/1/2025, 12:00 AM");
         assert_eq!(compact_count(1234), "1,234");
         assert_eq!(compact_count(48_210), "48.2K");
+        assert_eq!(compact_count(10_000), "10K");
+        assert_eq!(compact_count(163_339), "163K");
+        assert_eq!(compact_count(999_999), "999K");
+        assert_eq!(compact_count(1_720_700), "1.7M");
+        assert_eq!(compact_count(2_000_000), "2M");
+        assert_eq!(compact_count(3_950_000_000), "3.9B");
     }
 }
