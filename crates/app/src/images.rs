@@ -102,6 +102,11 @@ pub fn url_seed(url: &str) -> u64 {
     seed
 }
 
+/// The link behind a [`url_seed`], to remember a picture between runs.
+pub fn seed_url(seed: u64) -> Option<String> {
+    urls().read().unwrap().get(&seed).cloned()
+}
+
 /// Seed for an API image that also lists smaller sizes: each display size downloads the smallest
 /// rendition that still covers it (a 300 px grid tile no longer pulls the 1080 px original).
 pub fn image_seed(img: &net::api::Image) -> u64 {

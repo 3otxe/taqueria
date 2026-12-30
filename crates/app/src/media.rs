@@ -204,7 +204,7 @@ fn drop_preloaded(cx: &mut App) {
 /// Load a reel up to its first frame, behind the one playing, so [`play_reel`] starts it at once.
 /// One at a time: a second player is about 10 MB. A memory trim leaves it alone, it plays next.
 pub fn preload(cx: &mut App, key: &str, url: &str, w: f32, h: f32) {
-    if cx.default_global::<Media>().loading.as_ref().is_some_and(|(k, _)| k == key) {
+    if crate::demo::on() || cx.default_global::<Media>().loading.as_ref().is_some_and(|(k, _)| k == key) {
         return;
     }
     let (w, h) = frame_size(cx, w, h);
@@ -237,6 +237,9 @@ pub fn preload(cx: &mut App, key: &str, url: &str, w: f32, h: f32) {
 
 /// Play a reel: at once if it was loaded ahead, else as soon as it is. Never holds up the UI.
 pub fn play_reel(cx: &mut App, key: &str, url: &str, w: f32, h: f32) {
+    if crate::demo::on() {
+        return;
+    }
     unload(cx);
     preload(cx, key, url, w, h);
     cx.default_global::<Media>().wanted = Some(key.to_owned());
@@ -325,7 +328,7 @@ pub fn ended(cx: &App, key: &str) -> bool {
 
 /// Click on a video: start it (drawn at `w × h` logical px), or pause / resume it.
 pub fn toggle_video(cx: &mut App, key: &str, url: &str, w: f32, h: f32, looping: bool) {
-    if toggle_current(cx, key) {
+    if crate::demo::on() || toggle_current(cx, key) {
         return;
     }
     stop(cx);
