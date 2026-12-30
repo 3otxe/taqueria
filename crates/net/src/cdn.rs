@@ -1,4 +1,4 @@
-//! Image downloads from Instagram's CDN with Windows' own HTTP stack (WinHTTP). CDN URLs are
+//! Image and video downloads from Instagram's CDN with Windows' own HTTP stack (WinHTTP). CDN URLs are
 //! signed and public, so no cookies are sent; only Instagram's image hosts are allowed. Also
 //! taqueria's own update checks and downloads, from GitHub only.
 
@@ -11,6 +11,9 @@ use windows::{
 
 /// Largest image we accept; feed photos are ~100–400 KB.
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest video saved to disk; a 90 s reel is ~10–40 MB, uploaded videos can be much longer.
+const MAX_VIDEO: usize = 2 * 1024 * 1024 * 1024;
 
 /// Hosts images may come from (`scontent-*.cdninstagram.com`, `instagram.*.fna.fbcdn.net`, …).
 pub fn allowed(url: &str) -> Option<(&str, &str)> {
@@ -50,6 +53,21 @@ pub fn get(url: &str) -> Result<Vec<u8>, String> {
     fetch(host, path, "Accept: image/jpeg,image/webp;q=0.9,*/*;q=0.5\r\n", MAX_BYTES)
 }
 
+/// Blocking download of an allowed CDN URL into `to`, as it arrives, so a long video never sits in
+/// memory. `progress` hears the percentage. Call from a worker thread.
+pub fn download(url: &str, to: &mut impl std::io::Write, mut progress: impl FnMut(u32)) -> Result<(), String> {
+    let (host, path) = allowed(url).ok_or_else(|| "not an Instagram CDN URL".to_owned())?;
+    let mut got = 0;
+    fetch_into(host, path, "Accept: */*\r\n", MAX_VIDEO, |bytes, total| {
+        to.write_all(bytes).map_err(|e| e.to_string())?;
+        got += bytes.len();
+        if let Some(total) = total.filter(|t| *t > 0) {
+            progress((got * 100 / total).min(100) as u32);
+        }
+        Ok(())
+    })
+}
+
 /// Blocking GET from GitHub (release info and downloads; WinHTTP follows GitHub's redirect to its
 /// download host itself). Call from a worker thread.
 pub fn get_github(url: &str, max: usize) -> Result<Vec<u8>, String> {
@@ -62,6 +80,16 @@ pub fn get_github(url: &str, max: usize) -> Result<Vec<u8>, String> {
 }
 
 fn fetch(host: &str, path: &str, accept: &str, max: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    fetch_into(host, path, accept, max, |bytes, _| {
+        out.extend_from_slice(bytes);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// GET, handing over each piece as it arrives with the full length, when the server says it.
+fn fetch_into(host: &str, path: &str, accept: &str, max: usize, mut each: impl FnMut(&[u8], Option<usize>) -> Result<(), String>) -> Result<(), String> {
     let s = session()?;
     unsafe {
         let conn = Handle(WinHttpConnect(s.0, &HSTRING::from(host), 443, 0));
@@ -83,18 +111,24 @@ fn fetch(host: &str, path: &str, accept: &str, max: usize) -> Result<Vec<u8>, St
         if status != 200 {
             return Err(format!("HTTP {status}"));
         }
-        let mut out = Vec::new();
+        let mut total = 0u32;
+        let mut len = 4u32;
+        let total = WinHttpQueryHeaders(req.0, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut total as *mut u32 as *mut _), &mut len, std::ptr::null_mut())
+            .is_ok()
+            .then_some(total as usize);
+        let mut got = 0;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let mut read = 0u32;
             WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read).map_err(|e| format!("read: {e}"))?;
             if read == 0 {
-                return Ok(out);
+                return if total.is_some_and(|t| got < t) { Err("connection lost".into()) } else { Ok(()) };
             }
-            out.extend_from_slice(&buf[..read as usize]);
-            if out.len() > max {
+            got += read as usize;
+            if got > max {
                 return Err("response too large".into());
             }
+            each(&buf[..read as usize], total)?;
         }
     }
 }
