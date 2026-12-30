@@ -164,6 +164,8 @@ impl InstagramDataSource {
             comments: p.comment_count.min(u32::MAX as u64) as u32,
             reposts: p.repost_count.min(u32::MAX as u64) as u32,
             shares: p.share_count.min(u32::MAX as u64) as u32,
+            likes_hidden: p.likes_hidden,
+            shares_hidden: p.shares_hidden,
             posted_at: p.taken_at,
             slides: p.slides.iter().skip(1).map(image_seed).collect(),
             video: p.video_url.clone(),
@@ -577,6 +579,10 @@ impl DataSource for InstagramDataSource {
         rows.iter()
             .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, replies: c.replies, gif: c.gif.as_ref().map(|(u, w, h)| (u.clone(), *w as f32 / (*h).max(1) as f32)) })
             .collect()
+    }
+
+    fn views(&self, post: &Post) -> Result<Option<u32>, String> {
+        Ok(self.client.views(&self.media_pk(post)?)?.map(|n| n.min(u32::MAX as u64) as u32))
     }
 
     fn replies(&self, post: &Post, comment: &CommentData) -> Vec<CommentData> {

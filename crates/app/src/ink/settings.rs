@@ -54,7 +54,7 @@ pub(crate) fn card(rows: Vec<AnyElement>) -> AnyElement {
     div()
         .w_full()
         .rounded(px(radius::R12))
-        .bg(i.page)
+        .bg(i.card)
         .border_1()
         .border_color(i.edge)
         .overflow_hidden()
@@ -183,6 +183,19 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                 }]),
                 group("Storage"),
                 card(vec![row(
+                    "Download location",
+                    SharedString::from(format!("Where saved photos and videos go. {}", crate::classic::settings::download_dir().display())),
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .when(crate::classic::settings::custom_download_dir().is_some(), |d| {
+                            d.child(Button::new("set-download-reset", "Use default").ghost().on_click(|_, _, cx| {
+                                crate::classic::settings::set_download_dir(None);
+                                cx.refresh_windows();
+                            }))
+                        })
+                        .child(Button::new("set-download", "Change…").on_click(|_, _, cx| crate::classic::shell::pick_download_dir(cx))),
+                ), row(
                     "Cache location",
                     SharedString::from(format!("Images and your inbox, so taqueria opens instantly. {}", dir.display())),
                     div()

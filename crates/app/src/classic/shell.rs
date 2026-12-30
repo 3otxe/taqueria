@@ -254,6 +254,20 @@ pub fn move_cache(pick: bool, cx: &mut gpui_kit::App) {
     .detach();
 }
 
+/// Pick the folder saved photos and videos go to.
+pub fn pick_download_dir(cx: &mut gpui_kit::App) {
+    let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Save here".into()) });
+    cx.spawn(async move |cx| {
+        let Ok(Ok(Some(mut paths))) = picked.await else { return };
+        let Some(dir) = paths.pop() else { return };
+        cx.update(|cx| {
+            crate::classic::settings::set_download_dir(Some(dir));
+            cx.refresh_windows();
+        });
+    })
+    .detach();
+}
+
 /// A toast that runs `f` when clicked (a new message opens its chat).
 /// `face`: whose profile picture the toast shows (a new message's sender).
 pub fn toast_open(cx: &mut gpui_kit::App, title: impl Into<SharedString>, body: impl Into<SharedString>, kind: usize, face: Option<u64>, f: impl Fn(&mut gpui_kit::App) + 'static) {
@@ -2349,7 +2363,8 @@ impl Render for AppView {
             .relative()
             .font_family(ui::font())
             .text_color(t.text)
-            .bg(t.bg_window)
+            // With a window effect on, the new shell's own cards are the background.
+            .when(!self.embedded || ui::ink::ink().backdrop.a >= 1., |d| d.bg(t.bg_window))
             .on_action(cx.listener(|this, _: &TogglePalette, w, cx| this.toggle_palette(w, cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, w, cx| this.set_zoom(ui::zoom::step(1), w, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, w, cx| this.set_zoom(ui::zoom::step(-1), w, cx)))
