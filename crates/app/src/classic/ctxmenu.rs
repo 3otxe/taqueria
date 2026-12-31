@@ -372,7 +372,7 @@ fn media_items(items: &mut Vec<Item>, seed: u64, video: Option<String>, name: St
         items.push(item("Copy image", move |cx| copy_image(cx, u)));
     }
     if let Some(u) = open.or(video).or(image) {
-        items.push(item("Open in browser", move |cx| cx.open_url(&u)));
+        items.push(item("Open in browser", move |cx| crate::links::browse(cx, &u)));
     }
 }
 
@@ -422,7 +422,7 @@ pub fn profile_menu(cx: &mut App, pos: Point<Pixels>, user: u64) {
     let link = profile_link(&u.username);
     let l = link.clone();
     items.push(item("Copy profile link", move |cx| copy_text(cx, l, "Link copied to clipboard")));
-    items.push(item("Open in browser", move |cx| cx.open_url(&link)));
+    items.push(item("Open in browser", move |cx| crate::links::browse(cx, &link)));
     if user != 0 {
         items.push(item("Message", move |cx| crate::classic::profile::message(user, cx)));
         let on = data::is_following(cx, user, u.you_follow.unwrap_or(false));

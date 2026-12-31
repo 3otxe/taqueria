@@ -20,6 +20,7 @@ pub mod health;
 pub mod hotkey;
 pub mod media;
 mod host;
+pub mod links;
 pub mod session;
 pub mod taskbar;
 pub mod toast;

@@ -169,6 +169,14 @@ pub trait DataSource: Send + Sync + 'static {
     fn media_post(&self, _media_id: &str) -> Option<Post> {
         None
     }
+    /// The post or reel a link points at, by its numeric media id.
+    fn linked_post(&self, _pk: &str) -> Result<Post, String> {
+        Err("not here".into())
+    }
+    /// Some reel's link, to test opening links with.
+    fn any_reel_link(&self) -> Result<String, String> {
+        Err("not here".into())
+    }
     /// The whole post behind a thin grid tile (reposts carry no video, caption or date).
     fn full_post(&self, _post: &Post) -> Option<Post> {
         None

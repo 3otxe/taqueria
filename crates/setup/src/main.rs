@@ -128,6 +128,8 @@ fn uninstall() -> Result<(), String> {
     }
     let wipe = message("Also delete your sign-ins, settings and cache?\n\nChoose No to keep them for a reinstall.", MB_YESNO | MB_ICONQUESTION) == IDYES.0;
     stop_running();
+    // Windows shouldn't go on giving Instagram links to a program that's gone.
+    let _ = Command::new(install_dir().join(EXE)).arg("--forget-links").status();
     let _ = fs::remove_file(shortcut());
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY));

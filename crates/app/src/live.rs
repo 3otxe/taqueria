@@ -1196,6 +1196,16 @@ impl DataSource for InstagramDataSource {
         self.post(&p)
     }
 
+    fn linked_post(&self, pk: &str) -> Result<Post, String> {
+        self.post(&self.client.media(pk)?).ok_or_else(|| "no picture".to_owned())
+    }
+
+    fn any_reel_link(&self) -> Result<String, String> {
+        // Instagram's own account always has one.
+        let page = self.client.user_posts("instagram", None)?;
+        page.items.iter().find(|p| p.media_type == 2 && !p.code.is_empty()).map(|p| format!("https://www.instagram.com/reel/{}/", p.code)).ok_or_else(|| "no reel".to_owned())
+    }
+
     fn full_post(&self, post: &Post) -> Option<Post> {
         let pk = self.reg.lock().unwrap().media.get(&post.id).cloned()?;
         self.media_post(&pk)

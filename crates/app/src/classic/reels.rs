@@ -58,6 +58,8 @@ pub struct ReelsView {
     views_wait: Option<Instant>,
     _views: Option<Task<()>>,
     /// This reel's caption is open in full.
+    /// A link's reel is loading.
+    opening: bool,
     caption_open: bool,
     caption_scroll: gpui_kit::ScrollHandle,
     _load: Option<Task<()>>,
@@ -131,10 +133,39 @@ impl ReelsView {
             views: HashMap::new(),
             views_wait: None,
             _views: None,
+            opening: false,
             caption_open: false,
             caption_scroll: gpui_kit::ScrollHandle::new(),
             _load: None,
         }
+    }
+
+    /// A link's reel is on its way: the page waits for it.
+    pub fn wait_for_link(&mut self, cx: &mut Context<Self>) {
+        crate::classic::media::stop(cx);
+        self.opening = true;
+        self.comments = None;
+        cx.notify();
+    }
+
+    /// The link's reel, in front of the one that was on; `None`: it couldn't be loaded.
+    pub fn show_linked(&mut self, post: Option<Post>, cx: &mut Context<Self>) {
+        crate::classic::media::stop(cx);
+        self.opening = false;
+        self.started = None;
+        self.comments = None;
+        self.caption_open = false;
+        if let Some(post) = post {
+            self.posts.retain(|p| p.id != post.id);
+            self.index = self.index.min(self.posts.len());
+            self.posts.insert(self.index, post);
+            self.rail.snap(self.index as f32);
+            if !self.tried {
+                self.load(false, cx);
+            }
+            self.load_views(cx);
+        }
+        cx.notify();
     }
 
     fn load(&mut self, more: bool, cx: &mut Context<Self>) {
@@ -218,6 +249,9 @@ impl ReelsView {
     }
 
     fn step(&mut self, dir: i32, cx: &mut Context<Self>) {
+        if self.opening {
+            return;
+        }
         let next = (self.index as i32 + dir).clamp(0, self.posts.len().saturating_sub(1) as i32) as usize;
         if next == self.index {
             return;
@@ -507,9 +541,9 @@ impl Render for ReelsView {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.vol_drag = false));
-        let Some(p) = self.posts.get(self.index).cloned() else {
+        let Some(p) = self.posts.get(self.index).filter(|_| !self.opening).cloned() else {
             let h = ((window.viewport_size().height.as_f32() / ui::zoom::zoom()) - crate::classic::shell::TITLE_H - 32.).clamp(320., 1100.);
-            let body = if self.loading || !self.tried {
+            let body = if self.opening || self.loading || !self.tried {
                 crate::classic::widgets::slow_skeleton("reels-skel", window, cx, |cx| {
                     div().flex().justify_center().child(ui::skeleton(cx).w(px(h * 9. / 16.)).h(px(h)).rounded(radius::LG)).into_any_element()
                 })
