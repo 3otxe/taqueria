@@ -9,23 +9,39 @@
 /// The name people see: window title, tray, notifications. Internal names stay Lumen.
 pub const APP_NAME: &str = "taqueria";
 
+#[cfg(windows)]
 pub mod accent;
+#[cfg(windows)]
 pub mod memory;
 pub mod api;
+#[cfg(windows)]
 pub mod capture;
 pub mod cdn;
 pub mod docids;
+#[cfg(windows)]
 pub mod emoji;
 pub mod health;
+#[cfg(windows)]
 pub mod hotkey;
+#[cfg(windows)]
 pub mod media;
+#[cfg(windows)]
 mod host;
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "macos")]
+pub use mac::{accent, capture, emoji, host, hotkey, media, memory, taskbar, toast, tray, update};
 pub mod session;
+#[cfg(windows)]
 pub mod taskbar;
+#[cfg(windows)]
 pub mod toast;
+#[cfg(windows)]
 pub mod tray;
+#[cfg(windows)]
 pub mod update;
 pub mod watch;
+mod wave;
 
 use std::{
     path::PathBuf,
@@ -120,6 +136,7 @@ pub enum CallEvent {
 pub static CALL_DEVICES: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 /// Standard base64 (call frames come from the page as base64 JPEG). `None` on bad input.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let val = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
@@ -147,6 +164,7 @@ fn base64_round_trip() {
     assert_eq!(base64_decode("a$=="), None);
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum Command {
     Request { method: Method, path: String, body: Option<String>, headers: Vec<(String, String)>, reply: Sender<Result<Response, String>> },
     ShowLogin,
@@ -192,8 +210,7 @@ impl Net {
 
     /// Default profile folder: `%LOCALAPPDATA%\Lumen\WebView2`.
     pub fn default_profile_dir() -> PathBuf {
-        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        base.join("Lumen").join("WebView2")
+        data_dir().join("WebView2")
     }
 
     /// Same-origin request to `path` (must start with `/`). Blocks only the caller of `recv()`.
@@ -283,6 +300,7 @@ impl Net {
 }
 
 /// Seconds to add to UTC for local wall-clock time (Windows time zone, DST included).
+#[cfg(windows)]
 pub fn local_utc_offset() -> i64 {
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     let mut tz = TIME_ZONE_INFORMATION::default();
@@ -295,6 +313,37 @@ pub fn local_utc_offset() -> i64 {
     };
     // Windows bias is UTC − local, in minutes.
     -(bias as i64) * 60
+}
+
+/// Seconds to add to UTC for local wall-clock time.
+#[cfg(target_os = "macos")]
+pub fn local_utc_offset() -> i64 {
+    /// `struct tm` from <time.h>.
+    #[repr(C)]
+    struct Tm {
+        fields: [i32; 9],
+        gmtoff: std::ffi::c_long,
+        zone: *const std::ffi::c_char,
+    }
+    unsafe extern "C" {
+        fn time(t: *mut i64) -> i64;
+        fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+    let mut tm = Tm { fields: [0; 9], gmtoff: 0, zone: std::ptr::null() };
+    unsafe {
+        let now = time(std::ptr::null_mut());
+        localtime_r(&now, &mut tm);
+    }
+    tm.gmtoff as i64
+}
+
+/// Where taqueria keeps its own files.
+pub fn data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Library/Application Support/taqueria");
+    }
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Lumen")
 }
 
 /// Standard base64 (multipart uploads go to the page as text).

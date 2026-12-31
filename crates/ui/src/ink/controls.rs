@@ -179,7 +179,7 @@ impl Button {
         self
     }
     pub fn shortcut(mut self, k: impl Into<SharedString>) -> Self {
-        self.shortcut = Some(k.into());
+        self.shortcut = Some(crate::keys(&k.into()));
         self
     }
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
@@ -288,7 +288,7 @@ impl IconButton {
         self
     }
     pub fn shortcut(mut self, k: impl Into<SharedString>) -> Self {
-        self.shortcut = Some(k.into());
+        self.shortcut = Some(crate::keys(&k.into()));
         self
     }
     pub fn on_click(mut self, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
@@ -360,7 +360,7 @@ pub fn field(id: impl Into<ElementId>, input: &Entity<gpui_kit::base::input::Inp
 /// Keyboard shortcut chip ("Ctrl K").
 pub fn key_hint(keys: &str) -> AnyElement {
     let i = ink();
-    div().h(px(20.)).px(px(6.)).flex().items_center().rounded(px(radius::R4)).border_1().border_color(i.edge_strong).ink(T::Xs).text_color(i.text3).child(SharedString::from(keys.to_owned())).into_any_element()
+    div().h(px(20.)).px(px(6.)).flex().items_center().rounded(px(radius::R4)).border_1().border_color(i.edge_strong).ink(T::Xs).text_color(i.text3).child(crate::keys(keys)).into_any_element()
 }
 
 // ---------- segmented / tabs ----------

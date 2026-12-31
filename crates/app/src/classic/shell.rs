@@ -1285,7 +1285,7 @@ impl AppView {
         window.set_rem_size(gpui_kit::px(16. * ui::zoom::zoom()));
         self.feed.update(cx, |f, _| f.on_zoom());
         self.messages.update(cx, |m, _| m.on_zoom());
-        toast(cx, format!("Zoom {:.0}%", ui::zoom::zoom() * 100.), "Ctrl + / Ctrl - · Ctrl 0 resets", 2);
+        toast(cx, format!("Zoom {:.0}%", ui::zoom::zoom() * 100.), crate::os("Ctrl + / Ctrl - · Ctrl 0 resets", "⌘+ / ⌘- · ⌘0 resets"), 2);
         window.refresh();
         cx.notify();
     }
@@ -1704,7 +1704,7 @@ impl AppView {
                         .items_center()
                         .gap(px(12.))
                         .child(div().flex_1().type_style(Type::Body).text_color(t.text).child(*what))
-                        .child(div().px(px(8.)).py(px(2.)).rounded(radius::SM).bg(t.surface2).type_style(Type::CalloutStrong).text_color(t.text_secondary).child(*k))
+                        .child(div().px(px(8.)).py(px(2.)).rounded(radius::SM).bg(t.surface2).type_style(Type::CalloutStrong).text_color(t.text_secondary).child(ui::keys(k)))
                 }))
         };
         Some(
@@ -1944,15 +1944,16 @@ impl AppView {
             .items_center()
             .flex_shrink_0()
             .child(
-                div()
-                    .id("drag-name")
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    // Left edge of the nav icons: 12 px nav padding + 12 px item padding.
-                    .pl(px(24.))
-                    .pr(px(8.))
-                    .window_control_area(WindowControlArea::Drag)
+                crate::drag_area(
+                    div()
+                        .id("drag-name")
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        // Left edge of the nav icons: 12 px nav padding + 12 px item padding.
+                        .pl(px(24f32.max(crate::window_buttons_w(window) + 6.)))
+                        .pr(px(8.)),
+                )
                     .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(net::APP_NAME)),
             )
             // Back / forward through screens (also mouse 4 / 5); outside the drag area so they click.
@@ -1968,13 +1969,7 @@ impl AppView {
                     .child(IconButton::new("nav-fwd", "chevron-right").side(16.).color(dim(fwd)).tooltip("Forward").on_click(cx.listener(|this, _, w, cx| this.history(true, w, cx))))
             })
             .child(
-                div()
-                    .id("drag")
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .window_control_area(WindowControlArea::Drag)
+                crate::drag_area(div().id("drag").flex_1().h_full().flex().items_center())
                     .when(self.slow_motion, |d| {
                         d.child(div().ml_3().type_style(Type::Caption).text_color(t.warning).child("0.2× motion"))
                     }),
@@ -1999,9 +1994,11 @@ impl AppView {
                         })),
                 )
             })
-            .child(caption("min", "\u{E921}", "Minimize", WindowControlArea::Min, false))
-            .child(caption("max", if maximized { "\u{E923}" } else { "\u{E922}" }, if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
-            .child(caption("close", "\u{E8BB}", "Close", WindowControlArea::Close, true))
+            .when(cfg!(not(target_os = "macos")), |d| {
+                d.child(caption("min", "\u{E921}", "Minimize", WindowControlArea::Min, false))
+                    .child(caption("max", if maximized { "\u{E923}" } else { "\u{E922}" }, if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
+                    .child(caption("close", "\u{E8BB}", "Close", WindowControlArea::Close, true))
+            })
     }
 
     /// Instagram's nav: items stacked from the top, More pinned to the bottom. Wide with labels from
@@ -2184,7 +2181,7 @@ impl AppView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .tooltip(if a == ui::Accent::Windows { "Windows accent color".to_owned() } else { a.label().to_owned() })
+                                .tooltip(if a == ui::Accent::Windows { crate::os("Windows accent color", "macOS accent color").to_owned() } else { a.label().to_owned() })
                                 .when(a == ui::Accent::Windows, |d| {
                                     // The Windows logo: four panes.
                                     d.child(div().flex().flex_col().gap(px(1.)).children((0..2).map(|_| div().flex().gap(px(1.)).children((0..2).map(|_| div().size(px(6.)).bg(on_swatch))))))
@@ -2196,14 +2193,14 @@ impl AppView {
                                 })),
                         )
                     })),
-                ).child(div().type_style(Type::Callout).text_color(t.text_secondary).child(if look.accent == ui::Accent::Windows { "Windows: follows your system accent".to_owned() } else { look.accent.label().to_owned() })),
+                ).child(div().type_style(Type::Callout).text_color(t.text_secondary).child(if look.accent == ui::Accent::Windows { crate::os("Windows: follows your system accent", "macOS: follows your system accent").to_owned() } else { look.accent.label().to_owned() })),
             )
             .child(row("set-interface", "Interface: classic", "Switch to the new taqueria. You can come back any time").on_click(cx.listener(|_, _, _, cx| crate::switch_interface(crate::settings::Interface::New, cx))))
             )
             .child(div().type_style(Type::Micro).text_color(t.text_tertiary).mt_4().child("APP"))
             .child({
                 let on = crate::classic::settings::tray();
-                row("set-tray", "Keep running in the tray when closed", if on { "On: closing hides taqueria; notifications keep coming" } else { "Off: closing quits taqueria" }).on_click(cx.listener(move |_, _, _, cx| {
+                row("set-tray", crate::os("Keep running in the tray when closed", "Keep running when the window is closed"), if on { "On: closing hides taqueria; notifications keep coming" } else { "Off: closing quits taqueria" }).on_click(cx.listener(move |_, _, _, cx| {
                     crate::classic::settings::set("tray", !on);
                     cx.notify();
                 }))
@@ -2233,7 +2230,7 @@ impl AppView {
             })
             .child({
                 let on = crate::classic::settings::start_with_windows();
-                row("set-autostart", "Start taqueria with Windows", if on { "On: starts hidden in the tray" } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
+                row("set-autostart", crate::os("Start taqueria with Windows", "Open taqueria at login"), if on { crate::os("On: starts hidden in the tray", "On: starts hidden, in the menu bar") } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
                     match net::tray::set_start_with_windows(!on) {
                         Ok(()) => crate::classic::settings::set("start_with_windows", !on),
                         Err(e) => toast(cx, "Couldn't change that", e, 3),

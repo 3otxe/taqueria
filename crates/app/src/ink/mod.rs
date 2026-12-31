@@ -54,14 +54,14 @@ pub const TITLE_H: f32 = 38.;
 /// (GPUI ranks context-free bindings deepest); under classic nothing handles them and classic's run.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-k", TogglePalette, None),
+        KeyBinding::new(key!("k"), TogglePalette, None),
         KeyBinding::new("escape", Dismiss, None),
-        KeyBinding::new("ctrl-shift-l", ToggleMode, None),
-        KeyBinding::new("ctrl-1", GoHome, None),
-        KeyBinding::new("ctrl-2", GoExplore, None),
-        KeyBinding::new("ctrl-3", GoReels, None),
-        KeyBinding::new("ctrl-4", GoMessages, None),
-        KeyBinding::new("ctrl-5", ToggleNotifications, None),
+        KeyBinding::new(key!("shift-l"), ToggleMode, None),
+        KeyBinding::new(key!("1"), GoHome, None),
+        KeyBinding::new(key!("2"), GoExplore, None),
+        KeyBinding::new(key!("3"), GoReels, None),
+        KeyBinding::new(key!("4"), GoMessages, None),
+        KeyBinding::new(key!("5"), ToggleNotifications, None),
         // Same context as classic's and bound after it, so these win inside the new shell; under
         // the classic interface nothing handles them and classic's own bindings run.
         KeyBinding::new("n", ToggleNotifications, Some("Lumen && !Input")),
@@ -825,17 +825,17 @@ impl Shell {
             .flex()
             .items_center()
             // Back / forward through screens (mouse 4 / 5 too); outside the drag area so they click.
-            .child(div().pl(px(6.)).flex().items_center().gap(px(2.)).children([(false, "nav-back", "chevron-left", "Back", back), (true, "nav-fwd", "chevron-right", "Forward", fwd)].map(|(forward, id, icon, label, can)| {
+            .child(div().pl(px(6. + crate::window_buttons_w(window))).flex().items_center().gap(px(2.)).children([(false, "nav-back", "chevron-left", "Back", back), (true, "nav-fwd", "chevron-right", "Forward", fwd)].map(|(forward, id, icon, label, can)| {
                 div().when(!can, |d| d.opacity(0.4)).child(IconButton::new(id, icon).size(28.).on_surface(i.window).tooltip(label).on_click(cx.listener(move |this, _, w, cx| {
                     if let Some(c) = &this.classic {
                         c.update(cx, |a, cx| a.go_history(forward, w, cx));
                     }
                 })))
             })))
-            .child(div().id("drag-l").h_full().pl(px(8.)).pr(px(8.)).flex().items_center().window_control_area(WindowControlArea::Drag).child(div().font_family(ui::ink::FONT).text_size(px(12.)).line_height(px(16.)).font_weight(gpui_kit::FontWeight::MEDIUM).text_color(i.text2).child(net::APP_NAME)))
-            .child(div().id("drag-m").flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(crate::drag_area(div().id("drag-l").h_full().pl(px(8.)).pr(px(8.)).flex().items_center()).child(div().font_family(ui::ink::FONT).text_size(px(12.)).line_height(px(16.)).font_weight(gpui_kit::FontWeight::MEDIUM).text_color(i.text2).child(net::APP_NAME)))
+            .child(crate::drag_area(div().id("drag-m").flex_1().h_full()))
             .child(search)
-            .child(div().id("drag-r").flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(crate::drag_area(div().id("drag-r").flex_1().h_full()))
             .when(slow, |d| d.child(div().mr(px(8.)).ink(T::Sm).text_color(i.warning).child("0.2× motion")))
             .when_some(update, |d, v| {
                 d.child(div().mr(px(8.)).child(Button::new("update-pill", format!("Update to {v}")).primary().size(28.).on_surface(i.window).on_click(cx.listener(|this, _, _, cx| {
@@ -844,9 +844,11 @@ impl Shell {
                     }
                 }))))
             })
-            .child(caption("min", "\u{E921}", "Minimize", WindowControlArea::Min, false))
-            .child(caption("max", if maximized { "\u{E923}" } else { "\u{E922}" }, if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
-            .child(caption("close", "\u{E8BB}", "Close", WindowControlArea::Close, true))
+            .when(cfg!(not(target_os = "macos")), |d| {
+                d.child(caption("min", "\u{E921}", "Minimize", WindowControlArea::Min, false))
+                    .child(caption("max", if maximized { "\u{E923}" } else { "\u{E922}" }, if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
+                    .child(caption("close", "\u{E8BB}", "Close", WindowControlArea::Close, true))
+            })
     }
 
     fn body(&self, _cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -1092,7 +1094,7 @@ pub(crate) fn appearance_rows(window: &mut Window, cx: &mut App) -> Vec<AnyEleme
                     _ => d.w(px(28.)).p(px(3.)).child(div().size_full().rounded(px(radius::FULL)).bg(a.swatch())),
                 })
                 .on_click(move |_, _, cx| set_theme(|s| s.accent = a, cx));
-            let el = ui::ink::tooltip(el, Some(if a == Accent::Windows { "Same as Windows".into() } else { a.label().into() }), None);
+            let el = ui::ink::tooltip(el, Some(if a == Accent::Windows { crate::os("Same as Windows", "Same as macOS").into() } else { a.label().into() }), None);
             div().flex().items_center().gap(px(8.)).child(el).when(a == Accent::Windows, |d| d.child(div().w(px(1.)).h(px(16.)).bg(i.edge_strong)))
         }))
         .into_any_element();

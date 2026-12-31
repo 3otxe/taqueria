@@ -189,6 +189,7 @@ name = "app"
 version = "0.3.7"
 dependencies = [
  "gpui-kit",
+ "gpui-pre-platform",
  "image",
  "mock",
  "motion",

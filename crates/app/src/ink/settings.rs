@@ -85,7 +85,7 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
         .flex_col()
         .gap(px(2.))
         .child(div().px(px(12.)).pb(px(12.)).ink(T::Title).text_color(i.text).child("Settings"))
-        .children(SECTIONS.iter().map(|&(s, icon, label, _)| {
+        .children(SECTIONS.iter().filter(|s| crate::call::AVAILABLE || s.0 != Section::Voice).map(|&(s, icon, label, _)| {
             let on = s == section;
             let at = at.clone();
             div()
@@ -118,7 +118,7 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                 group("Motion"),
                 card(vec![row(
                     "Reduce motion",
-                    "Moves land at once and fades stay short. On whenever Windows' animation effects are off.",
+                    crate::os("Moves land at once and fades stay short. On whenever Windows' animation effects are off.", "Moves land at once and fades stay short. On whenever macOS' Reduce Motion is on."),
                     switch("set-reduce", reduced, |on, _, cx| {
                         motion::set_reduced_motion(on);
                         cx.set_reduce_motion(on);
@@ -133,7 +133,7 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
             vec![
                 card(vec![
                     row(
-                        "Keep running in the tray when closed",
+                        crate::os("Keep running in the tray when closed", "Keep running when the window is closed"),
                         "Closing hides taqueria; messages and calls keep coming.",
                         switch("set-tray", crate::classic::settings::tray(), |on, _, cx| {
                             crate::classic::settings::set("tray", on);
@@ -141,8 +141,8 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                         }, window, cx),
                     ),
                     row(
-                        "Start with Windows",
-                        "Starts hidden in the tray.",
+                        crate::os("Start with Windows", "Open at login"),
+                        crate::os("Starts hidden in the tray.", "Starts hidden, in the menu bar."),
                         switch("set-autostart", crate::classic::settings::start_with_windows(), |on, _, cx| {
                             match net::tray::set_start_with_windows(on) {
                                 Ok(()) => crate::classic::settings::set("start_with_windows", on),

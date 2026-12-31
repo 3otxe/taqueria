@@ -1,0 +1,68 @@
+# builds the mac app for intel n apple silicon, n checks windows still builds. nothing gets released from here
+name: mac
+
+on:
+  push:
+    branches: [mac]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: rust from rust-toolchain.toml
+        run: |
+          rustup show
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: icon
+        run: |
+          mkdir -p target/icon
+          xcrun actool assets/brand/taqueria.icon --compile target/icon --app-icon taqueria \
+            --platform macosx --target-device mac --minimum-deployment-target 15.0 \
+            --output-partial-info-plist target/icon/icon.plist --output-format human-readable-text --errors --warnings
+
+      - name: apple silicon
+        run: cargo build --release --locked -p app --target aarch64-apple-darwin
+
+      - name: intel
+        run: cargo build --release --locked -p app --target x86_64-apple-darwin
+
+      # zipped here cuz artifacts drop the executable bit
+      - name: taqueria.app
+        run: |
+          crates/app/mac/bundle.sh target/icon target/{aarch64,x86_64}-apple-darwin/release/app
+          codesign --verify --strict target/mac/taqueria.app
+          ditto -c -k --keepParent target/mac/taqueria.app taqueria-mac.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taqueria-mac
+          path: taqueria-mac.zip
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: rust from rust-toolchain.toml
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build the app
+        run: cargo build --release --locked -p app

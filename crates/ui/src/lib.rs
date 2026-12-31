@@ -17,6 +17,18 @@ pub use typography::{FONT, MONO, Type, TypeExt, font};
 pub use spacing::space;
 pub use zoom::px;
 
+/// How a shortcut is written here: "Ctrl Shift L" on Windows, "⇧⌘L" on the Mac.
+pub fn keys(k: &str) -> gpui_kit::SharedString {
+    if !cfg!(target_os = "macos") || !["Ctrl", "Alt", "Shift"].iter().any(|m| k.contains(m)) {
+        return k.to_owned().into();
+    }
+    let parts: Vec<&str> = k.split([' ', '+']).filter(|p| !p.is_empty()).collect();
+    let mark = |name: &str, sign: &'static str| if parts.contains(&name) { sign } else { "" };
+    // Apple's order: option, shift, command, then the key.
+    let rest: String = parts.iter().filter(|p| !matches!(**p, "Ctrl" | "Alt" | "Shift")).copied().collect::<Vec<_>>().join(" ");
+    format!("{}{}{}{rest}", mark("Alt", "⌥"), mark("Shift", "⇧"), mark("Ctrl", "⌘")).into()
+}
+
 /// Reads right to left: the first letter with a direction is Arabic or Hebrew (#10), so the text
 /// aligns right. Digits, punctuation and emoji don't decide.
 pub fn is_rtl(text: &str) -> bool {

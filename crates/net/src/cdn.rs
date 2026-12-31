@@ -2,8 +2,10 @@
 //! signed and public, so no cookies are sent; only Instagram's image hosts are allowed. Also
 //! taqueria's own update checks and downloads, from GitHub only.
 
+#[cfg(windows)]
 use std::sync::OnceLock;
 
+#[cfg(windows)]
 use windows::{
     Win32::Networking::WinHttp::*,
     core::{HSTRING, PCWSTR, w},
@@ -24,18 +26,24 @@ pub fn allowed(url: &str) -> Option<(&str, &str)> {
     ok.then_some((host, path))
 }
 
+#[cfg(windows)]
 struct Session(*mut core::ffi::c_void);
 // WinHTTP session handles may be shared across threads.
+#[cfg(windows)]
 unsafe impl Send for Session {}
+#[cfg(windows)]
 unsafe impl Sync for Session {}
 
+#[cfg(windows)]
 fn session() -> Result<&'static Session, String> {
     static S: OnceLock<Session> = OnceLock::new();
     let s = S.get_or_init(|| Session(unsafe { WinHttpOpen(w!("Lumen"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0) }));
     if s.0.is_null() { Err("WinHttpOpen failed".into()) } else { Ok(s) }
 }
 
+#[cfg(windows)]
 struct Handle(*mut core::ffi::c_void);
+#[cfg(windows)]
 impl Drop for Handle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -88,7 +96,16 @@ fn fetch(host: &str, path: &str, accept: &str, max: usize) -> Result<Vec<u8>, St
     Ok(out)
 }
 
+/// The app's own URLSession does the download on the Mac.
+#[cfg(target_os = "macos")]
+fn fetch_into(host: &str, path: &str, accept: &str, max: usize, mut each: impl FnMut(&[u8], Option<usize>) -> Result<(), String>) -> Result<(), String> {
+    let accept = accept.trim().trim_start_matches("Accept: ");
+    let bytes = crate::host::http(&format!("https://{host}/{path}"), accept, max)?;
+    each(&bytes, Some(bytes.len()))
+}
+
 /// GET, handing over each piece as it arrives with the full length, when the server says it.
+#[cfg(windows)]
 fn fetch_into(host: &str, path: &str, accept: &str, max: usize, mut each: impl FnMut(&[u8], Option<usize>) -> Result<(), String>) -> Result<(), String> {
     let s = session()?;
     unsafe {

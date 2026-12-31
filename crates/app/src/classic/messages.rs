@@ -3962,7 +3962,7 @@ impl MessagesView {
                     .child(div().type_style(Type::Headline).text_color(t.text).truncate().child(thread_name(cx, &p.thread)))
                     .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(subtitle)),
             )
-            .when(!is_draft(p.thread.id), |d| {
+            .when(crate::call::AVAILABLE && !is_draft(p.thread.id), |d| {
                 let thread = p.thread.clone();
                 // A call that started here and hasn't ended (on your phone, say). Calling joins it:
                 // Instagram moves the call to whichever device joins last.

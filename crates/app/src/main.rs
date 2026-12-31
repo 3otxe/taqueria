@@ -1,6 +1,13 @@
 // Release builds are GUI-subsystem: no console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+/// A shortcut with Ctrl, or Cmd on the Mac: `key!("shift-l")`.
+macro_rules! key {
+    ($k:literal) => {
+        crate::os(concat!("ctrl-", $k), concat!("cmd-", $k))
+    };
+}
+
 mod anim;
 mod budget;
 mod call;
@@ -36,6 +43,28 @@ use gpui_kit::{
 
 use crate::data::{Data, Users};
 use crate::settings::Interface;
+
+/// Words that differ between the two systems.
+pub const fn os(windows: &'static str, mac: &'static str) -> &'static str {
+    if cfg!(target_os = "macos") { mac } else { windows }
+}
+
+/// An empty part of a title bar: drags the window, double click zooms it. Windows does both itself
+/// for a drag area; the Mac wants to be asked.
+pub fn drag_area(el: gpui_kit::Stateful<gpui_kit::Div>) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let el = el.window_control_area(gpui_kit::WindowControlArea::Drag);
+    if !cfg!(target_os = "macos") {
+        return el;
+    }
+    el.on_mouse_down(gpui_kit::MouseButton::Left, |e, window, _| {
+        if e.click_count == 2 { window.titlebar_double_click() } else { window.start_window_move() }
+    })
+}
+
+/// Room for the Mac's own window buttons at the start of a title bar (none in full screen).
+pub fn window_buttons_w(window: &Window) -> f32 {
+    if cfg!(target_os = "macos") && !window.is_fullscreen() { 76. } else { 0. }
+}
 
 /// The window's root: builds exactly one interface and swaps it live (250 MB cap: never both).
 pub struct Root {
@@ -210,6 +239,87 @@ fn save_bounds(window: &gpui_kit::Window) {
     settings::save_window_bounds([b.origin.x.as_f32(), b.origin.y.as_f32(), b.size.width.as_f32(), b.size.height.as_f32()], max);
 }
 
+/// The Mac's menu bar, with the keys every Mac app has.
+#[cfg(target_os = "macos")]
+fn menus(cx: &mut App) {
+    use gpui_kit::{KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, base::input as text};
+    gpui_kit::actions!(mac, [Quit, HideApp, HideOthers, ShowAll, Minimize, Zoom, CloseWindow]);
+
+    fn front(cx: &mut App, f: impl FnOnce(&mut Window) + 'static) {
+        if let Some(w) = cx.active_window() {
+            cx.defer(move |cx| drop(w.update(cx, |_, window, _| f(window))));
+        }
+    }
+    cx.on_action(|_: &Quit, cx| {
+        for w in cx.windows() {
+            let _ = w.update(cx, |_, window, _| save_bounds(window));
+        }
+        cx.quit()
+    });
+    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &Minimize, cx| front(cx, |w| w.minimize_window()));
+    cx.on_action(|_: &Zoom, cx| front(cx, |w| w.zoom_window()));
+    // Like the red button: the app keeps running and the Dock icon brings the window back.
+    cx.on_action(|_: &CloseWindow, cx| {
+        front(cx, |w| save_bounds(w));
+        media::pause(cx);
+        net::tray::hide_main_window();
+    });
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("cmd-alt-h", HideOthers, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+    ]);
+    let menu = |name: &'static str, items: Vec<MenuItem>| Menu::new(name).items(items);
+    cx.set_menus([
+        menu(net::APP_NAME, vec![
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide taqueria", HideApp),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit taqueria", Quit),
+        ]),
+        menu("Edit", vec![
+            MenuItem::os_action("Undo", text::Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", text::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", text::Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", text::Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", text::Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", text::SelectAll, OsAction::SelectAll),
+        ]),
+        menu("View", vec![
+            MenuItem::action("Refresh", classic::shell::RefreshFeed),
+            MenuItem::separator(),
+            MenuItem::action("Zoom In", classic::shell::ZoomIn),
+            MenuItem::action("Zoom Out", classic::shell::ZoomOut),
+            MenuItem::action("Actual Size", classic::shell::ZoomReset),
+            MenuItem::separator(),
+            MenuItem::action("Switch Light and Dark", ink::ToggleMode),
+        ]),
+        menu("Go", vec![
+            MenuItem::action("Home", ink::GoHome),
+            MenuItem::action("Explore", ink::GoExplore),
+            MenuItem::action("Reels", ink::GoReels),
+            MenuItem::action("Messages", ink::GoMessages),
+            MenuItem::action("Notifications", ink::ToggleNotifications),
+            MenuItem::separator(),
+            MenuItem::action("Search…", ink::TogglePalette),
+        ]),
+        menu("Window", vec![
+            MenuItem::action("Close", CloseWindow),
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", Zoom),
+        ]),
+    ]);
+}
+
 /// Tray icon: Open brings the window back, Quit exits.
 fn start_tray(cx: &mut gpui_kit::App) {
     net::taskbar::GAME_MODE.store(settings::game_mode(), std::sync::atomic::Ordering::Relaxed);
@@ -352,6 +462,8 @@ fn main() {
 
         classic::bind_keys(cx);
         ink::bind_keys(cx);
+        #[cfg(target_os = "macos")]
+        menus(cx);
         ui::ink::theme::set_windows_accent(cx.global::<ui::Appearance>().windows_accent);
         ui::ink::theme::set_spec(settings::ink_spec(), false);
 
@@ -374,7 +486,7 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
             window_min_size: Some(size(px(960.), px(620.))),
-            titlebar: Some(TitlebarOptions { title: Some(net::APP_NAME.into()), appears_transparent: true, traffic_light_position: None }),
+            titlebar: Some(TitlebarOptions { title: Some(net::APP_NAME.into()), appears_transparent: true, traffic_light_position: Some(gpui_kit::point(px(14.), px(12.))) }),
             window_background: WindowBackgroundAppearance::Opaque,
             ..Default::default()
         };

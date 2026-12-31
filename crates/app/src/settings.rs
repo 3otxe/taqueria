@@ -3,8 +3,7 @@
 use std::path::PathBuf;
 
 fn path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("Lumen").join(if crate::demo::on() { "settings-demo.json" } else { "settings.json" })
+    net::data_dir().join(if crate::demo::on() { "settings-demo.json" } else { "settings.json" })
 }
 
 /// Parsed once, then served from memory (render paths read these); every write refreshes it.

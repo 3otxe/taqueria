@@ -176,7 +176,7 @@ pub fn view(step: u8, window: &mut Window, cx: &mut Context<AppView>) -> AnyElem
         },
         2 => {
             parts.push(title("Your accounts").into_any_element());
-            parts.push(body("Add every account you use. The default one opens when taqueria starts with Windows.".into()).into_any_element());
+            parts.push(body(crate::os("Add every account you use. The default one opens when taqueria starts with Windows.", "Add every account you use. The default one opens when taqueria starts.").into()).into_any_element());
             let (current, default) = (crate::classic::settings::account(), crate::classic::settings::default_account());
             let me = signed_in(cx);
             let mut list = div().w(px(360.)).p(px(6.)).rounded(radius::XL).bg(t.surface2.opacity(0.85)).flex().flex_col();
@@ -267,7 +267,7 @@ pub fn view(step: u8, window: &mut Window, cx: &mut Context<AppView>) -> AnyElem
             let pop = staged("ob3-pop".into(), 60, Spring::JELLY, window, cx);
             parts.push(div().size(px(96.)).flex().items_center().justify_center().child(div().size(px(96. * pop.max(0.))).rounded(radius::FULL).bg(cream()).flex().items_center().justify_center().child(icon("circle-check", 44. * pop.max(0.01), ink_on_cream()))).into_any_element());
             parts.push(title("You're all set").into_any_element());
-            let tips = [("Ctrl K", "Jump to anyone or anything"), ("Ctrl R", "Refresh the feed"), ("F1", "Every shortcut"), ("×", "Closing keeps taqueria in the tray, so calls still ring")];
+            let tips = [("Ctrl K", "Jump to anyone or anything"), ("Ctrl R", "Refresh the feed"), ("F1", "Every shortcut"), ("×", crate::os("Closing keeps taqueria in the tray, so calls still ring", "Closing the window keeps taqueria running, so messages still come in"))];
             let mut col = div().w(px(360.)).flex().flex_col().gap(px(8.));
             for (i, (key, what)) in tips.into_iter().enumerate() {
                 let p = staged(format!("ob3-tip{i}"), 220 + i as u64 * STAGGER_MS, POP, window, cx);
@@ -278,7 +278,7 @@ pub fn view(step: u8, window: &mut Window, cx: &mut Context<AppView>) -> AnyElem
                         .flex_row()
                         .items_center()
                         .gap(px(12.))
-                        .child(div().min_w(px(64.)).h(px(28.)).px(px(8.)).rounded(radius::MD).bg(t.surface3).border_1().border_color(t.border_subtle).flex().items_center().justify_center().type_style(Type::Caption).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(key))
+                        .child(div().min_w(px(64.)).h(px(28.)).px(px(8.)).rounded(radius::MD).bg(t.surface3).border_1().border_color(t.border_subtle).flex().items_center().justify_center().type_style(Type::Caption).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(ui::keys(key)))
                         .child(div().flex_1().type_style(Type::Body).text_color(t.text_secondary).child(what)),
                 ));
             }

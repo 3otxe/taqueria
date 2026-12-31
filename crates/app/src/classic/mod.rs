@@ -35,24 +35,24 @@ use gpui_kit::{App, KeyBinding};
 pub fn bind_keys(cx: &mut App) {
     use shell::*;
     cx.bind_keys([
-        KeyBinding::new("ctrl-k", TogglePalette, None),
-        KeyBinding::new("ctrl-=", ZoomIn, None),
-        KeyBinding::new("ctrl-+", ZoomIn, None),
-        KeyBinding::new("ctrl-shift-=", ZoomIn, None),
-        KeyBinding::new("ctrl--", ZoomOut, None),
-        KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new(key!("k"), TogglePalette, None),
+        KeyBinding::new(key!("="), ZoomIn, None),
+        KeyBinding::new(key!("+"), ZoomIn, None),
+        KeyBinding::new(key!("shift-="), ZoomIn, None),
+        KeyBinding::new(key!("-"), ZoomOut, None),
+        KeyBinding::new(key!("0"), ZoomReset, None),
         KeyBinding::new("f11", ToggleSlowMotion, None),
         KeyBinding::new("f12", ToggleFrameOverlay, None),
-        KeyBinding::new("ctrl-shift-l", ToggleTheme, None),
+        KeyBinding::new(key!("shift-l"), ToggleTheme, None),
         KeyBinding::new("escape", Dismiss, None),
         // Registered after gpui-base's ctrl-v → Paste, so it wins in the DM composer's text box.
-        KeyBinding::new("ctrl-v", messages::PasteMedia, Some("Composer > Input")),
+        KeyBinding::new(key!("v"), messages::PasteMedia, Some("Composer > Input")),
         // Only while no text input has focus, so typing "/" or "n" in the composer still works.
         KeyBinding::new("/", OpenSearch, Some("Lumen && !Input")),
         KeyBinding::new("n", OpenNotifications, Some("Lumen && !Input")),
         KeyBinding::new("shift-?", ShowShortcuts, Some("Lumen && !Input")),
         KeyBinding::new("f1", ShowShortcuts, None),
-        KeyBinding::new("ctrl-r", RefreshFeed, None),
+        KeyBinding::new(key!("r"), RefreshFeed, None),
         KeyBinding::new("f5", RefreshFeed, None),
         // Feed / profile grid / post dialog navigation (the shell routes them; unhandled ones fall through).
         KeyBinding::new("j", NavNext, Some("Lumen && !Input")),

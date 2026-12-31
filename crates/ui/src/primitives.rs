@@ -231,7 +231,7 @@ impl Pressable {
     }
     /// Key hint shown after the tooltip label, e.g. "Ctrl+K". Needs `.tooltip`.
     pub fn shortcut(mut self, keys: impl Into<SharedString>) -> Self {
-        self.shortcut = Some(keys.into());
+        self.shortcut = Some(crate::keys(&keys.into()));
         self
     }
     /// Name read by screen readers when there's no tooltip to take it from.
@@ -334,7 +334,7 @@ impl IconButton {
     }
     /// Key hint shown after the tooltip label, e.g. "Ctrl+K". Needs `.tooltip`.
     pub fn shortcut(mut self, keys: impl Into<SharedString>) -> Self {
-        self.shortcut = Some(keys.into());
+        self.shortcut = Some(crate::keys(&keys.into()));
         self
     }
     /// Name read by screen readers when there's no tooltip to take it from.

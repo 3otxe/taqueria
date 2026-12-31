@@ -11,6 +11,9 @@ use gpui_kit::{App, Global, RenderImage, Task};
 use mock::Thread;
 use net::CallEvent;
 
+/// Calls are Windows only for now.
+pub const AVAILABLE: bool = cfg!(windows);
+
 use crate::data::{Data, user};
 
 /// Unanswered outgoing calls give up after this, like Instagram.

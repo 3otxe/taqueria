@@ -7,11 +7,13 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::App;
 
-const TRIM_AT: u64 = 220 * 1024 * 1024;
+// WebKit's pages alone are ~200 MB on the Mac: with Windows' limits it would trim all the time, and
+// redraw every picture each time, without ever getting under.
+const TRIM_AT: u64 = if cfg!(target_os = "macos") { 380 } else { 220 } * 1024 * 1024;
 /// Don't trim again within this: redecoding what's on screen every 10 s would cost more than it saves.
 const COOLDOWN: Duration = Duration::from_secs(30);
 const STARTUP: Duration = Duration::from_secs(60);
-const BOOT_TRIM_AT: u64 = 180 * 1024 * 1024;
+const BOOT_TRIM_AT: u64 = if cfg!(target_os = "macos") { 360 } else { 180 } * 1024 * 1024;
 const BOOT_COOLDOWN: Duration = Duration::from_secs(5);
 
 pub fn start(cx: &mut App) {

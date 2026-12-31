@@ -50,7 +50,7 @@ impl Entry {
     }
     pub fn shortcut(mut self, k: impl Into<SharedString>) -> Self {
         if let Entry::Item { shortcut, .. } = &mut self {
-            *shortcut = Some(k.into());
+            *shortcut = Some(crate::keys(&k.into()));
         }
         self
     }

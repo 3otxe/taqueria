@@ -106,7 +106,7 @@ pub fn hook() -> impl IntoElement {
                 if phase != DispatchPhase::Capture || REPLAYING.get() {
                     return;
                 }
-                if e.modifiers.control {
+                if e.modifiers.secondary(cx) {
                     cx.stop_propagation();
                     let turned = ZOOMING.get() + e.delta.pixel_delta(window.line_height()).y.as_f32();
                     let step = turned.abs() >= ZOOM_STEP;
