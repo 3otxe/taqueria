@@ -1,0 +1,54 @@
+# builds the mac icon with apples own tools n renders every look macos can give it, grab them from the run
+name: mac icon
+
+on:
+  push:
+    paths:
+      - "assets/brand/taqueria.icon/**"
+      - ".github/workflows/mac-icon.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  icon:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      # Assets.car is the glass one for macos 26, the icns is what macos 15 shows
+      - name: build
+        run: |
+          mkdir -p out/app out/looks
+          xcrun actool assets/brand/taqueria.icon --compile out/app --app-icon taqueria \
+            --platform macosx --target-device mac --minimum-deployment-target 15.0 \
+            --output-partial-info-plist out/app/icon.plist --output-format human-readable-text \
+            --errors --warnings --notices
+          ls -la out/app
+          test -s out/app/Assets.car
+          test -s out/app/taqueria.icns
+
+      - name: render every look
+        run: |
+          tool=$(find "$(xcode-select -p)/../Applications" -name ictool -type f | head -1)
+          echo "$tool"
+          "$tool" --help || true
+          render() {
+            "$tool" assets/brand/taqueria.icon --export-image --output-file "out/looks/$1.png" \
+              --platform macOS --rendition "$2" --width 512 --height 512 --scale 1 "${@:3}"
+          }
+          render default Default
+          render dark Dark
+          render clear-light ClearLight
+          render clear-dark ClearDark
+          for c in blue:0.6 green:0.33 pink:0.92 orange:0.08; do
+            render "tinted-light-${c%%:*}" TintedLight --tint-color "${c##*:}" --tint-strength 0.75
+            render "tinted-dark-${c%%:*}" TintedDark --tint-color "${c##*:}" --tint-strength 0.75
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-icon
+          path: out
