@@ -10,7 +10,7 @@ use gpui_kit::{
     base::input::{Input, InputEvent, InputState},
     div, prelude::FluentBuilder, radians,
 };
-use mock::Post;
+use mock::{Did, Friend, Post};
 use motion::{Animated, Spring};
 use ui::{IconButton, Type, TypeExt, icon, px, radius, theme};
 
@@ -482,6 +482,94 @@ impl ReelsView {
     }
 }
 
+/// "mina reposted", "mina and tom liked", "mina and 3 others".
+fn friends_line(names: &[&str], friends: &[Friend]) -> String {
+    let who = match names {
+        [] => return String::new(),
+        [a] => (*a).to_owned(),
+        [a, b] => format!("{a} and {b}"),
+        [a, rest @ ..] => format!("{a} and {} others", rest.len()),
+    };
+    let did = friends[0].did;
+    if friends.iter().any(|f| f.did != did) {
+        // Their badges say who did what.
+        return who;
+    }
+    let did = match did {
+        Did::Liked => "liked",
+        Did::Reposted => "reposted",
+        Did::Commented => "commented",
+    };
+    format!("{who} {did}")
+}
+
+/// Who you know that liked or reposted this reel, above its author. A click opens their profile.
+fn friends_bubble(p: &Post, window: &mut Window, cx: &mut Context<ReelsView>) -> Option<gpui_kit::AnyElement> {
+    const FACE: f32 = 32.;
+    const FACES: usize = 3;
+    let first = p.friends.iter().find(|f| !f.text.is_empty()).or(p.friends.first())?;
+    let said = Some(first.text.as_str()).filter(|t| !t.is_empty()).map(|t| crate::classic::feed::clip_caption(t, 70).map_or(t.to_owned(), |c| format!("{c}…")));
+    // Under a note is only who wrote it; the others are there with their faces.
+    let friends = if said.is_some() { std::slice::from_ref(first) } else { &p.friends[..] };
+    let line = friends_line(&friends.iter().map(|f| user(cx, f.user).username.as_str()).collect::<Vec<_>>(), friends);
+    let users: Vec<_> = p.friends.iter().map(|f| user(cx, f.user).clone()).collect();
+    let white = gpui_kit::white();
+    let heart = theme(cx).heart;
+    let faces: Vec<_> = p
+        .friends
+        .iter()
+        .zip(&users)
+        .take(FACES)
+        .enumerate()
+        .map(|(i, (f, u))| {
+            let (name, color) = match f.did {
+                Did::Liked => ("heart-fill", heart),
+                Did::Reposted => ("repeat-2", white),
+                Did::Commented => ("message-circle-fill", white),
+            };
+            // Side by side: overlapping, they'd hide each other's badge.
+            let badge = div().absolute().right(px(-3.)).bottom(px(-3.)).size(px(17.)).rounded(radius::FULL).bg(gpui_kit::hsla(0., 0., 0.13, 1.)).flex().items_center().justify_center().child(icon(name, 11., color));
+            div().relative().flex_shrink_0().when(i > 0, |d| d.ml(px(6.))).child(user_avatar(u, FACE, window, cx)).child(badge)
+        })
+        .collect();
+    let who = first.user;
+    Some(
+        div()
+            .flex()
+            .child(
+                ui::Pressable::new(("reel-friends", p.id))
+                    .label(line.clone())
+                    .radius(px(22.))
+                    .fill(gpui_kit::hsla(0., 0., 0., 0.55))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::classic::shell::open_profile(cx, who);
+                    })
+                    .min_w_0()
+                    .max_w(px(340.))
+                    .p(px(6.))
+                    .pr(px(14.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().flex().children(faces))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .map(|d| match said {
+                                Some(t) => d
+                                    .child(div().type_style(Type::CalloutStrong).text_color(white).child(ui::emoji_text(&t)))
+                                    .child(div().type_style(Type::Caption).text_color(white.opacity(0.8)).truncate().child(line)),
+                                None => d.child(div().type_style(Type::CalloutStrong).text_color(white).truncate().child(line)),
+                            }),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
 impl Render for ReelsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
@@ -647,6 +735,8 @@ impl Render for ReelsView {
                                             .flex()
                                             .flex_col()
                                             .gap_2()
+                                            // Classic gets no new features.
+                                            .when(ui::ink::theme::hosting(), |d| d.children(friends_bubble(&q, window, cx)))
                                             .child(
                                                 div()
                                                     .id("reel-author")
@@ -943,6 +1033,16 @@ mod tests {
     #[test]
     fn each_notch_moves_on_at_once() {
         assert_eq!(steps([(0, -78.), (200, -78.), (400, -78.), (600, 78.)]), [(0, 1), (200, 1), (400, 1), (600, -1)]);
+    }
+
+    #[test]
+    fn friends_read_as_a_sentence() {
+        use super::{Did, Friend, friends_line};
+        let f = |dids: &[Did]| dids.iter().map(|&did| Friend { user: 1, did, text: String::new() }).collect::<Vec<_>>();
+        assert_eq!(friends_line(&["a"], &f(&[Did::Reposted])), "a reposted");
+        assert_eq!(friends_line(&["a", "b"], &f(&[Did::Liked, Did::Liked])), "a and b liked");
+        assert_eq!(friends_line(&["a", "b", "c"], &f(&[Did::Liked; 3])), "a and 2 others liked");
+        assert_eq!(friends_line(&["a", "b"], &f(&[Did::Liked, Did::Reposted])), "a and b");
     }
 
     #[test]

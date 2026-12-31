@@ -128,6 +128,23 @@ pub struct Post {
     pub slides: Vec<u64>,
     /// Playable file for videos and reels (live data).
     pub video: Option<String>,
+    /// Reels: people you follow who did something with it.
+    pub friends: Vec<Friend>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Did {
+    Liked,
+    Reposted,
+    Commented,
+}
+
+#[derive(Clone, Debug)]
+pub struct Friend {
+    pub user: u64,
+    pub did: Did,
+    /// What they wrote with it, or their comment. Often empty.
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]

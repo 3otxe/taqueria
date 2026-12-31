@@ -175,6 +175,18 @@ pub struct Post {
     pub video_url: Option<String>,
     /// Reels tab only: what Instagram's own loggers take back about a reel you watched.
     pub log: Option<ReelLog>,
+    /// The friends Instagram shows on a reel.
+    pub friends: Vec<Friend>,
+}
+
+/// A friend who liked, reposted or commented on a reel (`floating_context_items`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Friend {
+    pub user: UserRef,
+    /// `REPOSTED_BY`, `LIKED_BY`…
+    pub kind: String,
+    /// The note on their repost, or their comment.
+    pub text: String,
 }
 
 /// Instagram sends these with each reel so its website can say what became of it.
@@ -1650,6 +1662,7 @@ pub fn parse_post(m: &Value) -> Option<Post> {
         is_verified: m["user"]["is_verified"].as_bool().unwrap_or(false),
         video_url: video_url(m).or_else(|| m["carousel_media"].as_array().into_iter().flatten().find_map(video_url)),
         log: None,
+        friends: m["floating_context_items"].as_array().into_iter().flatten().filter_map(parse_friend).collect(),
     })
 }
 
@@ -1663,6 +1676,12 @@ fn parse_reel(m: &Value) -> Option<Post> {
         width: m["original_width"].as_u64().unwrap_or(0),
     };
     Some(Post { log: Some(log), ..parse_post(m)? })
+}
+
+fn parse_friend(i: &Value) -> Option<Friend> {
+    let note = &i["media_note"];
+    let text = [&note["text"], &i["comment"]["text"]].into_iter().map(|t| s(t).trim().to_owned()).find(|t| !t.is_empty()).unwrap_or_default();
+    Some(Friend { user: parse_user(&note["user"]).or_else(|| parse_user(&i["user"]))?, kind: s(&i["floating_context_item_type"]), text })
 }
 
 /// `seen_reels` as Instagram's website writes it: a JSON list inside a string.
@@ -2387,6 +2406,19 @@ mod tests {
         let page = parse_feed(&serde_json::from_str(&text).unwrap());
         assert!(page.items.is_empty());
         assert!(page.next_cursor.is_some());
+    }
+
+    #[test]
+    fn reels_say_which_friends() {
+        let who = |pk: &str, name: &str| json!({"id": pk, "username": name, "full_name": "", "profile_pic_url": "p"});
+        let m = json!({"pk":"11","id":"11_22","user":{"pk":"22","username":"ravi"},"floating_context_items":[
+            {"floating_context_item_type":"REPOSTED_BY","media_note":{"id":"1","text":" so good ","user":who("5", "mina")},"user":who("5", "mina"),"comment":null},
+            {"floating_context_item_type":"LIKED_BY","media_note":null,"user":who("6", "tom")},
+            {"floating_context_item_type":"LIKED_BY","media_note":null,"user":null}]});
+        let f = parse_reel(&m).unwrap().friends;
+        let f: Vec<_> = f.iter().map(|f| (f.user.pk.as_str(), f.user.username.as_str(), f.kind.as_str(), f.text.as_str())).collect();
+        assert_eq!(f, [("5", "mina", "REPOSTED_BY", "so good"), ("6", "tom", "LIKED_BY", "")]);
+        assert!(parse_reel(&json!({"pk":"1","id":"1_2","floating_context_items":null})).unwrap().friends.is_empty());
     }
 
     #[test]

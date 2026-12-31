@@ -4,7 +4,7 @@
 
 use std::sync::OnceLock;
 
-use mock::{Aspect, Message, MessageBody, Post, Story, Thread, User};
+use mock::{Aspect, Did, Friend, Message, MessageBody, Post, Story, Thread, User};
 
 use crate::data::{ActivityItem, CommentData, DataSource, HighlightData, ProfileData, Suggestion};
 
@@ -195,13 +195,20 @@ impl DataSource for DemoSource {
                 posted_at: ago(1_800 + 5_400 * i as i64),
                 slides: if i == 2 { vec![1100, 1101, 1102] } else { Vec::new() },
                 video: None,
+                friends: Vec::new(),
             })
             .collect()
     }
 
     /// Stills: nothing plays here (`media::toggle_video`).
     fn reels(&self, more: bool) -> Vec<Post> {
-        self.feed().into_iter().filter(|_| !more).map(|p| Post { id: 500 + p.id, aspect: Aspect::Portrait, video: Some(String::new()), ..p }).collect()
+        let friends = |id| match id {
+            0 => vec![Friend { user: 3, did: Did::Reposted, text: "this is so us".into() }],
+            1 => vec![Friend { user: 5, did: Did::Liked, text: String::new() }],
+            2 => [9, 4, 7, 12].map(|user| Friend { user, did: Did::Liked, text: String::new() }).into(),
+            _ => Vec::new(),
+        };
+        self.feed().into_iter().filter(|_| !more).map(|p| Post { id: 500 + p.id, aspect: Aspect::Portrait, video: Some(String::new()), friends: friends(p.id), ..p }).collect()
     }
 
     fn share_to(&self, post: &Post, chat: &str) -> Result<(), String> {

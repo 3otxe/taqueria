@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use mock::{Aspect, Message, MessageBody, Post, Story, Thread, User};
+use mock::{Aspect, Did, Friend, Message, MessageBody, Post, Story, Thread, User};
 use net::api::{self, Client};
 
 use crate::{
@@ -147,7 +147,7 @@ impl InstagramDataSource {
 
     fn post(&self, p: &api::Post) -> Option<Post> {
         let img = p.image.as_ref()?;
-        let user = {
+        let (user, friends) = {
             let mut reg = self.reg.lock().unwrap();
             reg.media.insert(hash(&p.id), p.pk.clone());
             if !p.code.is_empty() {
@@ -155,7 +155,17 @@ impl InstagramDataSource {
             }
             let user = reg.user_pk(&p.username, "", &p.avatar_url, &p.user_id);
             reg.users[user as usize].verified = p.is_verified;
-            user
+            let friends = p.friends.iter().filter_map(|f| {
+                let did = match f.kind.as_str() {
+                    "LIKED_BY" => Did::Liked,
+                    "REPOSTED_BY" => Did::Reposted,
+                    k if k.contains("COMMENT") => Did::Commented,
+                    _ => return None,
+                };
+                Some(Friend { user: reg.user_ref(&f.user), did, text: f.text.clone() })
+            });
+            // You're 0: your own repost isn't news to you.
+            (user, friends.filter(|f| f.user != 0).collect())
         };
         Some(Post {
             id: hash(&p.id),
@@ -173,6 +183,7 @@ impl InstagramDataSource {
             posted_at: p.taken_at,
             slides: p.slides.iter().skip(1).map(image_seed).collect(),
             video: p.video_url.clone(),
+            friends,
         })
     }
 
