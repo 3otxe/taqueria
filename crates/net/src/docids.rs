@@ -77,6 +77,10 @@ pub const OPERATIONS: &[&str] = &[
 
 const WORKERS: usize = 8;
 
+/// A page whose bundles carry operations the home page only loads on demand (post and story likes,
+/// saves, message requests): Instagram's own profile, which every account can open.
+const MORE_PAGE: &str = "/instagram/";
+
 #[derive(Default)]
 pub struct DocIds {
     /// The `client_revision` the ids belong to, and the ids.
@@ -120,8 +124,9 @@ impl DocIds {
     }
 
     /// Make sure ids match `revision` (from the home page). Loads the disk cache if it matches;
-    /// otherwise resolves in the background from the page's bundles. Cheap to call often.
-    pub fn ensure(self: &Arc<Self>, revision: &str, page: &str) {
+    /// otherwise resolves in the background from the page's bundles, then from `MORE_PAGE`'s
+    /// (`fetch` gets its HTML) for what the home page doesn't link to. Cheap to call often.
+    pub fn ensure(self: &Arc<Self>, revision: &str, page: &str, fetch: impl FnOnce(&str) -> Option<String> + Send + 'static) {
         if revision.is_empty() || self.state.lock().unwrap().0 == revision {
             return;
         }
@@ -141,14 +146,19 @@ impl DocIds {
         std::thread::Builder::new()
             .name("doc-ids".into())
             .spawn(move || {
-                let ids = resolve(&urls);
-                // Some operations live in bundles the home page loads on demand; those keep their
-                // fallback id. A partial result is still worth caching for this build.
-                if !ids.is_empty() {
+                let mut ids = resolve(&urls);
+                // Usable right away; the second page only adds to it.
+                *this.state.lock().unwrap() = (revision.clone(), ids.clone());
+                let more = fetch(MORE_PAGE).map(|p| bundle_urls(&p)).unwrap_or_default();
+                let new: Vec<String> = more.iter().filter(|u| !urls.contains(u)).cloned().collect();
+                merge(&mut ids, resolve(&new));
+                // Still missing: operations neither page links to, which keep their fallback id.
+                // Not cached if the second page didn't load, so the next launch tries it again.
+                if !ids.is_empty() && !more.is_empty() {
                     save(&revision, &ids);
                 }
                 let missing: Vec<&str> = OPERATIONS.iter().copied().filter(|o| !ids.contains_key(*o)).collect();
-                eprintln!("[net] doc ids for build {revision}: {}/{} resolved from {} bundles; not found: {missing:?}", OPERATIONS.len() - missing.len(), OPERATIONS.len(), urls.len());
+                eprintln!("[net] doc ids for build {revision}: {}/{} resolved from {} bundles; not found: {missing:?}", OPERATIONS.len() - missing.len(), OPERATIONS.len(), urls.len() + new.len());
                 *this.state.lock().unwrap() = (revision, ids);
                 *this.resolving.lock().unwrap() = None;
             })
@@ -277,7 +287,7 @@ fn cache_path() -> PathBuf {
 }
 
 /// Bump when what `find_ids` extracts changes, so caches from older Lumen builds are redone.
-const FORMAT: u64 = 3;
+const FORMAT: u64 = 4;
 
 fn load(revision: &str) -> Option<HashMap<String, String>> {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(cache_path()).ok()?).ok()?;

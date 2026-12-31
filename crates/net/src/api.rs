@@ -33,8 +33,8 @@ pub const INBOX_TRAY: Op = ("IGDInboxTrayQuery", "29231580869776032", false);
 pub const COMMENT_LIKE: Op = ("usePolarisCommentLikeMutation", "25746541371686622", false);
 pub const COMMENT_UNLIKE: Op = ("usePolarisCommentUnlikeMutation", "26466515576331833", false);
 pub const COMMENT_DELETE: Op = ("PolarisCommentActionsDeleteMutation", "28973546118903529", false);
-pub const STORY_LIKE: Op = ("usePolarisStoryLikesLikeMutation", "27194476610243621", false);
-pub const STORY_UNLIKE: Op = ("usePolarisStoryLikesUnlikeMutation", "28216363747963539", false);
+pub const STORY_LIKE: Op = ("usePolarisStoryLikesLikeMutation", "40557495797198427", false);
+pub const STORY_UNLIKE: Op = ("usePolarisStoryLikesUnlikeMutation", "30666371079629513", false);
 /// Reply to a story in DMs (`IGDMAPISendStoryShareReply`: `data` + `send_data`).
 pub const STORY_REPLY: Op = ("IGDirectStoryShareReplyMutation", "29327482173525974", false);
 /// The "Requests" folder; same mailbox shape as the inbox, root `get_slide_mailbox`.
@@ -81,8 +81,8 @@ pub const FOLLOW_LIST: Op = ("usePolarisGetFollowListQuery", "40819242737691319"
 /// The search box (`PolarisSearchBoxContainer.next.react` refetch).
 pub const SEARCH: Op = ("PolarisSearchBoxRefetchableQuery", "27706427925724183", false);
 // Account actions. All are `is_fully_www_executable` (→ /api/graphql); variables as the web app sends them.
-pub const LIKE: Op = ("usePolarisLikeMediaXIGLikeMutation", "27182485238052618", false);
-pub const UNLIKE: Op = ("usePolarisLikeMediaXIGUnlikeMutation", "27345296031770102", false);
+pub const LIKE: Op = ("usePolarisLikeMediaXIGLikeMutation", "29239450962377927", false);
+pub const UNLIKE: Op = ("usePolarisLikeMediaXIGUnlikeMutation", "29985658267787028", false);
 pub const SAVE: Op = ("usePolarisSaveMediaSaveMutation", "27365486596441074", false);
 pub const UNSAVE: Op = ("usePolarisSaveMediaUnsaveMutation", "27371251859134880", false);
 pub const COMMENT: Op = ("usePolarisCommentCreateMutation", "39617891021192323", false);
@@ -465,7 +465,11 @@ impl Client {
         })?;
         *self.tokens.lock().unwrap() = Some(t.clone());
         // Instagram's deploys rotate doc ids; refresh them (cached per build) in the background.
-        self.doc_ids.ensure(&t.revision(), t.page());
+        let net = self.net.clone();
+        self.doc_ids.ensure(&t.revision(), t.page(), move |path| {
+            let r = recv(net.request(Method::Get, path, None, &[("accept", "text/html")])).ok()?;
+            (200..300).contains(&r.status).then_some(r.body)
+        });
         Ok(t)
     }
 
