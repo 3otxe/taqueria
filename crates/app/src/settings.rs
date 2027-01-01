@@ -237,6 +237,11 @@ pub fn default_cache_dir() -> PathBuf {
     path().with_file_name("cache")
 }
 
+/// Windows gives Instagram links to taqueria (`net::links`).
+pub fn open_links() -> bool {
+    read()["open_links"].as_bool().unwrap_or(false)
+}
+
 /// Where saved photos and videos go: Windows' Downloads folder unless you picked another.
 pub fn download_dir() -> PathBuf {
     custom_download_dir().unwrap_or_else(|| {

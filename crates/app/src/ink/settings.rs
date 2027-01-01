@@ -71,6 +71,31 @@ fn switch(id: &'static str, on: bool, f: impl Fn(bool, &mut Window, &mut App) + 
     ui::ink::switch(id, on, f, window, cx)
 }
 
+/// Instagram links from other programs, and a link to test it with.
+fn link_rows(window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
+    let on = crate::settings::open_links();
+    if !on && !net::links::available() {
+        return vec![row("Open Instagram links here", "Needs Windows' Developer Mode, because taqueria isn't signed yet.", div())];
+    }
+    let mut rows = vec![row(
+        "Open Instagram links here",
+        "Links in WhatsApp and other apps open in taqueria. Your default browser stays the same.",
+        switch("set-links", on, |on, _, cx| crate::links::set_on(cx, on), window, cx),
+    )];
+    if on {
+        rows.push(row(
+            "Test it",
+            "Opens a reel by its link. If Windows asks, pick taqueria, then Always. If it opens in the browser, switch taqueria off and on in Windows settings.",
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(Button::new("set-links-windows", "Windows settings").ghost().on_click(|_, _, cx| crate::links::windows_settings(cx)))
+                .child(Button::new("set-links-test", "Open a test reel").on_click(|_, _, cx| crate::links::test(cx))),
+        ));
+    }
+    rows
+}
+
 pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>) -> AnyElement {
     let i = ink();
     let at = window.use_keyed_state("ink-settings-section", cx, |_, _| Section::Appearance);
@@ -214,6 +239,8 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                         )
                     },
                 ]),
+                group("Links"),
+                card(link_rows(window, cx)),
                 group("Storage"),
                 card(vec![row(
                     "Download location",

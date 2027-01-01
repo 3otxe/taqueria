@@ -15,7 +15,7 @@ use windows::{
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW,
                 GetWindowThreadProcessId, HWND_MESSAGE, IDI_APPLICATION, IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, RegisterClassW, SW_HIDE,
-                SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_LBUTTONUP,
+                SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_COPYDATA, WM_LBUTTONUP,
                 WM_RBUTTONUP, WNDCLASSW, GetWindowTextW, InternalGetWindowText, IsIconic, AllowSetForegroundWindow, FindWindowExW, PostMessageW,
             },
         },
@@ -23,12 +23,14 @@ use windows::{
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
     Quit,
     /// A jump list task: 1-based index into `taskbar::JUMPS`.
     Go(usize),
+    /// An Instagram link another program opened.
+    Link(String),
 }
 
 const CALLBACK: u32 = WM_APP + 1;
@@ -69,6 +71,12 @@ pub fn start(tooltip: &str, on_event: impl Fn(TrayEvent) + Send + Sync + 'static
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_COPYDATA {
+        let (Some(url), Some(h)) = (crate::links::received(lparam), HANDLER.get()) else { return LRESULT(0) };
+        h(TrayEvent::Open);
+        h(TrayEvent::Link(url));
+        return LRESULT(1);
+    }
     if msg == CALLBACK {
         let event = (lparam.0 & 0xFFFF) as u32;
         let send = |e| {

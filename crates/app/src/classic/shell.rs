@@ -142,6 +142,20 @@ pub fn open_profile(cx: &mut gpui_kit::App, user: u64) {
     }); });
 }
 
+/// Go to Reels and do `f` there (a link to a reel was opened).
+pub fn on_reels(cx: &mut gpui_kit::App, f: impl FnOnce(&mut crate::classic::reels::ReelsView, &mut Context<crate::classic::reels::ReelsView>) + 'static) {
+    let Some((app, window)) = cx.try_global::<Navigator>().map(|n| (n.app.clone(), n.window)) else { return };
+    cx.defer(move |cx| { let _ = window.update(cx, |_, window, cx| {
+        let _ = app.update(cx, |a, cx| {
+            a.post_view = None;
+            a.media_view = None;
+            a.set_panel(None, window, cx);
+            a.select(Section::Reels, cx);
+            a.reels.update(cx, f);
+        });
+    }); });
+}
+
 /// Go where a jump list task points (1-based `net::taskbar::JUMPS`): Home, Messages,
 /// Notifications, or a new message; 5 is Settings.
 pub fn jump(cx: &mut gpui_kit::App, target: usize) {

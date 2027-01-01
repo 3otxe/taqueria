@@ -20,6 +20,7 @@ mod demo {
 }
 mod images;
 mod ink;
+mod links;
 mod live;
 mod media;
 mod nav;
@@ -247,6 +248,7 @@ fn start_tray(cx: &mut gpui_kit::App) {
         for e in events {
             match e {
                 net::tray::TrayEvent::Open => net::tray::show_main_window(),
+                net::tray::TrayEvent::Link(url) => cx.update(|cx| links::open(cx, url)),
                 net::tray::TrayEvent::Go(target) => cx.update(|cx| nav::jump(cx, target)),
                 net::tray::TrayEvent::Quit => cx.update(|cx| {
                     for w in cx.windows() {
@@ -319,8 +321,25 @@ fn main() {
     // One taqueria at a time: a second launch brings the running one back (from the tray too).
     // `--account` launches come from switching accounts, while the old process is still quitting.
     let args: Vec<String> = std::env::args().collect();
+    // The uninstaller asks for this before it deletes us.
+    if args.iter().any(|a| a == "--forget-links") {
+        let _ = net::links::unregister();
+        return;
+    }
+    // A link clicked in another program (`net::links`).
+    let link = net::links::arg();
+    if let Some(url) = &link {
+        let done = if net::links::target(url).is_none() { net::links::open_browser(url).is_ok() } else { net::links::hand_over(url) || net::links::leave_package(url) };
+        if done {
+            return;
+        }
+    }
     // `--demo` runs beside your real taqueria (its own settings, no account, no network).
     if !demo::on() && !net::tray::claim_single_instance(args.iter().any(|a| a == "--account"), args.iter().any(|a| a == "--background")) {
+        // It was still starting a moment ago.
+        if let Some(url) = &link {
+            (0..40).any(|_| net::links::hand_over(url) || { std::thread::sleep(std::time::Duration::from_millis(250)); false });
+        }
         return;
     }
     gpui_kit::application().with_assets(Assets).run(move |cx: &mut App| {
@@ -404,6 +423,9 @@ fn main() {
         .expect("failed to open window");
         cx.activate(true);
         start_tray(cx);
+        if let Some(url) = link.clone() {
+            links::open(cx, url);
+        }
         // Started with Windows: stay in the tray until opened.
         if std::env::args().any(|a| a == "--background") {
             cx.spawn(async move |cx| {
