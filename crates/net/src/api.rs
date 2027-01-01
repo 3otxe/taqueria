@@ -173,6 +173,8 @@ pub struct Post {
     pub is_verified: bool,
     /// Playable MP4 for videos and reels (`video_versions[0]`; a carousel's first video slide).
     pub video_url: Option<String>,
+    /// What plays in a reel: "title · artist", or "Original audio". Empty when Instagram doesn't say.
+    pub song: String,
     /// Reels tab only: what Instagram's own loggers take back about a reel you watched.
     pub log: Option<ReelLog>,
 }
@@ -1649,8 +1651,25 @@ pub fn parse_post(m: &Value) -> Option<Post> {
         slides,
         is_verified: m["user"]["is_verified"].as_bool().unwrap_or(false),
         video_url: video_url(m).or_else(|| m["carousel_media"].as_array().into_iter().flatten().find_map(video_url)),
+        song: song(m),
         log: None,
     })
+}
+
+fn song(m: &Value) -> String {
+    let with = |title: String, who: &Value| match who.as_str().filter(|w| !w.is_empty()) {
+        Some(w) if !title.is_empty() => format!("{title} · {w}"),
+        _ => title,
+    };
+    let c = &m["clips_metadata"];
+    let music = &c["music_info"]["music_asset_info"];
+    if music.is_object() {
+        return with(s(&music["title"]), &music["display_artist"]);
+    }
+    let own = &c["original_sound_info"];
+    let who = &own["ig_artist"]["username"];
+    // The author's own sound: their name is right above it.
+    with(s(&own["original_audio_title"]), if *who == m["user"]["username"] { &Value::Null } else { who })
 }
 
 fn parse_reel(m: &Value) -> Option<Post> {
@@ -2397,6 +2416,16 @@ mod tests {
         assert_eq!(p.log, Some(ReelLog { pk: "11".into(), owner: "22".into(), info: "i".into(), track: "t".into(), source: "s".into(), width: 720 }));
         assert_eq!(parse_post(&m).unwrap().log, None);
         assert_eq!(seen_reels(&["11".into(), "12".into()]), r#"[{"id":"11"},{"id":"12"}]"#);
+    }
+
+    #[test]
+    fn reels_name_their_song() {
+        let song = |c: Value| parse_post(&json!({"id":"1_2","user":{"username":"ravi"},"clips_metadata":c})).unwrap().song;
+        assert_eq!(song(json!({"music_info":{"music_asset_info":{"title":"Blue","display_artist":"Mina"}}})), "Blue · Mina");
+        let own = |who: &str| json!({"music_info":null,"original_sound_info":{"original_audio_title":"Original audio","ig_artist":{"username":who}}});
+        assert_eq!(song(own("ravi")), "Original audio");
+        assert_eq!(song(own("tom")), "Original audio · tom");
+        assert_eq!(song(Value::Null), "");
     }
 
     #[test]

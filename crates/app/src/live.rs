@@ -173,6 +173,7 @@ impl InstagramDataSource {
             posted_at: p.taken_at,
             slides: p.slides.iter().skip(1).map(image_seed).collect(),
             video: p.video_url.clone(),
+            song: p.song.clone(),
         })
     }
 

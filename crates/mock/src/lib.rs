@@ -128,6 +128,8 @@ pub struct Post {
     pub slides: Vec<u64>,
     /// Playable file for videos and reels (live data).
     pub video: Option<String>,
+    /// Reels: what plays in it, "title · artist". Often "Original audio".
+    pub song: String,
 }
 
 #[derive(Clone, Debug)]

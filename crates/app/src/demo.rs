@@ -195,13 +195,14 @@ impl DataSource for DemoSource {
                 posted_at: ago(1_800 + 5_400 * i as i64),
                 slides: if i == 2 { vec![1100, 1101, 1102] } else { Vec::new() },
                 video: None,
+                song: String::new(),
             })
             .collect()
     }
 
     /// Stills: nothing plays here (`media::toggle_video`).
     fn reels(&self, more: bool) -> Vec<Post> {
-        self.feed().into_iter().filter(|_| !more).map(|p| Post { id: 500 + p.id, aspect: Aspect::Portrait, video: Some(String::new()), ..p }).collect()
+        self.feed().into_iter().filter(|_| !more).map(|p| Post { id: 500 + p.id, aspect: Aspect::Portrait, video: Some(String::new()), song: if p.id % 2 == 0 { "Paper boats · The Night Bakers" } else { "Original audio" }.into(), ..p }).collect()
     }
 
     fn share_to(&self, post: &Post, chat: &str) -> Result<(), String> {

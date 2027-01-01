@@ -684,6 +684,17 @@ impl Render for ReelsView {
                                                         }))
                                                         .child(div().id("reel-caption-text").max_h(px(h * 0.5)).overflow_y_scroll().track_scroll(&self.caption_scroll).child(caption)),
                                                 )
+                                            })
+                                            // Classic gets no new features.
+                                            .when(ui::ink::theme::hosting() && !q.song.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child(icon("music", 14., white))
+                                                        .child(div().flex_1().min_w_0().truncate().type_style(Type::Callout).text_color(white).child(ui::emoji_text(&q.song))),
+                                                )
                                             }),
                                     )
                                     // Its room is always kept, so the caption doesn't rewrap when the number arrives.
