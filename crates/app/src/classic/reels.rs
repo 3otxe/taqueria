@@ -716,7 +716,10 @@ impl Render for ReelsView {
         let vol_bar = self.vol_bar.clone();
         // Classic gets no new features.
         let quick = ui::ink::theme::hosting() && crate::ink::quick_send::has_picks(cx);
-        let share = IconButton::new("reel-share", "send").side(28.).color(t.text).on_click(cx.listener(move |this, _, _, cx| {
+        // Sizes that look the same: the bubble and the plane fill their box, the bookmark and the
+        // arrows don't. The plane leans right and the speaker left, so they move a little back. Classic stays as it is.
+        let even = |b: IconButton, side: f32, dx: f32| if ui::ink::theme::hosting() { b.side(28.).glyph(side, dx) } else { b };
+        let share = even(IconButton::new("reel-share", "send").side(28.), 24., -1.).color(t.text).on_click(cx.listener(move |this, _, _, cx| {
             this.sheet = Some(cx.new(|cx| Sheet::new(SheetKind::Share(ps.clone()), cx)));
             cx.notify();
         }));
@@ -726,11 +729,11 @@ impl Render for ReelsView {
             .flex_col()
             .items_center()
             .gap_4()
-            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-like", if liked { "heart-fill" } else { "heart" }).side(28.).color(if liked { t.heart } else { t.text }).tooltip(if liked { "Unlike" } else { "Like" }).on_click(move |_, _, cx| crate::classic::data::set_liked(cx, &pl, !liked))).child(if p.likes_hidden { div().type_style(Type::Caption).text_color(t.text).child("Likes") } else { count(likes) }))
-            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-comments", "message-circle").side(28.).color(t.text).tooltip("Comment").on_click(cx.listener(|this, _, window, cx| this.open_comments(window, cx)))).child(count(p.comments)))
-            .child(div().flex().flex_col().items_center().gap_1().child(IconButton::new("reel-repost", "repeat-2").side(28.).color(if reposted { t.accent } else { t.text }).tooltip("Repost").on_click(move |_, _, cx| crate::classic::data::set_reposted(cx, &pr, !reposted))).child(count(p.reposts + reposted as u32)))
+            .child(div().flex().flex_col().items_center().gap_1().child(even(IconButton::new("reel-like", if liked { "heart-fill" } else { "heart" }).side(28.), 27., 0.).color(if liked { t.heart } else { t.text }).tooltip(if liked { "Unlike" } else { "Like" }).on_click(move |_, _, cx| crate::classic::data::set_liked(cx, &pl, !liked))).child(if p.likes_hidden { div().type_style(Type::Caption).text_color(t.text).child("Likes") } else { count(likes) }))
+            .child(div().flex().flex_col().items_center().gap_1().child(even(IconButton::new("reel-comments", "message-circle").side(28.), 25., 0.).color(t.text).tooltip("Comment").on_click(cx.listener(|this, _, window, cx| this.open_comments(window, cx)))).child(count(p.comments)))
+            .child(div().flex().flex_col().items_center().gap_1().child(even(IconButton::new("reel-repost", "repeat-2").side(28.), 28., 0.).color(if reposted { t.accent } else { t.text }).tooltip("Repost").on_click(move |_, _, cx| crate::classic::data::set_reposted(cx, &pr, !reposted))).child(count(p.reposts + reposted as u32)))
             .child(div().flex().flex_col().items_center().gap_1().child(share).when(!p.shares_hidden, |d| d.child(count(p.shares))))
-            .child(IconButton::new("reel-save", if saved { "bookmark-fill" } else { "bookmark" }).side(28.).color(t.text).tooltip(if saved { "Remove from saved" } else { "Save" }).on_click(move |_, _, cx| crate::classic::widgets::toggle_saved(cx, &psv)))
+            .child(even(IconButton::new("reel-save", if saved { "bookmark-fill" } else { "bookmark" }).side(28.), 26., 0.).color(t.text).tooltip(if saved { "Remove from saved" } else { "Save" }).on_click(move |_, _, cx| crate::classic::widgets::toggle_saved(cx, &psv)))
             // Classic gets no new features.
             .when_some(p.video.clone().filter(|_| ui::ink::theme::hosting()), |d, url| {
                 let saving = crate::classic::ctxmenu::saving(cx, &url);
@@ -739,8 +742,7 @@ impl Render for ReelsView {
                     div()
                         .relative()
                         .child(
-                            IconButton::new("reel-download", "download")
-                                .side(28.)
+                            even(IconButton::new("reel-download", "download").side(28.), 25., 0.)
                                 .color(if saving.is_some() { t.text_tertiary } else { t.text })
                                 .tooltip(if saving.is_some() { "Downloading" } else { "Download" })
                                 .on_click(move |_, _, cx| crate::classic::ctxmenu::save_video(cx, url.clone(), name.clone())),
@@ -758,7 +760,7 @@ impl Render for ReelsView {
                     .flex_col()
                     .items_center()
                     .gap_2()
-                    .child(IconButton::new("reel-mute", if volume == 0. { "volume-x" } else { "volume-2" }).side(24.).color(t.text).tooltip(if volume == 0. { "Unmute" } else { "Mute" }).on_click(cx.listener(move |_, _, _, cx| {
+                    .child(even(IconButton::new("reel-mute", if volume == 0. { "volume-x" } else { "volume-2" }).side(24.), 24., 1.).color(t.text).tooltip(if volume == 0. { "Unmute" } else { "Mute" }).on_click(cx.listener(move |_, _, _, cx| {
                         crate::classic::media::toggle_mute(cx, &key);
                         cx.notify();
                     })))
