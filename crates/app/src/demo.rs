@@ -196,6 +196,10 @@ impl DataSource for DemoSource {
                 slides: if i == 2 { vec![1100, 1101, 1102] } else { Vec::new() },
                 video: None,
                 friends: Vec::new(),
+                song: String::new(),
+                ai: i % 3 == 0,
+                place: (i % 2 == 0).then(|| ("1".into(), "Old Town Bridge".into())),
+                tagged: if i % 2 == 0 { vec![4, 9] } else { vec![7] },
             })
             .collect()
     }
@@ -208,7 +212,7 @@ impl DataSource for DemoSource {
             2 => [9, 4, 7, 12].map(|user| Friend { user, did: Did::Liked, text: String::new() }).into(),
             _ => Vec::new(),
         };
-        self.feed().into_iter().filter(|_| !more).map(|p| Post { id: 500 + p.id, aspect: Aspect::Portrait, video: Some(String::new()), friends: friends(p.id), ..p }).collect()
+        self.feed().into_iter().filter(|_| !more).map(|p| Post { id: 500 + p.id, aspect: Aspect::Portrait, video: Some(String::new()), friends: friends(p.id), song: if p.id % 2 == 0 { "Paper boats · The Night Bakers" } else { "Original audio" }.into(), ..p }).collect()
     }
 
     fn share_to(&self, post: &Post, chat: &str) -> Result<(), String> {

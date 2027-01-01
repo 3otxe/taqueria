@@ -175,6 +175,14 @@ pub struct Post {
     pub video_url: Option<String>,
     /// Stories: the post or reel this frame shares, as its media id, and whether it's a reel.
     pub shares: Option<(String, bool)>,
+    /// What plays in a reel: "title · artist", or "Original audio". Empty when Instagram doesn't say.
+    pub song: String,
+    /// Its author or Instagram says AI made or changed it (`ai_label_info`).
+    pub ai: bool,
+    /// Where it was taken: (location id, name).
+    pub place: Option<(String, String)>,
+    /// People tagged in it.
+    pub tagged: Vec<UserRef>,
     /// Reels tab only: what Instagram's own loggers take back about a reel you watched.
     pub log: Option<ReelLog>,
     /// The friends Instagram shows on a reel.
@@ -1681,6 +1689,10 @@ pub fn parse_post(m: &Value) -> Option<Post> {
         video_url: video_url(m).or_else(|| m["carousel_media"].as_array().into_iter().flatten().find_map(video_url)),
         // Its `id` is the sticker's, not the post's: that one is in the link code.
         shares: m["story_feed_media"].get(0).and_then(|x| Some((pk_of_code(x["media_code"].as_str()?)?, x["product_type"] == "clips"))),
+        song: song(m),
+        ai: m["ai_label_info"].is_object(),
+        place: place(&m["location"]),
+        tagged: m["usertags"]["in"].as_array().into_iter().flatten().filter_map(|t| parse_user(&t["user"])).collect(),
         log: None,
         friends: m["floating_context_items"].as_array().into_iter().flatten().filter_map(parse_friend).collect(),
     })
@@ -1693,6 +1705,28 @@ fn pk_of_code(code: &str) -> Option<String> {
     let code = if code.len() > 28 { code.get(..11)? } else { code };
     let n = code.bytes().try_fold(0u64, |n, b| n.checked_mul(64)?.checked_add(LETTERS.iter().position(|l| *l == b)? as u64))?;
     (n > 0).then(|| n.to_string())
+}
+
+fn song(m: &Value) -> String {
+    let with = |title: String, who: &Value| match who.as_str().filter(|w| !w.is_empty()) {
+        Some(w) if !title.is_empty() => format!("{title} · {w}"),
+        _ => title,
+    };
+    let c = &m["clips_metadata"];
+    let music = &c["music_info"]["music_asset_info"];
+    if music.is_object() {
+        return with(s(&music["title"]), &music["display_artist"]);
+    }
+    let own = &c["original_sound_info"];
+    let who = &own["ig_artist"]["username"];
+    // The author's own sound: their name is right above it.
+    with(s(&own["original_audio_title"]), if *who == m["user"]["username"] { &Value::Null } else { who })
+}
+
+fn place(l: &Value) -> Option<(String, String)> {
+    // A number here, a string elsewhere.
+    let id = l["pk"].as_str().map(str::to_owned).or_else(|| l["pk"].as_u64().map(|n| n.to_string()))?;
+    Some((id, l["name"].as_str().filter(|n| !n.is_empty())?.to_owned()))
 }
 
 fn parse_reel(m: &Value) -> Option<Post> {
@@ -2415,6 +2449,27 @@ mod tests {
         assert_eq!(post(true, false), Some((true, false)));
         assert_eq!(post(false, true), Some((false, true)));
         assert_eq!(parse_post(&json!({"id":"1_2","like_count":3})).map(|p| (p.likes_hidden, p.shares_hidden)), Some((false, false)));
+    }
+
+    #[test]
+    fn reels_name_their_song() {
+        let song = |c: Value| parse_post(&json!({"id":"1_2","user":{"username":"ravi"},"clips_metadata":c})).unwrap().song;
+        assert_eq!(song(json!({"music_info":{"music_asset_info":{"title":"Blue","display_artist":"Mina"}}})), "Blue · Mina");
+        let own = |who: &str| json!({"music_info":null,"original_sound_info":{"original_audio_title":"Original audio","ig_artist":{"username":who}}});
+        assert_eq!(song(own("ravi")), "Original audio");
+        assert_eq!(song(own("tom")), "Original audio · tom");
+        assert_eq!(song(Value::Null), "");
+    }
+
+    #[test]
+    fn posts_keep_place_people_and_ai() {
+        let p = parse_post(&json!({"id":"1_2","ai_label_info":{"gen_ai_detection_method":"SELF_DISCLOSURE_FLOW"},"location":{"pk":77,"name":"Old Town"},
+            "usertags":{"in":[{"position":[0.5,0.5],"user":{"pk":"9","username":"mina"}}]}})).unwrap();
+        assert!(p.ai);
+        assert_eq!(p.place, Some(("77".into(), "Old Town".into())));
+        assert_eq!(p.tagged.iter().map(|u| u.username.as_str()).collect::<Vec<_>>(), ["mina"]);
+        let p = parse_post(&json!({"id":"1_2","ai_label_info":null,"location":null,"usertags":null})).unwrap();
+        assert!(!p.ai && p.place.is_none() && p.tagged.is_empty());
     }
 
     #[test]

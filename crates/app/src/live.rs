@@ -147,7 +147,7 @@ impl InstagramDataSource {
 
     fn post(&self, p: &api::Post) -> Option<Post> {
         let img = p.image.as_ref()?;
-        let (user, friends) = {
+        let (user, friends, tagged): (_, _, Vec<u64>) = {
             let mut reg = self.reg.lock().unwrap();
             reg.media.insert(hash(&p.id), p.pk.clone());
             if !p.code.is_empty() {
@@ -155,6 +155,7 @@ impl InstagramDataSource {
             }
             let user = reg.user_pk(&p.username, "", &p.avatar_url, &p.user_id);
             reg.users[user as usize].verified = p.is_verified;
+            let tagged = p.tagged.iter().map(|u| reg.user_ref(u)).collect();
             let friends = p.friends.iter().filter_map(|f| {
                 let did = match f.kind.as_str() {
                     "LIKED_BY" => Did::Liked,
@@ -165,7 +166,7 @@ impl InstagramDataSource {
                 Some(Friend { user: reg.user_ref(&f.user), did, text: f.text.clone() })
             });
             // You're 0: your own repost isn't news to you.
-            (user, friends.filter(|f| f.user != 0).collect())
+            (user, friends.filter(|f| f.user != 0).collect::<Vec<_>>(), tagged)
         };
         Some(Post {
             id: hash(&p.id),
@@ -184,6 +185,10 @@ impl InstagramDataSource {
             slides: p.slides.iter().skip(1).map(image_seed).collect(),
             video: p.video_url.clone(),
             friends,
+            song: p.song.clone(),
+            ai: p.ai,
+            place: p.place.clone(),
+            tagged,
         })
     }
 
