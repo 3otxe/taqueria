@@ -581,7 +581,7 @@ impl DataSource for InstagramDataSource {
         });
         let mut reg = self.reg.lock().unwrap();
         rows.iter()
-            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, replies: c.replies, gif: c.gif.as_ref().map(|(u, w, h)| (u.clone(), *w as f32 / (*h).max(1) as f32)) })
+            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes.saturating_sub(c.liked as u64), liked: c.liked, replies: c.replies, gif: c.gif.as_ref().map(|(u, w, h)| (u.clone(), *w as f32 / (*h).max(1) as f32)) })
             .collect()
     }
 
@@ -597,7 +597,8 @@ impl DataSource for InstagramDataSource {
         });
         let mut reg = self.reg.lock().unwrap();
         rows.iter()
-            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, replies: 0, gif: c.gif.as_ref().map(|(u, w, h)| (u.clone(), *w as f32 / (*h).max(1) as f32)) })
+            // Replies have no heart to fill: their count keeps yours.
+            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, liked: false, replies: 0, gif: c.gif.as_ref().map(|(u, w, h)| (u.clone(), *w as f32 / (*h).max(1) as f32)) })
             .collect()
     }
 
@@ -847,7 +848,7 @@ impl DataSource for InstagramDataSource {
         let c = self.client.add_comment(&self.media_pk(post)?, text, reply_to.filter(|k| !k.is_empty()))?;
         let user = if c.username.is_empty() { 0 } else { self.reg.lock().unwrap().user_pk(&c.username, "", &c.avatar_url, &c.user_id) };
         let gif = c.gif.map(|(u, w, h)| (u, w as f32 / h.max(1) as f32));
-        Ok(CommentData { key: c.id, user, text: c.text, at: c.created_at, likes: 0, replies: 0, gif })
+        Ok(CommentData { key: c.id, user, text: c.text, at: c.created_at, likes: 0, liked: false, replies: 0, gif })
     }
 
     fn set_follow(&self, user: u64, on: bool) -> Result<bool, String> {

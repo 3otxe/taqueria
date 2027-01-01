@@ -238,7 +238,7 @@ impl DataSource for DemoSource {
 
     fn comments(&self, post: &Post) -> Vec<CommentData> {
         (0..4u64)
-            .map(|i| CommentData { key: format!("{}.{i}", post.id), user: 1 + (post.id + i * 5) % 23, text: COMMENTS[((post.id + i) % 6) as usize].into(), at: post.posted_at + 300 * (i as i64 + 1), likes: i * 3, replies: 0, gif: None })
+            .map(|i| CommentData { key: format!("{}.{i}", post.id), user: 1 + (post.id + i * 5) % 23, text: COMMENTS[((post.id + i) % 6) as usize].into(), at: post.posted_at + 300 * (i as i64 + 1), likes: i * 3, liked: i == 1, replies: 0, gif: None })
             .collect()
     }
 

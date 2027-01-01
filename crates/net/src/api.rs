@@ -382,6 +382,8 @@ pub struct Comment {
     pub text: String,
     pub created_at: i64,
     pub likes: u64,
+    /// You liked it (`has_liked_comment`); `likes` counts you too.
+    pub liked: bool,
     pub replies: u64,
     /// A GIF or sticker comment: (animation url on Instagram's CDN, width, height).
     pub gif: Option<(String, u32, u32)>,
@@ -1718,6 +1720,7 @@ fn comment_node(n: &Value) -> Comment {
         text: s(&n["text"]),
         created_at: n["created_at"].as_i64().unwrap_or(0),
         likes: n["comment_like_count"].as_u64().unwrap_or(0),
+        liked: n["has_liked_comment"].as_bool().unwrap_or(false),
         replies: n["child_comment_count"].as_u64().unwrap_or(0),
         gif: comment_gif(n),
     }
@@ -1872,6 +1875,7 @@ pub fn parse_created_comment(v: &Value) -> Option<Comment> {
         text: s(&c["text"]),
         created_at: c["created_at"].as_i64().unwrap_or(0),
         likes: 0,
+        liked: false,
         replies: 0,
         gif: comment_gif(c),
     })
@@ -2411,10 +2415,11 @@ mod tests {
     #[test]
     fn comments_parse_from_any_root() {
         let v = json!({"data":{"xdt_api__v1__media__media_id__comments__connection":{"edges":[
-            {"node":{"pk":"c1","text":"Link","created_at":1700,"comment_like_count":2,"child_comment_count":1,"user":{"pk":"9","username":"ravi","profile_pic_url":"p"}}}]}}});
+            {"node":{"pk":"c1","text":"Link","created_at":1700,"comment_like_count":2,"has_liked_comment":true,"child_comment_count":1,"user":{"pk":"9","username":"ravi","profile_pic_url":"p"}}}]}}});
         let c = parse_comments(&v);
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].username.as_str(), c[0].likes, c[0].replies, c[0].created_at), ("ravi", 2, 1, 1700));
+        assert!(c[0].liked);
         assert!(parse_comments(&json!({"data":{}})).is_empty());
     }
 

@@ -314,6 +314,7 @@ impl ReelsView {
                 crate::classic::data::refresh_users(cx);
                 if let Some(c) = v.comments.as_mut() {
                     c.error = err.filter(|_| list.is_empty());
+                    c.hearts = crate::data::liked_rows(&list);
                     c.list = Some(list);
                 }
                 cx.notify();
@@ -324,7 +325,7 @@ impl ReelsView {
 
     fn post_comment(&mut self, text: String, cx: &mut Context<Self>) {
         let Some(c) = self.comments.as_mut() else { return };
-        let mine = CommentData { key: String::new(), user: 0, text: text.clone(), at: mock::now(), likes: 0, replies: 0, gif: None };
+        let mine = CommentData { key: String::new(), user: 0, text: text.clone(), at: mock::now(), likes: 0, liked: false, replies: 0, gif: None };
         c.list.get_or_insert_with(Vec::new).push(mine.clone());
         let (data, post) = (cx.global::<Data>().0.clone(), c.post.clone());
         cx.spawn(async move |this, cx| {
