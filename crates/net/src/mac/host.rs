@@ -166,6 +166,10 @@ pub fn message(view: View, json: bool, text: String) {
                 h.realtime = true;
                 open(View::Realtime, REALTIME_URL);
             }
+            if user.is_none() {
+                // Signed out: Spotlight forgets who you talked to.
+                super::native::spotlight(&serde_json::json!([]));
+            }
             (h.on_event)(Event::Ready { user_id: user });
         }),
         (View::Main, "session") => with_host(|h| {

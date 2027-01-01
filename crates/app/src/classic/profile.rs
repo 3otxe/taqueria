@@ -785,7 +785,8 @@ impl RenderOnce for Profile {
                         .flex()
                         .flex_row()
                         .gap_6()
-                        .overflow_x_scroll().restrict_scroll_to_axis()
+                        .on_scroll(|_, _, _| crate::native::hold_swipe())
+                    .overflow_x_scroll().restrict_scroll_to_axis()
                         .when(own, |d| {
                             d.child(
                                 div()
@@ -942,7 +943,8 @@ impl RenderOnce for Profile {
             .track_scroll(&scroll)
             .child(
                 div()
-                    .py(px(32.))
+                    .pt(px(32. + ui::ink::theme::page_top()))
+                    .pb(px(32.))
                     .flex()
                     .flex_col()
                     .items_center()

@@ -569,6 +569,9 @@ pub fn set_reposted(cx: &mut App, post: &Post, on: bool) {
 pub fn set_liked(cx: &mut App, post: &Post, on: bool) {
     let (id, p) = (post.id, post.clone());
     let before = overrides(cx).liked.get(&id).copied();
+    if on {
+        crate::native::haptic();
+    }
     cx.global_mut::<Overrides>().liked.insert(id, on);
     cx.refresh_windows();
     let again = p.clone();

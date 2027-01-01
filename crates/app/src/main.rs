@@ -29,6 +29,7 @@ mod images;
 mod ink;
 mod live;
 mod media;
+mod native;
 mod nav;
 mod presence;
 mod reel_watch;
@@ -100,6 +101,7 @@ impl Root {
         match i {
             Interface::Classic => {
                 ui::ink::theme::set_hosting(false);
+                native::clear();
                 set_appearance(*cx.global::<ui::Appearance>(), cx);
                 // Classic's surfaces are all solid.
                 ink::effect::apply(ui::ink::theme::Effect::Solid, window, cx);
@@ -243,7 +245,7 @@ fn save_bounds(window: &gpui_kit::Window) {
 #[cfg(target_os = "macos")]
 fn menus(cx: &mut App) {
     use gpui_kit::{KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, base::input as text};
-    gpui_kit::actions!(mac, [Quit, HideApp, HideOthers, ShowAll, Minimize, Zoom, CloseWindow]);
+    gpui_kit::actions!(mac, [Quit, HideApp, HideOthers, ShowAll, Minimize, Zoom, CloseWindow, OpenSettings]);
 
     fn front(cx: &mut App, f: impl FnOnce(&mut Window) + 'static) {
         if let Some(w) = cx.active_window() {
@@ -257,6 +259,10 @@ fn menus(cx: &mut App) {
         cx.quit()
     });
     cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &OpenSettings, cx| {
+        net::tray::show_main_window();
+        nav::jump(cx, 5);
+    });
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &Minimize, cx| front(cx, |w| w.minimize_window()));
@@ -269,6 +275,7 @@ fn menus(cx: &mut App) {
     });
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-alt-h", HideOthers, None),
         KeyBinding::new("cmd-m", Minimize, None),
@@ -277,6 +284,8 @@ fn menus(cx: &mut App) {
     let menu = |name: &'static str, items: Vec<MenuItem>| Menu::new(name).items(items);
     cx.set_menus([
         menu(net::APP_NAME, vec![
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
             MenuItem::action("Hide taqueria", HideApp),
@@ -464,6 +473,11 @@ fn main() {
         ink::bind_keys(cx);
         #[cfg(target_os = "macos")]
         menus(cx);
+        #[cfg(target_os = "macos")]
+        {
+            net::native::spotlight_listen();
+            native::clicks(cx, ink::glass_clicked);
+        }
         ui::ink::theme::set_windows_accent(cx.global::<ui::Appearance>().windows_accent);
         ui::ink::theme::set_spec(settings::ink_spec(), false);
 

@@ -1,6 +1,6 @@
 //! Notifications, with a Reply box for messages.
 
-use std::{path::Path, sync::OnceLock};
+use std::{path::Path, sync::{Mutex, OnceLock}};
 
 use super::ffi;
 
@@ -15,7 +15,20 @@ pub enum Action {
     CallIgnore,
 }
 
-pub(super) static ACTION: OnceLock<Box<dyn Fn(Action) + Send + Sync>> = OnceLock::new();
+static ACTION: OnceLock<Box<dyn Fn(Action) + Send + Sync>> = OnceLock::new();
+/// Clicked before anyone listened: a Spotlight result or notification that opened the app.
+static EARLY: Mutex<Vec<Action>> = Mutex::new(Vec::new());
+
+pub(super) fn arrived(a: Action) {
+    let mut early = EARLY.lock().unwrap();
+    match ACTION.get() {
+        Some(f) => {
+            drop(early);
+            f(a)
+        }
+        None => early.push(a),
+    }
+}
 
 #[derive(Clone)]
 pub struct Toasts;
@@ -25,6 +38,8 @@ impl Toasts {
     pub fn start(on_action: impl Fn(Action) + Send + Sync + 'static) -> Toasts {
         if ACTION.set(Box::new(on_action)).is_ok() {
             unsafe { ffi::taq_toast_start() };
+            let early = std::mem::take(&mut *EARLY.lock().unwrap());
+            early.into_iter().for_each(arrived);
         }
         Toasts
     }

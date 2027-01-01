@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{accent, host::{self, View}, media::Shared, toast::{self, Action}, tray::{self, TrayEvent}};
+use super::{accent, host::{self, View}, media::Shared, native, toast::{self, Action}, tray::{self, TrayEvent}};
 
 unsafe extern "C" {
     pub fn taq_run_js(view: u8, js: *const c_char);
@@ -43,6 +43,16 @@ unsafe extern "C" {
     pub fn taq_toast_start();
     pub fn taq_toast(tag: *const c_char, title: *const c_char, body: *const c_char, reply: bool, icon: *const c_char);
     pub fn taq_memory() -> u64;
+    pub fn taq_footprint() -> u64;
+    pub fn taq_menu(rows: *const c_char, x: f64, y: f64, token: u64);
+    pub fn taq_share(items: *const c_char, x: f64, y: f64);
+    pub fn taq_quick_look(path: *const c_char);
+    pub fn taq_haptic();
+    pub fn taq_glass(scene: *const c_char);
+    pub fn taq_icon(name: *const c_char, svg: *const c_char);
+    pub fn taq_liquid() -> bool;
+    pub fn taq_spotlight(people: *const c_char);
+    pub fn taq_spotlight_listen();
     fn free(p: *mut c_void);
 }
 
@@ -133,7 +143,34 @@ extern "C" fn taqr_tray(event: i32) {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn taqr_toast(tag: *const c_char, reply: *const c_char) {
     let tag = unsafe { text(tag) };
-    if let Some(f) = toast::ACTION.get() {
-        f(if reply.is_null() { Action::Open { tag } } else { Action::Reply { tag, text: unsafe { text(reply) } } });
+    toast::arrived(if reply.is_null() { Action::Open { tag } } else { Action::Reply { tag, text: unsafe { text(reply) } } });
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn taqr_menu(token: u64, index: i32) {
+    native::menu_done(token, index);
+}
+
+/// The floating Messages button: a face's index, or -1 for the rest of it.
+#[unsafe(no_mangle)]
+extern "C" fn taqr_dock(face: i32) {
+    if let Some(f) = native::DOCK.get() {
+        f(usize::try_from(face).ok());
+    }
+}
+
+/// A button on a glass bar: which bar, which button.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn taqr_bar(bar: *const c_char, item: i32) {
+    if let (Some(f), Ok(item)) = (native::BAR.get(), usize::try_from(item)) {
+        f(unsafe { text(bar) }, item);
+    }
+}
+
+/// Something happened in the search window; `ink::palette` knows the words.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn taqr_palette(event: *const c_char) {
+    if let Some(f) = native::PALETTE.get() {
+        f(unsafe { text(event) });
     }
 }

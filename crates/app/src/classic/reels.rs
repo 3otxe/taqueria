@@ -595,7 +595,7 @@ impl Render for ReelsView {
                 });
             card = match frame.clone().filter(|_| current).or_else(|| crate::classic::media::still(cx, &Self::key(&q))) {
                 Some(img) => card.child(gpui_kit::img(gpui_kit::ImageSource::Render(img)).size_full().object_fit(gpui_kit::ObjectFit::Cover)),
-                None => card.child(photo(ElementId::NamedInteger("reel-still".into(), q.id), q.image_seed, w, h)),
+                None => card.child(photo(ElementId::NamedInteger("reel-still".into(), q.id), q.image_seed, w, h).still()),
             };
             if current {
                 // Closed, a caption is about two lines and "… more", like on Instagram.
@@ -884,7 +884,7 @@ impl Render for ExploreView {
             .flex()
             .flex_col()
             .items_center()
-            .child(div().w(px(grid_w)).pt(px(32.)).pb_4().type_style(Type::Title1).text_color(t.text).child("Explore"))
+            .child(div().w(px(grid_w)).pt(px(32. + ui::ink::theme::page_top())).pb_4().type_style(Type::Title1).text_color(t.text).child("Explore"))
             .child(if posts.is_empty() {
                 if self.loading {
                     crate::classic::widgets::slow_skeleton("explore-skel", window, cx, |cx| crate::classic::profile::grid_skeleton(cols, tile_w, tile_h, cx))

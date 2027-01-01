@@ -141,10 +141,12 @@ pub enum Effect {
     Acrylic,
     Glass,
     Frosted,
+    /// The Mac's Liquid Glass under the rail, search and Messages button, over a light blur.
+    Liquid,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 6] = [Effect::Solid, Effect::Mica, Effect::MicaAlt, Effect::Acrylic, Effect::Glass, Effect::Frosted];
+    pub const ALL: [Effect; 7] = [Effect::Solid, Effect::Liquid, Effect::Mica, Effect::MicaAlt, Effect::Acrylic, Effect::Glass, Effect::Frosted];
     pub fn label(self) -> &'static str {
         match self {
             Effect::Solid => "Solid",
@@ -153,6 +155,7 @@ impl Effect {
             Effect::Acrylic => "Acrylic",
             Effect::Glass => "Glass",
             Effect::Frosted => "Frosted",
+            Effect::Liquid => "Liquid Glass",
         }
     }
     pub fn key(self) -> &'static str {
@@ -163,6 +166,7 @@ impl Effect {
             Effect::Acrylic => "acrylic",
             Effect::Glass => "glass",
             Effect::Frosted => "frosted",
+            Effect::Liquid => "liquid",
         }
     }
     pub fn hint(self) -> &'static str {
@@ -173,6 +177,7 @@ impl Effect {
             Effect::Acrylic => "Blurs what's behind while the window is focused.",
             Effect::Glass => "Blurs what's behind, lightly tinted.",
             Effect::Frosted => "Blurs what's behind, strongly tinted.",
+            Effect::Liquid => "Apple's glass on the sidebar, search and Messages button.",
         }
     }
     /// How much of the window's own colour lies over the effect. Windows tints its materials itself.
@@ -182,6 +187,7 @@ impl Effect {
             Effect::Mica | Effect::MicaAlt | Effect::Acrylic => 0.,
             Effect::Glass => if dark { 0.31 } else { 0.40 },
             Effect::Frosted => if dark { 0.69 } else { 0.75 },
+            Effect::Liquid => if dark { 0.46 } else { 0.5 },
         }
     }
 }
@@ -611,6 +617,16 @@ static PAGE_W: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 /// The page card's width (layout px), set by the new shell each frame for the screens it hosts.
 pub fn set_page_width(w: f32) {
     PAGE_W.store(w.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+static PAGE_TOP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Space a page leaves above its content (layout px), inside what scrolls: on the Mac's glass the
+/// page runs up under the title bar. 0 everywhere else.
+pub fn set_page_top(h: f32) {
+    PAGE_TOP.store(h.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+pub fn page_top() -> f32 {
+    f32::from_bits(PAGE_TOP.load(std::sync::atomic::Ordering::Relaxed))
 }
 pub fn page_width() -> f32 {
     f32::from_bits(PAGE_W.load(std::sync::atomic::Ordering::Relaxed))

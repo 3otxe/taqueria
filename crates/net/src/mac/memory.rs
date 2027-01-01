@@ -6,6 +6,11 @@ pub fn total() -> u64 {
     unsafe { ffi::taq_memory() }
 }
 
+/// The app alone, without the pages.
+pub fn own() -> u64 {
+    unsafe { ffi::taq_footprint() }
+}
+
 /// Give freed memory back to macOS. Drop caches first.
 pub fn trim_self() {
     unsafe extern "C" {

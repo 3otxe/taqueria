@@ -439,7 +439,7 @@ pub fn ink_spec() -> ui::ink::theme::Spec {
         accent: Accent::ALL.into_iter().find(|a| Some(a.key()) == v["ink_accent"].as_str()).unwrap_or(d.accent),
         contrast: v["ink_contrast"].as_f64().map_or(d.contrast, |c| c as f32),
         // Settings can come from a newer Windows: an effect this one lacks is Solid.
-        effect: crate::ink::effect::offered().find(|e| Some(e.key()) == v["ink_effect"].as_str()).unwrap_or(Effect::Solid),
+        effect: crate::ink::effect::offered().find(|e| Some(e.key()) == v["ink_effect"].as_str()).unwrap_or(if cfg!(target_os = "macos") { Effect::Liquid } else { Effect::Solid }),
         see_through: SeeThrough::ALL.into_iter().find(|s| Some(s.key()) == v["ink_see_through"].as_str()).unwrap_or(d.see_through),
     }
 }

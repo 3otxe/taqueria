@@ -542,7 +542,7 @@ impl FeedView {
         };
         div()
             .w(px(column() + 32.))
-            .mt_4()
+            .mt(px(16. + ui::ink::theme::page_top()))
             .mb_2()
             .relative()
             .child(
@@ -560,6 +560,7 @@ impl FeedView {
                     .h(px(124.))
                     .flex()
                     .flex_row()
+                    .on_scroll(|_, _, _| crate::native::hold_swipe())
                     .overflow_x_scroll().restrict_scroll_to_axis()
                     .children(stories.iter().enumerate().map(|(i, s)| StoryBubble { index: i, story: s.clone(), view: cx.entity() })),
             )
@@ -958,6 +959,8 @@ impl Render for FeedView {
             .opacity(1. - a)
             .child(div().flex().flex_row().gap_3().children((0..5).map(|_| skeleton(cx).size(px(story_ring())).rounded(radius::FULL))))
             .child(skeleton(cx).w(px(column())).h(px(column())).rounded(radius::LG));
+        #[cfg(feature = "demo")]
+        self.bench(window);
         let content_w = crate::classic::shell::content_w(window);
         // Only maximized/fullscreen windows show the rail (a plain resize re-renders, so this tracks maximize/restore).
         self.wide = (window.is_maximized() || window.is_fullscreen()) && content_w >= rail_min_w();
@@ -1000,7 +1003,7 @@ impl Render for FeedView {
             })
             .when(load_p > 0.01, |d| {
                 d.child(
-                    div().absolute().top_0().left(px(col_mid - column() / 2.)).w(px(column())).h(px(2.)).overflow_hidden().opacity(load_p).child(
+                    div().absolute().top(px(ui::ink::theme::page_top())).left(px(col_mid - column() / 2.)).w(px(column())).h(px(2.)).overflow_hidden().opacity(load_p).child(
                         div().absolute().top_0().h(px(2.)).w(px(seg)).left(px(-seg + phase * (column() + seg))).rounded(radius::FULL).bg(t.accent),
                     ),
                 )
@@ -1012,7 +1015,7 @@ impl Render for FeedView {
                         // Over the posts: without this the click also lands on the photo below it.
                         .occlude()
                         .absolute()
-                        .top(px(16. - 8. * (1. - top_p)))
+                        .top(px(ui::ink::theme::page_top() + 16. - 8. * (1. - top_p)))
                         .left(px(col_mid - 20.))
                         .size(px(40.))
                         .rounded(radius::FULL)
@@ -1032,11 +1035,38 @@ impl Render for FeedView {
     }
 }
 
+#[cfg(feature = "demo")]
+impl FeedView {
+    /// `LUMEN_BENCH=1`: the feed scrolls up and down by itself and prints how many frames a second
+    /// reach the screen, and the slowest one.
+    fn bench(&mut self, window: &mut Window) {
+        use std::{cell::RefCell, time::Instant};
+        thread_local!(static B: RefCell<Option<(Instant, Instant, u32, f32, f32)>> = const { RefCell::new(None) });
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("LUMEN_BENCH").is_ok()) {
+            return;
+        }
+        let now = Instant::now();
+        B.with_borrow_mut(|b| {
+            let (since, last, frames, worst, dir) = b.get_or_insert((now, now, 0, 0., 9.));
+            *worst = worst.max((now - *last).as_secs_f32() * 1000.);
+            *last = now;
+            *frames += 1;
+            self.list.scroll_by(gpui_kit::px(*dir));
+            if since.elapsed().as_secs_f32() >= 2. {
+                eprintln!("[bench] {:.0} fps, slowest frame {:.0} ms", *frames as f32 / since.elapsed().as_secs_f32(), *worst);
+                (*since, *frames, *worst, *dir) = (now, 0, 0., -*dir);
+            }
+        });
+        window.request_animation_frame();
+    }
+}
+
 /// Story tray placeholder with the tray's own box (margins plus the 124 px strip).
 fn tray_skeleton(cx: &App) -> impl IntoElement {
     div()
         .w(px(column() + 32.))
-        .mt_4()
+        .mt(px(16. + ui::ink::theme::page_top()))
         .mb_2()
         .h(px(124.))
         .pt(px(TRAY_TOP))
@@ -1100,7 +1130,7 @@ impl FeedView {
             .top_0()
             .left(px(x))
             .w(px(RAIL_W))
-            .pt(px(36.))
+            .pt(px(36. + ui::ink::theme::page_top()))
             .flex()
             .flex_col()
             .child(row(&me, name, switch, window, cx))

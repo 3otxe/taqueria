@@ -57,4 +57,54 @@ jobs:
             echo
             echo "check it urself: \`gh attestation verify taqueria-setup.exe --repo $GITHUB_REPOSITORY\`"
           } > notes.md
-          gh release create "$GITHUB_REF_NAME" target/release/taqueria-setup.exe --title "taqueria ${GITHUB_REF_NAME#v}" --notes-file notes.md --latest
+          # a tag with a dash (v0.4.0-beta.1) is a beta: nobody's app updates to it on its own
+          kind=--latest
+          case "$GITHUB_REF_NAME" in *-*) kind=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" target/release/taqueria-setup.exe --title "taqueria ${GITHUB_REF_NAME#v}" --notes-file notes.md "$kind"
+
+  # the mac app goes on the same release. updates on mac look for taqueria-mac.zip
+  mac:
+    needs: release
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: rust from rust-toolchain.toml
+        run: |
+          rustup show
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build taqueria.app
+        run: |
+          mkdir -p target/icon
+          xcrun actool assets/brand/taqueria.icon --compile target/icon --app-icon taqueria \
+            --platform macosx --target-device mac --minimum-deployment-target 15.0 \
+            --output-partial-info-plist target/icon/icon.plist --output-format human-readable-text --errors --warnings
+          cargo build --release --locked -p app --target aarch64-apple-darwin
+          cargo build --release --locked -p app --target x86_64-apple-darwin
+          crates/app/mac/bundle.sh target/icon target/{aarch64,x86_64}-apple-darwin/release/app
+          codesign --verify --strict target/mac/taqueria.app
+          ditto -c -k --keepParent target/mac/taqueria.app taqueria-mac.zip
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: taqueria-mac.zip
+
+      - name: add to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" taqueria-mac.zip
+
+      # after the zip, so updates still work if finder won't cooperate on the runner
+      - name: drag to install dmg
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          crates/app/mac/dmg.sh target/mac/taqueria.app taqueria-mac.dmg
+          gh release upload "$GITHUB_REF_NAME" taqueria-mac.dmg
+

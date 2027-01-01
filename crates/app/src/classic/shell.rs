@@ -282,6 +282,8 @@ pub fn toast_open(cx: &mut gpui_kit::App, title: impl Into<SharedString>, body: 
 /// Pop a right-click menu open at `pos` from anywhere (see `ctxmenu`).
 pub fn context_menu(cx: &mut gpui_kit::App, pos: gpui_kit::Point<gpui_kit::Pixels>, items: Vec<crate::classic::ctxmenu::Item>) {
     cx.stop_propagation();
+    // The Mac opens a menu of its own.
+    let Some(items) = crate::native::menu(cx, pos, items) else { return };
     // Hosted by the new interface: its menu (unfurls from the corner, blinks the pick).
     if ui::ink::theme::hosting() {
         return crate::ink::open_menu(cx, pos, items);
@@ -624,6 +626,11 @@ impl AppView {
         self.history(forward, window, cx);
     }
 
+    /// Something is drawn over the page: a post, a story, a viewer, a dialog.
+    pub fn covered(&self) -> bool {
+        self.layer.is_some() || self.palette.is_some() || self.story.is_some() || self.media_view.is_some() || self.post_view.is_some() || self.onboard.is_some()
+    }
+
     /// The downloaded update's version, when one is ready to install.
     pub fn update_version(&self) -> Option<String> {
         self.update_ready.as_ref().map(|u| u.0.clone())
@@ -778,7 +785,7 @@ impl AppView {
             .flex()
             .flex_col()
             .items_center()
-            .child(div().w(px(W)).pt(px(36.)).pb(px(16.)).type_style(Type::Headline).text_color(t.text).child("Suggested"))
+            .child(div().w(px(W)).pt(px(36. + ui::ink::theme::page_top())).pb(px(16.)).type_style(Type::Headline).text_color(t.text).child("Suggested"))
             .child(body)
             .child(div().h(px(48.)))
             .into_any_element()
@@ -869,7 +876,7 @@ impl AppView {
             .child(
                 div()
                     .w(px(grid_w))
-                    .pt(px(36.))
+                    .pt(px(36. + ui::ink::theme::page_top()))
                     .pb(px(24.))
                     .flex()
                     .flex_col()
@@ -968,7 +975,7 @@ impl AppView {
     /// 30 s after start, then every 6 h: a newer release is downloaded and verified in the
     /// background, then offered in the title bar. Installed copies only, never dev builds.
     fn start_update_watch(&mut self, cx: &mut Context<Self>) {
-        let installed = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.eq_ignore_ascii_case("taqueria.exe"))).unwrap_or(false);
+        let installed = net::update::installed();
         self._update = Some(cx.spawn(async move |this, cx| {
             if !installed {
                 return;
@@ -2474,7 +2481,12 @@ impl Render for AppView {
             .on_action(cx.listener(|this, _: &NavSave, _, cx| this.nav(NavKey::Save, cx)))
             .on_action(cx.listener(|this, _: &NavOpen, _, cx| this.nav(NavKey::Open, cx)))
             .on_action(cx.listener(|this, _: &NavMute, _, cx| this.nav(NavKey::Mute, cx)))
-            .on_action(cx.listener(|this, _: &NavPlay, _, cx| this.nav(NavKey::Play, cx)))
+            .on_action(cx.listener(|this, _: &NavPlay, _, cx| {
+                // Space over a photo is Quick Look on the Mac.
+                if !crate::native::quick_look(cx) {
+                    this.nav(NavKey::Play, cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenSearch, w, cx| this.set_panel(Some(Panel::Search), w, cx)))
             .on_action(cx.listener(|this, _: &OpenNotifications, w, cx| this.set_panel(Some(Panel::Notifications), w, cx)))
             .on_action(cx.listener(|this, _: &ShowShortcuts, _, cx| {

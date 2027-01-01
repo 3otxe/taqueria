@@ -261,6 +261,9 @@ impl StoryViewer {
         let Some(slot) = self.liked.get_mut(ix).and_then(|l| l.get_mut(segment)) else { return };
         let on = !*slot;
         *slot = on;
+        if on {
+            crate::native::haptic();
+        }
         let Some(story) = self.stories.get(ix).cloned() else { return };
         let data = cx.global::<crate::classic::data::Data>().0.clone();
         cx.spawn(async move |this, cx| {

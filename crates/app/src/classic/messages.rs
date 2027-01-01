@@ -415,6 +415,8 @@ pub struct MessagesView {
     /// When the last hover preload went out: sweeping the mouse over the inbox mustn't fire one
     /// message-list query per row (Instagram rate limits that query).
     pub(crate) last_prefetch: Option<std::time::Instant>,
+    /// A notification or Spotlight click from before the chats loaded.
+    early_action: Option<net::toast::Action>,
     pub(crate) composer: Entity<TextareaState>,
     pub(crate) send: Animated<f32>,
     pub(crate) has_text: bool,
@@ -738,6 +740,7 @@ impl MessagesView {
                 pin_sort(&mut threads);
                 v.inbox.reset(threads.len());
                 v.threads = Some(threads);
+                v.listed(cx);
                 cx.notify();
             })
             .ok();
@@ -756,6 +759,7 @@ impl MessagesView {
             prefetching: Default::default(),
             last_prefetch: None,
             composer,
+            early_action: None,
             send: Animated::new(0.0, Spring::MORPH),
             has_text: false,
             visible: false,
@@ -1119,11 +1123,25 @@ impl MessagesView {
             self.inbox.splice(new..old, 0);
         }
         self.threads = Some(threads);
+        self.listed(cx);
         cx.notify();
+    }
+
+    /// The chat list is fresh: Spotlight learns it, and a chat asked for before it loaded opens.
+    fn listed(&mut self, cx: &mut Context<Self>) {
+        crate::native::spotlight(self.threads.as_deref().unwrap_or_default(), cx);
+        if let Some(a) = self.early_action.take() {
+            self.toast_action(a, cx);
+        }
     }
 
     /// A Windows notification was clicked (open that chat) or answered from its Reply box.
     pub(crate) fn toast_action(&mut self, a: net::toast::Action, cx: &mut Context<Self>) {
+        // It opened the app (a Spotlight result, say): wait for the chats.
+        if self.threads.is_none() {
+            self.early_action = Some(a);
+            return;
+        }
         let (tag, reply) = match a {
             net::toast::Action::Open { tag } => (tag, None),
             net::toast::Action::Reply { tag, text } => (tag, Some(text)),
@@ -1896,6 +1914,10 @@ impl MessagesView {
     /// Esc are bound by the text box, so listeners never see them). True: handled, the box doesn't get it.
     fn composer_key(&mut self, k: &gpui_kit::Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let m = &k.modifiers;
+        // Nothing typed yet and the pointer on a photo: space is Quick Look on the Mac.
+        if k.key == "space" && !m.modified() && self.composer.read(cx).value().is_empty() && crate::native::quick_look(cx) {
+            return true;
+        }
         // The @ picker takes Up / Down / Enter / Tab / Esc while it's open.
         if let Some((at, sel)) = self.mention
             && !(m.shift || m.alt || m.control || m.platform)
@@ -2366,6 +2388,7 @@ impl MessagesView {
                 .flex()
                 .flex_row()
                 .gap_2()
+                .on_scroll(|_, _, _| crate::native::hold_swipe())
                 .overflow_x_scroll()
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .children(self.attachments.iter().map(|a| {
@@ -3355,7 +3378,11 @@ impl MessagesView {
                     Some(url) => crate::classic::widgets::video_view(ElementId::Name(format!("mvid-{}", m.id).into()), format!("dm-{}", m.id), url.clone(), seed, w, h).radius(radius::BUBBLE).into_any_element(),
                     None => photo(ElementId::Name(format!("mvid-{}", m.id).into()), seed, w, h).radius(radius::BUBBLE).into_any_element(),
                 };
-                div().relative().on_mouse_down(MouseButton::Right, move |e, _, cx| crate::classic::ctxmenu::media_menu(cx, e.position, seed, video.clone(), &format!("{seed:x}"))).child(inner).when(ink, |d| d.child(media_time(&clock))).into_any_element()
+                crate::native::hover(div().id(ElementId::Name(format!("mvid-look-{}", m.id).into())), crate::native::Media { seed, video: video.clone() })
+                    .relative()
+                    .on_mouse_down(MouseButton::Right, move |e, _, cx| crate::classic::ctxmenu::media_menu(cx, e.position, seed, video.clone(), &format!("{seed:x}")))
+                    .child(inner)
+                    .when(ink, |d| d.child(media_time(&clock))).into_any_element()
             }
             MessageBody::Voice { ms, url } => {
                 let key = format!("voice-{}", m.id);
@@ -4094,7 +4121,7 @@ impl MessagesView {
         // The wheel scrolls the notes sideways, and stops here (nothing behind them moves).
         div()
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(div().id("notes-tray").mx(px(-12.)).pt_2().overflow_x_scroll().flex().flex_row().children(items))
+            .child(div().id("notes-tray").mx(px(-12.)).pt_2().on_scroll(|_, _, _| crate::native::hold_swipe()).overflow_x_scroll().flex().flex_row().children(items))
     }
 
     /// Instagram's inbox header: account name, compose, a search pill, notes, then "Messages · Requests".

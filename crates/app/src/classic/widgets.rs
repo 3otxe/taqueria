@@ -71,6 +71,7 @@ pub struct Photo {
     h: f32,
     /// Corner radii: top-left, top-right, bottom-right, bottom-left.
     radius: [Pixels; 4],
+    still: bool,
 }
 
 /// Get a [`photo`] of this size ready before it's drawn.
@@ -79,10 +80,16 @@ pub fn load_photo(seed: u64, w: f32, h: f32, window: &Window, cx: &mut App) {
 }
 
 pub fn photo(id: impl Into<ElementId>, seed: u64, w: f32, h: f32) -> Photo {
-    Photo { id: id.into(), seed, w, h, radius: [px(0.); 4] }
+    Photo { id: id.into(), seed, w, h, radius: [px(0.); 4], still: false }
 }
 
 impl Photo {
+    /// Stands in for a video that has its own controls: space plays it, it isn't a photo to drag.
+    pub fn still(mut self) -> Self {
+        self.still = true;
+        self
+    }
+
     pub fn radius(mut self, r: Pixels) -> Self {
         self.radius = [r; 4];
         self
@@ -110,8 +117,9 @@ impl RenderOnce for Photo {
         });
         motion::drive(window, moving);
         let [tl, tr, br, bl] = self.radius;
-        div()
-            .w(px(self.w))
+        let el = div().id(self.id.clone());
+        let el = if self.still { el } else { crate::native::media(el, crate::native::Media { seed: self.seed, video: None }) };
+        el.w(px(self.w))
             .h(px(self.h))
             .rounded_tl(tl)
             .rounded_tr(tr)
@@ -387,7 +395,7 @@ impl RenderOnce for VideoView {
             })
             .child(match frame {
                 Some(im) => img(gpui_kit::ImageSource::Render(im)).w(px(w)).h(px(h)).rounded(r).object_fit(gpui_kit::ObjectFit::Cover).into_any_element(),
-                None => photo(ElementId::Name(format!("{}-still", self.key).into()), self.seed, w, h).radius(r).into_any_element(),
+                None => photo(ElementId::Name(format!("{}-still", self.key).into()), self.seed, w, h).still().radius(r).into_any_element(),
             })
             .when(!playing, |d| {
                 d.child(

@@ -356,6 +356,12 @@ impl Shell {
         }
     }
 
+    /// Something is drawn over the page, so nothing may float above it.
+    fn covered(&self, cx: &App) -> bool {
+        // Search, menus and small dialogs open clear of the glass, so it stays.
+        self.classic.as_ref().is_some_and(|c| c.read(cx).covered())
+    }
+
     /// Open or close the detail column (stamped: the fit policy closes the oldest first).
     /// Fold choreography: opening, the space opens (280 ms) and the content arrives into it after
     /// 120 ms; closing, the content leaves first (90 ms), then the space closes (240 ms).
@@ -394,6 +400,22 @@ impl Shell {
         let pill_o = (1. - t / 0.3).clamp(0., 1.);
         let panel_o = ((t - 0.4) / 0.6).clamp(0., 1.);
         let unread = self.classic.as_ref().map_or(0, |c| c.read(cx).unread_threads(cx));
+        if crate::native::glass_on() && t < 0.001 {
+            // macOS draws the closed button, over the page. It waits while anything covers that.
+            if self.covered(cx) {
+                return None;
+            }
+            let faces = m
+                .read(cx)
+                .recent_threads(3, cx)
+                .into_iter()
+                .map(|(_, uid, title)| {
+                    let u = crate::data::user(cx, uid);
+                    (title.to_string(), u.initials(), u.avatar_seed)
+                })
+                .collect();
+            return Some(div().absolute().right(px(area_w - main_w + 16.)).bottom(px(20.)).w(px(pw)).h(px(ph)).child(crate::native::dock(unread, faces, cx)).into_any_element());
+        }
         let scale = window.scale_factor() * ui::zoom::zoom();
         // Each face opens its chat straight in the panel (its name on hover), as on Instagram.
         let faces: Vec<AnyElement> = m
@@ -580,6 +602,28 @@ impl Shell {
         ];
         let vh = ui::zoom::viewport(window).height;
         let at = point(px(RAIL_W - 6.), px(vh - RAIL_PAD - ITEM));
+        if crate::native::glass_on() {
+            // A menu of the Mac's own, beside the button.
+            let window = window.window_handle();
+            let mut line = false;
+            let mut items = Vec::new();
+            for e in entries {
+                match e {
+                    Entry::Item { label, danger, act, .. } => {
+                        let mut i = crate::classic::ctxmenu::item(label, move |cx| drop(window.update(cx, |_, w, cx| act(w, cx))));
+                        i.danger = danger;
+                        i.line = std::mem::take(&mut line);
+                        items.push(i);
+                    }
+                    Entry::Sep => line = true,
+                    Entry::Header(_) => {}
+                }
+            }
+            // Its bottom lines up with the button's; macOS moves it up to fit the screen.
+            let up = px(ITEM * 6.);
+            drop(crate::native::menu(cx, point(at.x + px(8.), at.y - up), items));
+            return;
+        }
         let m = cx.new(|cx| Menu::new(entries, at, Anchor::BottomLeft, window, cx));
         self.menu = Some(m);
         cx.notify();
@@ -627,6 +671,36 @@ impl Shell {
         motion::drive(window, self.pill.tick());
         let notifs = self.detail.is_some();
         let unread = self.classic.as_ref().map_or(0, |c| c.read(cx).unread_threads(cx));
+        if crate::native::glass_on() && !self.covered(cx) {
+            use crate::native::BarItem;
+            let (w, h) = (48., vh - 10.);
+            let at = |y, icon: &'static str, on, tip: &str, keys: Option<&str>| BarItem {
+                icon,
+                x: 4.,
+                y,
+                w: ITEM,
+                h: ITEM,
+                size: 20.,
+                on,
+                tip: keys.map_or(tip.to_owned(), |k| format!("{tip}  {}", ui::keys(k))),
+                ..Default::default()
+            };
+            let step = ITEM + ITEM_GAP;
+            let mut items: Vec<BarItem> = TOP
+                .iter()
+                .enumerate()
+                .map(|(n, &(place, icon, active, label, keys))| {
+                    let on = place == Some(shown);
+                    let mut b = at(4. + n as f32 * step, if on || (place.is_none() && notifs) { active } else { icon }, on, label, Some(keys));
+                    b.badge = if place == Some(Place::Messages) { unread } else { 0 };
+                    b.dot = place.is_none() && !self.notif_seen;
+                    b
+                })
+                .collect();
+            items.extend(BOTTOM.iter().enumerate().map(|(n, &(p, icon, label))| at(h - 4. - ITEM - (2 - n) as f32 * step, icon, p == shown, label, None)));
+            items.push(at(h - 4. - ITEM, "ellipsis", false, "More", None));
+            return div().relative().w(px(RAIL_W)).h_full().child(div().absolute().left(px(8.)).top(px(2.)).w(px(w)).h(px(h)).child(crate::native::bar("rail", 24., items))).into_any_element();
+        }
         let top: Vec<AnyElement> = TOP
             .iter()
             .map(|&(place, icon, active, label, keys)| {
@@ -704,7 +778,8 @@ impl Shell {
     }
 
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match &self.palette {
+        // One that's fading out doesn't count: a second click right after closing opens it again.
+        match self.palette.as_ref().filter(|p| !p.read(cx).is_closing()) {
             Some(p) => p.update(cx, |p, cx| p.close(cx)),
             None => {
                 let p = cx.new(|cx| palette::Palette::new(window, cx));
@@ -769,7 +844,7 @@ impl Shell {
         }
     }
 
-    fn title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let i = ink();
         let maximized = window.is_maximized();
         let (back, fwd, update, slow) = self.classic.as_ref().map_or((false, false, None, false), |c| {
@@ -798,6 +873,26 @@ impl Shell {
                 .child(div().group_hover(id, move |s| if close { s.opacity(0.) } else { s }).child(glyph(i.text2)))
                 .when(close, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().opacity(0.).group_hover(id, |s| s.opacity(1.)).child(glyph(i.white))))
         };
+        if crate::native::glass_on() && !self.covered(cx) {
+            // Back / forward and search are glass over the page; between them the window drags.
+            use crate::native::{BarItem, bar};
+            let step = |icon, x, can: bool, tip: &str| BarItem { icon, x, y: 2., w: 30., h: 24., size: 17., dim: !can, tip: tip.into(), ..Default::default() };
+            let look = BarItem { icon: "search", w: 340., h: 28., size: 14., text: "Search", keys: ui::keys("Ctrl K").to_string(), ..Default::default() };
+            return div()
+                .id("ink-title")
+                .h(px(TITLE_H))
+                .w_full()
+                .flex()
+                .items_center()
+                .child(crate::drag_area(div().id("drag-l").h_full().w(px(crate::window_buttons_w(window) + 6.))))
+                .child(div().relative().w(px(64.)).h(px(28.)).child(bar("nav", 14., vec![step("chevron-left", 2., back, "Back"), step("chevron-right", 32., fwd, "Forward")])))
+                .child(crate::drag_area(div().id("drag-m").flex_1().h_full()))
+                .child(div().relative().w(px(340.)).h(px(28.)).child(bar("search", 14., vec![look])))
+                .child(crate::drag_area(div().id("drag-r").flex_1().h_full()))
+                // As wide as the left end, so search sits in the middle.
+                .child(crate::drag_area(div().id("drag-e").h_full().w(px(crate::window_buttons_w(window) + 70.))))
+                .into_any_element();
+        }
         let search = div()
             .id("title-search")
             .w(px(360.))
@@ -849,6 +944,7 @@ impl Shell {
                     .child(caption("max", if maximized { "\u{E923}" } else { "\u{E922}" }, if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
                     .child(caption("close", "\u{E8BB}", "Close", WindowControlArea::Close, true))
             })
+            .into_any_element()
     }
 
     fn body(&self, _cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -887,6 +983,8 @@ impl Render for Shell {
             self.synced = now.clone();
             cx.set_global(now.classic());
         }
+        crate::native::begin();
+        let glass = crate::native::glass_on();
         let i = ink();
         if self.palette.as_ref().is_some_and(|p| p.read(cx).is_closed()) {
             self.palette = None;
@@ -929,22 +1027,46 @@ impl Render for Shell {
                     cx.propagate();
                 }
             }))
+            .when(glass, |d| {
+                // The page runs under everything; the title bar and sidebar float on it.
+                d.child(self.area(window, cx))
+                    .child(div().absolute().top_0().left_0().right_0().on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _, w, cx| this.chrome_clicked(w, cx))).child(self.title_bar(window, cx)))
+                    .child(div().absolute().top(px(TITLE_H)).bottom_0().left_0().on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _, w, cx| this.chrome_clicked(w, cx))).child(self.rail(window, cx)))
+            })
             // Clicking chrome (title bar, rail) mustn't strand the keyboard on a button: shortcuts
             // live on the page, so focus goes back there once the click lands.
-            .child(div().on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _, w, cx| this.chrome_clicked(w, cx))).child(self.title_bar(window, cx)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_row()
-                    .child(div().h_full().on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _, w, cx| this.chrome_clicked(w, cx))).child(self.rail(window, cx)))
-                    .child(self.area(window, cx)),
-            )
+            .when(!glass, |d| {
+                d.child(div().on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _, w, cx| this.chrome_clicked(w, cx))).child(self.title_bar(window, cx)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_row()
+                        .child(div().h_full().on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _, w, cx| this.chrome_clicked(w, cx))).child(self.rail(window, cx)))
+                        .child(self.area(window, cx)),
+                )
+            })
             .child(self.toasts.clone())
             .children(self.dialog.clone())
             .children(self.palette.clone())
             .children(self.menu.clone())
+            .on_scroll(cx.listener(|this, e: &gpui_kit::ScrollEvent, w, cx| {
+                // Two fingers sideways on the Mac: back and forward, like Safari.
+                if let Some(forward) = crate::native::swipe(e, w)
+                    && this.palette.is_none()
+                    && this.dialog.is_none()
+                    && let Some(c) = this.classic.clone()
+                    && !c.read(cx).covered()
+                {
+                    let (back, fwd) = c.read(cx).can_go();
+                    if if forward { fwd } else { back } {
+                        crate::native::haptic();
+                        c.update(cx, |a, cx| a.go_history(forward, w, cx));
+                    }
+                }
+            }))
+            .children(crate::native::flush())
     }
 }
 
@@ -1028,14 +1150,25 @@ impl Shell {
         let card = |d: gpui_kit::Div, fill: gpui_kit::Hsla| d.rounded(px(radius::R12)).bg(fill).border_1().border_color(ink().edge).overflow_hidden();
         // Messages lays out its own columns (inbox on the window, chat and details on cards).
         let bare = self.place == Place::Messages;
-        let frame = div().absolute().left_0().top_0().bottom(px(4.)).w(px(main_w));
-        let page = if bare { frame } else { card(frame, i.card) }.child(div().size_full().relative().top(px(shift)).opacity(s).child(self.body(cx)));
+        // On glass the page starts at the window's own corner. Pages that scroll run up under the
+        // floating title bar; the others keep clear of it.
+        let glass = crate::native::glass_on();
+        let (ox, oy) = if glass { (RAIL_W, TITLE_H) } else { (0., 0.) };
+        let bleed = glass && matches!(self.place, Place::Home | Place::Explore | Place::Profile);
+        ui::ink::theme::set_page_top(if bleed { TITLE_H - 4. } else { 0. });
+        let page = if bleed {
+            div().absolute().left_0().top_0().bottom_0().w(px(ox + main_w)).pl(px(ox)).bg(i.card).overflow_hidden()
+        } else {
+            let frame = div().absolute().left(px(ox)).top(px(oy)).bottom(px(4.)).w(px(main_w));
+            if bare { frame } else { card(frame, i.card) }
+        }
+        .child(div().size_full().relative().top(px(shift)).opacity(s).child(self.body(cx)));
         let left = if takeover { area_w * (1. - p) } else { main_w + columns::GAP };
         let c = self.detail_c.value();
         let detail = (p > 0.001).then(|| {
             // Laid out at its full width and clipped while the space opens: nothing inside squeezes.
             // Over the page (a narrow window), it has to cover it.
-            let frame = card(div().absolute().top_0().bottom(px(4.)).left(px(left)).w(px(dw)), if takeover { i.page } else { i.side });
+            let frame = card(div().absolute().top(px(oy)).bottom(px(4.)).left(px(ox + left)).w(px(dw)), if takeover { i.page } else { i.side });
             frame
                 .flex()
                 .flex_col()
@@ -1057,7 +1190,8 @@ impl Shell {
                 .child(div().flex_1().min_h_0().relative().top(px(if reduced { 0. } else { 6. * (1. - c) })).opacity(c).child(notifications::view(window, cx)))
         });
         let dock = self.dock(area_w, main_w, window, cx);
-        div().relative().flex_1().h_full().mr(px(4.)).overflow_hidden().child(page).children(detail).children(dock).into_any_element()
+        let frame = if glass { div().absolute().top_0().bottom_0().left_0().right(px(4.)) } else { div().relative().flex_1().h_full().mr(px(4.)).overflow_hidden() };
+        frame.child(page).children(detail).children(dock).into_any_element()
     }
 }
 
@@ -1112,7 +1246,7 @@ pub(crate) fn appearance_rows(window: &mut Window, cx: &mut App) -> Vec<AnyEleme
         row("Mode", "Light or dark.", ui::ink::segmented("set-mode", &["Dark", "Light"], (spec.mode == Mode::Light) as usize, |ix, _, cx| set_theme(|s| s.mode = if ix == 0 { Mode::Dark } else { Mode::Light }, cx), window, cx)),
         row("Theme", "Every colour is generated from these.", ui::ink::segmented("set-base", &Base::ALL.map(|b| b.label()), Base::ALL.iter().position(|b| *b == spec.base).unwrap_or(0), |ix, _, cx| set_theme(|s| s.base = Base::ALL[ix], cx), window, cx)),
         row("Contrast", "How far text and edges stand apart.", ui::ink::segmented("set-contrast", &["Soft", "Normal", "High"], if spec.contrast < 0.3 { 0 } else if spec.contrast < 0.8 { 1 } else { 2 }, |ix, _, cx| set_theme(|s| s.contrast = [0.15, 0.5, 1.0][ix], cx), window, cx)),
-        row("Accent", if spec.accent == Accent::Windows { "Follows your Windows accent, live." } else { "Marks what matters: unread, selection, likes." }, accents),
+        row("Accent", if spec.accent == Accent::Windows { if cfg!(target_os = "macos") { "Follows your macOS accent, live." } else { "Follows your Windows accent, live." } } else { "Marks what matters: unread, selection, likes." }, accents),
         row(
             "Window effect",
             spec.effect.hint(),
@@ -1132,6 +1266,49 @@ pub(crate) fn appearance_rows(window: &mut Window, cx: &mut App) -> Vec<AnyEleme
 /// The new shell's window and view, for opening its overlays from anywhere.
 struct ShellHandle(gpui_kit::WeakEntity<Shell>, gpui_kit::AnyWindowHandle);
 impl gpui_kit::Global for ShellHandle {}
+
+/// A click on the Mac's glass: the sidebar, back and forward, search, or the Messages button
+/// (a face there opens its chat, the rest the inbox).
+#[cfg(target_os = "macos")]
+pub(crate) fn glass_clicked(bar: &str, hit: Option<usize>, cx: &mut App) {
+    let Some((shell, window)) = cx.try_global::<ShellHandle>().map(|h| (h.0.clone(), h.1)) else { return };
+    let _ = window.update(cx, |_, window, cx| {
+        let _ = shell.update(cx, |s, cx| match (bar, hit) {
+            (event, None) if event.starts_with("palette:") => {
+                if let Some(p) = s.palette.clone() {
+                    p.update(cx, |p, cx| p.event(&event["palette:".len()..], cx));
+                }
+            }
+            // Behind a dialog, the glass is only scenery.
+            _ if s.dialog.is_some() => {}
+            ("rail" | "nav" | "dock", _) if s.palette.as_ref().is_some_and(|p| !p.read(cx).is_closing()) => s.toggle_palette(window, cx),
+            ("rail", Some(n)) if n < TOP.len() => match TOP[n].0 {
+                Some(p) => s.go(p, window, cx),
+                None => s.toggle_notifications(cx),
+            },
+            ("rail", Some(n)) if n < TOP.len() + BOTTOM.len() => s.go(BOTTOM[n - TOP.len()].0, window, cx),
+            ("rail", _) => s.more_menu(window, cx),
+            ("nav", Some(n)) => {
+                if let Some(c) = s.classic.clone() {
+                    c.update(cx, |a, cx| a.go_history(n == 1, window, cx));
+                }
+            }
+            ("search", _) => s.toggle_palette(window, cx),
+            _ => {
+                let Some(m) = s.classic.as_ref().map(|c| c.read(cx).messages()) else { return };
+                let chat = hit.and_then(|f| m.read(cx).recent_threads(3, cx).get(f).map(|t| t.0));
+                s.set_dock(true, cx);
+                m.update(cx, |m, cx| match chat {
+                    Some(id) => m.open_thread(id, window, cx),
+                    None => {
+                        m.pane = None;
+                        cx.notify();
+                    }
+                });
+            }
+        });
+    });
+}
 
 /// A right-click menu at `pos` from classic's items (classic's screens call `context_menu`):
 /// same actions, the new menu's look and motion. It opens away from the window's edges.

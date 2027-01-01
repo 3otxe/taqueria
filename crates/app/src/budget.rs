@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::App;
 
-// WebKit's pages alone are ~200 MB on the Mac: with Windows' limits it would trim all the time, and
-// redraw every picture each time, without ever getting under.
-const TRIM_AT: u64 = if cfg!(target_os = "macos") { 380 } else { 220 } * 1024 * 1024;
+// On the Mac this counts the app alone: WebKit's pages take what they take, and trimming pictures
+// because of them would only mean loading the same ones again.
+const TRIM_AT: u64 = if cfg!(target_os = "macos") { 230 } else { 220 } * 1024 * 1024;
 /// Don't trim again within this: redecoding what's on screen every 10 s would cost more than it saves.
 const COOLDOWN: Duration = Duration::from_secs(30);
 const STARTUP: Duration = Duration::from_secs(60);
-const BOOT_TRIM_AT: u64 = if cfg!(target_os = "macos") { 360 } else { 180 } * 1024 * 1024;
+const BOOT_TRIM_AT: u64 = if cfg!(target_os = "macos") { 230 } else { 180 } * 1024 * 1024;
 const BOOT_COOLDOWN: Duration = Duration::from_secs(5);
 
 pub fn start(cx: &mut App) {
@@ -26,16 +26,25 @@ pub fn start(cx: &mut App) {
             let boot = started.elapsed() < STARTUP;
             let (every, at, cooldown) = if boot { (2, BOOT_TRIM_AT, BOOT_COOLDOWN) } else { (10, TRIM_AT, COOLDOWN) };
             cx.background_executor().timer(Duration::from_secs(every)).await;
-            let total = cx.background_executor().spawn(async { net::memory::total() }).await;
+            let total = cx.background_executor().spawn(async { counted() }).await;
             if total > at && last.is_none_or(|t| t.elapsed() > cooldown) {
                 last = Some(Instant::now());
                 cx.update(|cx| trim(cx, "over budget"));
-                let after = cx.background_executor().spawn(async { net::memory::total() }).await;
+                let after = cx.background_executor().spawn(async { counted() }).await;
                 eprintln!("[memory] {} MB → {} MB", total >> 20, after >> 20);
             }
         }
     })
     .detach();
+}
+
+#[cfg(target_os = "macos")]
+fn counted() -> u64 {
+    net::memory::own()
+}
+#[cfg(not(target_os = "macos"))]
+fn counted() -> u64 {
+    net::memory::total()
 }
 
 /// Drop what the caches hold off screen and hand unused pages back to Windows. Outside render only.

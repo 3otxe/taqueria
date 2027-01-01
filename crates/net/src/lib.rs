@@ -30,7 +30,7 @@ mod host;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
-pub use mac::{accent, capture, emoji, host, hotkey, media, memory, taskbar, toast, tray, update};
+pub use mac::{accent, capture, emoji, host, hotkey, media, memory, native, taskbar, toast, tray, update};
 pub mod session;
 #[cfg(windows)]
 pub mod taskbar;
@@ -41,6 +41,7 @@ pub mod tray;
 #[cfg(windows)]
 pub mod update;
 pub mod watch;
+mod release;
 mod wave;
 
 use std::{

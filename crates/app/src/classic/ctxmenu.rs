@@ -29,11 +29,13 @@ pub struct Item {
     pub(crate) header: bool,
     /// Marked with a check (the current choice in a list).
     pub(crate) checked: bool,
+    /// A line above it (the Mac's menus).
+    pub(crate) line: bool,
     pub(crate) run: Box<dyn FnOnce(&mut App)>,
 }
 
 pub fn item(label: impl Into<SharedString>, run: impl FnOnce(&mut App) + 'static) -> Item {
-    Item { label: label.into(), danger: false, header: false, checked: false, run: Box::new(run) }
+    Item { label: label.into(), danger: false, header: false, checked: false, line: false, run: Box::new(run) }
 }
 
 /// A small section title between items.
@@ -379,6 +381,10 @@ fn media_items(items: &mut Vec<Item>, seed: u64, video: Option<String>, name: St
 /// Image / video outside a post (media viewer, DM photos): save, copy, open.
 pub fn media_menu(cx: &mut App, pos: Point<Pixels>, seed: u64, video: Option<String>, name: &str) {
     let mut items = Vec::new();
+    if cfg!(target_os = "macos") {
+        let m = crate::native::Media { seed, video: video.clone() };
+        items.push(item("Share…", move |cx| crate::native::share_media(cx, m, pos)));
+    }
     media_items(&mut items, seed, video, format!("instagram_{name}"), None);
     crate::classic::shell::context_menu(cx, pos, items);
 }
@@ -400,6 +406,10 @@ pub fn post_menu(cx: &mut App, pos: Point<Pixels>, post: &mock::Post) {
     let link = post_link(cx, post);
     let mut items = Vec::new();
     if let Some(l) = link.clone() {
+        if cfg!(target_os = "macos") {
+            let l = l.clone();
+            items.push(item("Share…", move |cx| crate::native::share_link(cx, l, pos)));
+        }
         items.push(item("Copy link", move |cx| copy_text(cx, l, "Link copied to clipboard")));
     }
     media_items(&mut items, post.image_seed, post.video.clone(), file_name(cx, post), link);

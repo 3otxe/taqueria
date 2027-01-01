@@ -25,7 +25,7 @@ import UserNotifications
 // MARK: the window
 
 /// The app's own window, not the sign-in one or a panel.
-@MainActor private func mainWindow() -> NSWindow? {
+@MainActor func mainWindow() -> NSWindow? {
     NSApp?.windows.first { $0.title == "taqueria" && !($0 is NSPanel) }
 }
 
@@ -196,3 +196,6 @@ private nonisolated(unsafe) var pages: [pid_t] = []
     onMain { pages = Web.shared.processes }
     return pages.reduce(footprint(getpid())) { $0 + footprint($1) }
 }
+
+/// The app alone.
+@_cdecl("taq_footprint") func taq_footprint() -> UInt64 { footprint(getpid()) }

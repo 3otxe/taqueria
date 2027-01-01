@@ -72,7 +72,7 @@ struct Row {
 }
 
 fn actions() -> Vec<Row> {
-    let c = |title: String, icon, keys: &str, run| Row { title: title.into(), hint: keys.to_owned().into(), icon, run, recent: false };
+    let c = |title: String, icon, keys: &str, run| Row { title: title.into(), hint: ui::keys(keys), icon, run, recent: false };
     let dark = ui::ink::theme::spec().mode == Mode::Dark;
     let mut v = vec![
         c("Go to Home".into(), "house", "Ctrl 1", Run::Home),
@@ -134,6 +134,9 @@ pub struct Palette {
     scrolling: bool,
     list: ScrollHandle,
     closing: bool,
+    /// The keyboard moved the selection: scroll to it.
+    reveal: bool,
+    opening: usize,
     _sub: gpui_kit::Subscription,
 }
 
@@ -172,6 +175,11 @@ impl Palette {
             scrolling: false,
             list: ScrollHandle::new(),
             closing: false,
+            reveal: false,
+            opening: {
+                static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+                N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             _sub,
         }
     }
@@ -220,6 +228,10 @@ impl Palette {
         }
     }
 
+    pub fn is_closing(&self) -> bool {
+        self.closing
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closing && self.appear.is_settled()
     }
@@ -227,6 +239,7 @@ impl Palette {
     /// Move the selection; `reveal` scrolls it into view (keyboard), the pointer never scrolls.
     fn select(&mut self, ix: usize, reveal: bool, cx: &mut Context<Self>) {
         self.selected = ix;
+        self.reveal = reveal;
         self.glide.animate_to(ix as f32 * ROW_H);
         if reveal {
             let row = px(ROW_H).as_f32();
@@ -290,6 +303,85 @@ impl Palette {
         cx.stop_propagation();
     }
 
+    /// What the Mac's search window reports: `q` + the text, `m` + steps, `h` + the row under the
+    /// pointer, `e` / `E` + the row to open (Shift), `x` + the row to forget, `c` to close.
+    #[cfg(target_os = "macos")]
+    pub fn event(&mut self, e: &str, cx: &mut Context<Self>) {
+        let Some(kind) = e.chars().next() else { return };
+        let rest = &e[kind.len_utf8()..];
+        let ix = rest.parse::<usize>().ok();
+        match kind {
+            'q' => self.query(rest.trim().to_lowercase(), cx),
+            'm' => {
+                let n = self.hits.len().max(1) as i32;
+                let d = rest.parse::<i32>().unwrap_or(0);
+                let to = self.selected as i32 + d;
+                // Single steps wrap around, pages stop at the ends.
+                self.select(if d.abs() == 1 { to.rem_euclid(n) } else { to.clamp(0, n - 1) } as usize, true, cx)
+            }
+            'h' => self.select(ix.unwrap_or(0).min(self.hits.len().saturating_sub(1)), false, cx),
+            'e' | 'E' => self.choose(ix.unwrap_or(self.selected), kind == 'E', cx),
+            'x' => {
+                if let Some(Run::Person(id)) = ix.and_then(|i| self.hits.get(i)).map(|r| r.run.clone()) {
+                    self.forget(Some(id), cx);
+                }
+            }
+            'c' => self.close(cx),
+            _ => {}
+        }
+    }
+
+    /// macOS draws the window on glass; this places it and hands over the rows.
+    fn glass(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use crate::native::{Palette as Window, PaletteRow};
+        let i = ink();
+        let a = self.appear.value();
+        let person_selected = matches!(self.hits.get(self.selected).map(|r| &r.run), Some(Run::Person(_)));
+        let rows = self
+            .hits
+            .iter()
+            .map(|r| {
+                let who = match r.run {
+                    Run::Person(id) if r.icon.is_empty() => Some(crate::data::user(cx, id)),
+                    _ => None,
+                };
+                PaletteRow {
+                    title: r.title.to_string(),
+                    hint: r.hint.to_string(),
+                    icon: r.icon,
+                    face: who.map(|u| u.avatar_seed),
+                    initials: who.map_or("#".into(), |u| u.initials()),
+                    removable: r.recent,
+                }
+            })
+            .collect();
+        let window = Window {
+            opening: self.opening,
+            selected: self.selected,
+            reveal: std::mem::take(&mut self.reveal),
+            empty: if self.searching.is_some() { "Searching…" } else { "Nothing matches" },
+            placeholder: "Search people, hashtags, places and actions",
+            enter: if person_selected { "Enter opens the chat, Shift Enter the profile" } else { "Enter to open" },
+        };
+        deferred(
+            div()
+                .id("ink-palette-scrim")
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .pt(px(72.))
+                // Lighter than under a solid window: the glass wants something to show.
+                .bg(i.scrim.opacity(i.scrim.a * 0.25 * a))
+                .when(!self.closing, |d| d.occlude())
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
+                .when(!self.closing, |d| d.child(div().w(px(640.)).h(px(84. + list_h(self.hits.len()))).child(crate::native::palette(rows, window, cx)))),
+        )
+        .with_priority(3)
+        .into_any_element()
+    }
+
     fn leading(row: &Row, sel: bool, window: &Window, cx: &mut App) -> AnyElement {
         let i = ink();
         match row.run {
@@ -313,6 +405,9 @@ impl Render for Palette {
             moving |= self.scrolling;
         }
         motion::drive(window, moving);
+        if crate::native::glass_on() {
+            return self.glass(cx);
+        }
         let i = ink();
         let a = self.appear.value();
         let reduced = motion::reduced_motion();
@@ -420,5 +515,6 @@ impl Render for Palette {
                 ),
         )
         .with_priority(3)
+        .into_any_element()
     }
 }

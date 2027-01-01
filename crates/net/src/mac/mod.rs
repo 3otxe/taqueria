@@ -10,6 +10,7 @@ pub mod host;
 pub mod hotkey;
 pub mod media;
 pub mod memory;
+pub mod native;
 pub mod taskbar;
 pub mod toast;
 pub mod tray;
