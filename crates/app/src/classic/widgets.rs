@@ -521,6 +521,8 @@ impl RenderOnce for Carousel {
 pub enum SheetKind {
     /// "Likes" list for a post.
     Likers(mock::Post),
+    /// The people tagged in a post.
+    Tagged(Vec<u64>),
     /// The post "…" menu.
     Options(mock::Post),
     /// Send to people in DMs / copy link.
@@ -704,7 +706,7 @@ impl Sheet {
                     .ok();
                 }))
             }
-            SheetKind::Options(_) => None,
+            SheetKind::Options(_) | SheetKind::Tagged(_) => None,
             SheetKind::Share(_) | SheetKind::QuickSend => Some(cx.spawn(async move |this, cx| {
                 // First page at once, then the rest appended in the background. Instagram's pages overlap,
                 // so dedupe by chat and stop once a page brings nothing new.
@@ -760,7 +762,9 @@ impl Sheet {
         let load = Self::load_task(&kind, cx);
         let mut appear = Animated::fade(0.0, Spring::SNAPPY);
         appear.animate_to(1.0);
-        Self { kind, likers: None, error: None, share_threads: None, share_pick: Vec::new(), share_inputs: None, share_filter: String::new(), _share_sub: None, appear, closing: false, _load: load }
+        // Already known, and shown like a list of likes.
+        let likers = if let SheetKind::Tagged(people) = &kind { Some(people.clone()) } else { None };
+        Self { kind, likers, error: None, share_threads: None, share_pick: Vec::new(), share_inputs: None, share_filter: String::new(), _share_sub: None, appear, closing: false, _load: load }
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
@@ -1076,6 +1080,7 @@ impl Render for Sheet {
         }
         let (title, body) = match &self.kind {
             SheetKind::Likers(_) => (Some("Likes"), self.likers_body(window, cx)),
+            SheetKind::Tagged(_) => (Some("Tagged"), self.likers_body(window, cx)),
             SheetKind::Options(p) => (None, self.options_body(&p.clone(), cx)),
             SheetKind::Share(p) => (Some("Share"), self.share_body(Some(&p.clone()), window, cx)),
             SheetKind::QuickSend => (Some("Quick send"), self.share_body(None, window, cx)),

@@ -695,7 +695,8 @@ impl Render for ReelsView {
                                                         .child(icon("music", 14., white))
                                                         .child(div().flex_1().min_w_0().truncate().type_style(Type::Callout).text_color(white).child(ui::emoji_text(&q.song))),
                                                 )
-                                            }),
+                                            })
+                                            .when(ui::ink::theme::hosting(), |d| d.children(about_line(&q, cx))),
                                     )
                                     // Its room is always kept, so the caption doesn't rewrap when the number arrives.
                                     .when(ui::ink::theme::hosting(), |d| {
@@ -839,6 +840,51 @@ impl Render for ReelsView {
         .children(self.sheet.clone().map(|s| div().absolute().inset_0().child(s)))
         .into_any_element()
     }
+}
+
+/// Where a reel was taken, who's tagged in it, and whether AI made it: a line under the caption.
+fn about_line(p: &Post, cx: &mut Context<ReelsView>) -> Option<gpui_kit::AnyElement> {
+    if p.place.is_none() && p.tagged.is_empty() && !p.ai {
+        return None;
+    }
+    let white = gpui_kit::white();
+    let part = |name: &'static str, text: String| {
+        div().min_w_0().flex().items_center().gap(px(5.)).child(icon(name, 14., white).flex_shrink_0()).child(div().min_w_0().truncate().child(text))
+    };
+    let people = match p.tagged[..] {
+        [] => None,
+        [one] => Some(user(cx, one).username.clone().to_string()),
+        _ => Some(format!("{} people", p.tagged.len())),
+    };
+    let tagged = p.tagged.clone();
+    Some(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_x(px(14.))
+            .gap_y(px(4.))
+            .type_style(Type::Callout)
+            .text_color(white)
+            .when_some(p.place.clone(), |d, (id, title)| {
+                d.child(part("map-pin", title.clone()).id("reel-place").cursor_pointer().hover(|s| s.underline()).on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    crate::classic::shell::open_collection(cx, crate::classic::data::CollectionKey::Place { id: id.clone(), title: title.clone() });
+                }))
+            })
+            .when_some(people, |d, text| {
+                d.child(part("user", text).id("reel-tagged").cursor_pointer().hover(|s| s.underline()).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if let [one] = tagged[..] {
+                        return crate::classic::shell::open_profile(cx, one);
+                    }
+                    let people = tagged.clone();
+                    this.sheet = Some(cx.new(|cx| Sheet::new(SheetKind::Tagged(people), cx)));
+                    cx.notify();
+                })))
+            })
+            .when(p.ai, |d| d.child(div().px(px(6.)).rounded(px(4.)).border_1().border_color(white.opacity(0.6)).type_style(Type::Caption).child("Made with AI")))
+            .into_any_element(),
+    )
 }
 
 /// Explore: a grid of posts and reels picked for you; "Load more" continues it.

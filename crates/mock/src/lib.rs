@@ -130,6 +130,12 @@ pub struct Post {
     pub video: Option<String>,
     /// Reels: what plays in it, "title · artist". Often "Original audio".
     pub song: String,
+    /// Made or changed with AI, says its author or Instagram.
+    pub ai: bool,
+    /// Where it was taken: (Instagram's id, name).
+    pub place: Option<(String, String)>,
+    /// People tagged in it.
+    pub tagged: Vec<u64>,
 }
 
 #[derive(Clone, Debug)]

@@ -196,6 +196,9 @@ impl DataSource for DemoSource {
                 slides: if i == 2 { vec![1100, 1101, 1102] } else { Vec::new() },
                 video: None,
                 song: String::new(),
+                ai: i % 3 == 0,
+                place: (i % 2 == 0).then(|| ("1".into(), "Old Town Bridge".into())),
+                tagged: if i % 2 == 0 { vec![4, 9] } else { vec![7] },
             })
             .collect()
     }

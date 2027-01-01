@@ -147,7 +147,7 @@ impl InstagramDataSource {
 
     fn post(&self, p: &api::Post) -> Option<Post> {
         let img = p.image.as_ref()?;
-        let user = {
+        let (user, tagged) = {
             let mut reg = self.reg.lock().unwrap();
             reg.media.insert(hash(&p.id), p.pk.clone());
             if !p.code.is_empty() {
@@ -155,7 +155,7 @@ impl InstagramDataSource {
             }
             let user = reg.user_pk(&p.username, "", &p.avatar_url, &p.user_id);
             reg.users[user as usize].verified = p.is_verified;
-            user
+            (user, p.tagged.iter().map(|u| reg.user_ref(u)).collect())
         };
         Some(Post {
             id: hash(&p.id),
@@ -174,6 +174,9 @@ impl InstagramDataSource {
             slides: p.slides.iter().skip(1).map(image_seed).collect(),
             video: p.video_url.clone(),
             song: p.song.clone(),
+            ai: p.ai,
+            place: p.place.clone(),
+            tagged,
         })
     }
 

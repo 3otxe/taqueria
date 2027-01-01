@@ -175,6 +175,12 @@ pub struct Post {
     pub video_url: Option<String>,
     /// What plays in a reel: "title · artist", or "Original audio". Empty when Instagram doesn't say.
     pub song: String,
+    /// Its author or Instagram says AI made or changed it (`ai_label_info`).
+    pub ai: bool,
+    /// Where it was taken: (location id, name).
+    pub place: Option<(String, String)>,
+    /// People tagged in it.
+    pub tagged: Vec<UserRef>,
     /// Reels tab only: what Instagram's own loggers take back about a reel you watched.
     pub log: Option<ReelLog>,
 }
@@ -1652,6 +1658,9 @@ pub fn parse_post(m: &Value) -> Option<Post> {
         is_verified: m["user"]["is_verified"].as_bool().unwrap_or(false),
         video_url: video_url(m).or_else(|| m["carousel_media"].as_array().into_iter().flatten().find_map(video_url)),
         song: song(m),
+        ai: m["ai_label_info"].is_object(),
+        place: place(&m["location"]),
+        tagged: m["usertags"]["in"].as_array().into_iter().flatten().filter_map(|t| parse_user(&t["user"])).collect(),
         log: None,
     })
 }
@@ -1670,6 +1679,12 @@ fn song(m: &Value) -> String {
     let who = &own["ig_artist"]["username"];
     // The author's own sound: their name is right above it.
     with(s(&own["original_audio_title"]), if *who == m["user"]["username"] { &Value::Null } else { who })
+}
+
+fn place(l: &Value) -> Option<(String, String)> {
+    // A number here, a string elsewhere.
+    let id = l["pk"].as_str().map(str::to_owned).or_else(|| l["pk"].as_u64().map(|n| n.to_string()))?;
+    Some((id, l["name"].as_str().filter(|n| !n.is_empty())?.to_owned()))
 }
 
 fn parse_reel(m: &Value) -> Option<Post> {
@@ -2375,6 +2390,27 @@ mod tests {
     }
 
     #[test]
+    fn reels_name_their_song() {
+        let song = |c: Value| parse_post(&json!({"id":"1_2","user":{"username":"ravi"},"clips_metadata":c})).unwrap().song;
+        assert_eq!(song(json!({"music_info":{"music_asset_info":{"title":"Blue","display_artist":"Mina"}}})), "Blue · Mina");
+        let own = |who: &str| json!({"music_info":null,"original_sound_info":{"original_audio_title":"Original audio","ig_artist":{"username":who}}});
+        assert_eq!(song(own("ravi")), "Original audio");
+        assert_eq!(song(own("tom")), "Original audio · tom");
+        assert_eq!(song(Value::Null), "");
+    }
+
+    #[test]
+    fn posts_keep_place_people_and_ai() {
+        let p = parse_post(&json!({"id":"1_2","ai_label_info":{"gen_ai_detection_method":"SELF_DISCLOSURE_FLOW"},"location":{"pk":77,"name":"Old Town"},
+            "usertags":{"in":[{"position":[0.5,0.5],"user":{"pk":"9","username":"mina"}}]}})).unwrap();
+        assert!(p.ai);
+        assert_eq!(p.place, Some(("77".into(), "Old Town".into())));
+        assert_eq!(p.tagged.iter().map(|u| u.username.as_str()).collect::<Vec<_>>(), ["mina"]);
+        let p = parse_post(&json!({"id":"1_2","ai_label_info":null,"location":null,"usertags":null})).unwrap();
+        assert!(!p.ai && p.place.is_none() && p.tagged.is_empty());
+    }
+
+    #[test]
     fn views_unless_hidden() {
         assert_eq!(parse_views(&json!({"play_count":112366,"like_and_view_counts_disabled":false})), Some(112366));
         assert_eq!(parse_views(&json!({"play_count":2361,"like_and_view_counts_disabled":true})), None);
@@ -2416,16 +2452,6 @@ mod tests {
         assert_eq!(p.log, Some(ReelLog { pk: "11".into(), owner: "22".into(), info: "i".into(), track: "t".into(), source: "s".into(), width: 720 }));
         assert_eq!(parse_post(&m).unwrap().log, None);
         assert_eq!(seen_reels(&["11".into(), "12".into()]), r#"[{"id":"11"},{"id":"12"}]"#);
-    }
-
-    #[test]
-    fn reels_name_their_song() {
-        let song = |c: Value| parse_post(&json!({"id":"1_2","user":{"username":"ravi"},"clips_metadata":c})).unwrap().song;
-        assert_eq!(song(json!({"music_info":{"music_asset_info":{"title":"Blue","display_artist":"Mina"}}})), "Blue · Mina");
-        let own = |who: &str| json!({"music_info":null,"original_sound_info":{"original_audio_title":"Original audio","ig_artist":{"username":who}}});
-        assert_eq!(song(own("ravi")), "Original audio");
-        assert_eq!(song(own("tom")), "Original audio · tom");
-        assert_eq!(song(Value::Null), "");
     }
 
     #[test]
