@@ -19,6 +19,11 @@ use crate::classic::{
     widgets::{Sheet, SheetKind, like_state, photo, user_avatar},
 };
 
+/// A notch of the wheel (about 78 px, up is positive) is 5% of volume.
+fn wheel_volume(now: f32, dy: f32) -> f32 {
+    (now + dy / 78. * 0.05).clamp(0., 1.)
+}
+
 /// Comments beside the reel.
 struct CommentsPanel {
     post: Post,
@@ -276,6 +281,20 @@ impl ReelsView {
         let dir = if dy == 0. { 0 } else { self.wheel.turn(dy, Instant::now()) };
         if dir != 0 {
             self.step(dir, cx);
+        }
+    }
+
+    /// The wheel over the speaker or its bar sets the volume, not the reel.
+    fn volume_wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let dy = crate::classic::smooth_scroll::turned(e, window);
+        let muted = crate::classic::media::is_muted(cx, "");
+        let now = if muted { 0. } else { crate::classic::media::volume(cx) };
+        let new = wheel_volume(now, dy);
+        // Turning it down while muted leaves it muted.
+        if new != now {
+            crate::classic::media::set_volume(cx, new);
+            cx.notify();
         }
     }
 
@@ -754,6 +773,9 @@ impl Render for ReelsView {
             // Volume: the speaker mutes; the bar beneath sets the level (drag or click).
             .child(
                 div()
+                    .id("reel-volume-area")
+                    // Classic gets no new features.
+                    .when(ui::ink::theme::hosting(), |d| d.on_scroll(cx.listener(Self::volume_wheel)))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -958,6 +980,14 @@ mod tests {
         assert_eq!(steps((0..80).map(|i| (i * 12, -24. * 0.93f32.powi(i as i32)))), [(24, 1)]);
         // A finger brushing it isn't a flick.
         assert_eq!(steps([(0, -10.), (12, -15.), (24, -8.)]), []);
+    }
+
+    #[test]
+    fn the_wheel_turns_the_volume() {
+        use super::wheel_volume;
+        assert!((wheel_volume(0.5, 78.) - 0.55).abs() < 0.001);
+        assert!((wheel_volume(0.5, -156.) - 0.4).abs() < 0.001);
+        assert_eq!((wheel_volume(0.98, 78.), wheel_volume(0.02, -78.)), (1., 0.));
     }
 
     #[test]
