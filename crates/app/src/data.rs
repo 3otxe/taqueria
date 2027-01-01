@@ -152,7 +152,7 @@ pub trait DataSource: Send + Sync + 'static {
     }
     /// `reply_to`: the comment (`CommentData::key`) this answers, if any.
     fn add_comment(&self, _post: &Post, text: &str, _reply_to: Option<&str>) -> Result<CommentData, String> {
-        Ok(CommentData { key: String::new(), user: 0, text: text.to_owned(), at: mock::now(), likes: 0, replies: 0, gif: None })
+        Ok(CommentData { key: String::new(), user: 0, text: text.to_owned(), at: mock::now(), likes: 0, liked: false, replies: 0, gif: None, photo: false, pinned: false, edited: false })
     }
     /// `Ok(true)`: a follow request is pending (private account) rather than following.
     fn set_follow(&self, _user: u64, _on: bool) -> Result<bool, String> {
@@ -616,21 +616,42 @@ pub struct CommentData {
     pub user: u64,
     pub text: String,
     pub at: i64,
+    /// Without yours (`liked`).
     pub likes: u64,
+    /// You had already liked it when it loaded.
+    pub liked: bool,
     pub replies: u64,
     /// A GIF / sticker comment: its animation url and width / height.
     pub gif: Option<(String, f32)>,
+    /// It has a photo, which only Instagram's phone app gets to see.
+    pub photo: bool,
+    /// The post's author pinned it to the top.
+    pub pinned: bool,
+    pub edited: bool,
+}
+
+/// The rows whose hearts start filled: comments you liked before.
+pub fn liked_rows(list: &[CommentData]) -> std::collections::HashSet<usize> {
+    list.iter().enumerate().filter(|(_, c)| c.liked).map(|(i, _)| i).collect()
 }
 
 #[derive(Clone, Debug)]
 pub struct ProfileData {
     pub bio: String,
+    /// Links under the bio: (title, often empty, and address).
+    pub links: Vec<(String, String)>,
+    /// "Artist", "Restaurant"…; often empty.
+    pub category: String,
     pub posts: u64,
     pub followers: u64,
     pub following: u64,
     pub is_private: bool,
     pub verified: bool,
     pub you_follow: bool,
+    pub follows_you: bool,
+    /// Usernames of people you follow who follow them (a few), and how many there are.
+    pub mutuals: Vec<String>,
+    pub mutual_count: u64,
     /// Your follow request is pending (private account).
     pub requested: bool,
     pub grid: Vec<Post>,

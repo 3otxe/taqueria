@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use mock::{Aspect, Message, MessageBody, Post, Story, Thread, User};
+use mock::{Aspect, Did, Friend, Message, MessageBody, Post, Story, Thread, User};
 use net::api::{self, Client};
 
 use crate::{
@@ -147,7 +147,7 @@ impl InstagramDataSource {
 
     fn post(&self, p: &api::Post) -> Option<Post> {
         let img = p.image.as_ref()?;
-        let user = {
+        let (user, friends) = {
             let mut reg = self.reg.lock().unwrap();
             reg.media.insert(hash(&p.id), p.pk.clone());
             if !p.code.is_empty() {
@@ -155,7 +155,17 @@ impl InstagramDataSource {
             }
             let user = reg.user_pk(&p.username, "", &p.avatar_url, &p.user_id);
             reg.users[user as usize].verified = p.is_verified;
-            user
+            let friends = p.friends.iter().filter_map(|f| {
+                let did = match f.kind.as_str() {
+                    "LIKED_BY" => Did::Liked,
+                    "REPOSTED_BY" => Did::Reposted,
+                    k if k.contains("COMMENT") => Did::Commented,
+                    _ => return None,
+                };
+                Some(Friend { user: reg.user_ref(&f.user), did, text: f.text.clone() })
+            });
+            // You're 0: your own repost isn't news to you.
+            (user, friends.filter(|f| f.user != 0).collect())
         };
         Some(Post {
             id: hash(&p.id),
@@ -173,6 +183,7 @@ impl InstagramDataSource {
             posted_at: p.taken_at,
             slides: p.slides.iter().skip(1).map(image_seed).collect(),
             video: p.video_url.clone(),
+            friends,
         })
     }
 
@@ -560,12 +571,17 @@ impl DataSource for InstagramDataSource {
         };
         Some(ProfileData {
             bio: p.biography,
+            links: p.links,
+            category: p.category,
             posts: p.posts,
             followers: p.followers,
             following: p.following,
             is_private: p.is_private,
             verified: p.is_verified,
             you_follow: p.you_follow,
+            follows_you: p.follows_you,
+            mutuals: p.mutuals,
+            mutual_count: p.mutual_count,
             requested: p.requested,
             grid,
             grid_next,
@@ -581,7 +597,7 @@ impl DataSource for InstagramDataSource {
         });
         let mut reg = self.reg.lock().unwrap();
         rows.iter()
-            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, replies: c.replies, gif: c.gif.as_ref().map(|(u, w, h)| (u.clone(), *w as f32 / (*h).max(1) as f32)) })
+            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes.saturating_sub(c.liked as u64), liked: c.liked, replies: c.replies, gif: c.gif.as_ref().map(|(u, w, h)| (u.clone(), *w as f32 / (*h).max(1) as f32)), photo: c.photo, pinned: c.pinned, edited: c.edited })
             .collect()
     }
 
@@ -597,7 +613,8 @@ impl DataSource for InstagramDataSource {
         });
         let mut reg = self.reg.lock().unwrap();
         rows.iter()
-            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, replies: 0, gif: c.gif.as_ref().map(|(u, w, h)| (u.clone(), *w as f32 / (*h).max(1) as f32)) })
+            // Replies have no heart to fill: their count keeps yours.
+            .map(|c| CommentData { key: c.id.clone(), user: reg.user_pk(&c.username, "", &c.avatar_url, &c.user_id), text: c.text.clone(), at: c.created_at, likes: c.likes, liked: false, replies: 0, gif: c.gif.as_ref().map(|(u, w, h)| (u.clone(), *w as f32 / (*h).max(1) as f32)), photo: c.photo, pinned: c.pinned, edited: c.edited })
             .collect()
     }
 
@@ -847,7 +864,7 @@ impl DataSource for InstagramDataSource {
         let c = self.client.add_comment(&self.media_pk(post)?, text, reply_to.filter(|k| !k.is_empty()))?;
         let user = if c.username.is_empty() { 0 } else { self.reg.lock().unwrap().user_pk(&c.username, "", &c.avatar_url, &c.user_id) };
         let gif = c.gif.map(|(u, w, h)| (u, w as f32 / h.max(1) as f32));
-        Ok(CommentData { key: c.id, user, text: c.text, at: c.created_at, likes: 0, replies: 0, gif })
+        Ok(CommentData { key: c.id, user, text: c.text, at: c.created_at, likes: 0, liked: false, replies: 0, gif, photo: false, pinned: false, edited: false })
     }
 
     fn set_follow(&self, user: u64, on: bool) -> Result<bool, String> {
@@ -996,6 +1013,7 @@ impl DataSource for InstagramDataSource {
             segments: shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(),
             videos: shown.iter().map(|p| p.video_url.clone()).collect(),
             liked: shown.iter().map(|p| p.has_liked).collect(),
+            shares: shown.iter().map(|p| p.shares.clone()).collect(),
             close: false,
         })
     }
@@ -1254,7 +1272,7 @@ impl DataSource for InstagramDataSource {
                 // A user's reel id is their numeric id.
                 let user = reg.user_pk(&r.username, "", &r.avatar_url, &r.id);
                 // Without frames, show the avatar so the viewer still opens.
-                let (segments, videos, liked) = match frames.get(&r.id).filter(|f| !f.is_empty()) {
+                let (segments, videos, liked, shares) = match frames.get(&r.id).filter(|f| !f.is_empty()) {
                     Some(f) => {
                         let shown: Vec<&api::Post> = f.iter().filter(|p| p.image.is_some()).collect();
                         // Keyed by the shown index: the viewer's segment numbers skip frames without an image.
@@ -1265,11 +1283,12 @@ impl DataSource for InstagramDataSource {
                             shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(),
                             shown.iter().map(|p| p.video_url.clone()).collect(),
                             shown.iter().map(|p| p.has_liked).collect(),
+                            shown.iter().map(|p| p.shares.clone()).collect(),
                         )
                     }
-                    None => (vec![reg.users[user as usize].avatar_seed], Vec::new(), Vec::new()),
+                    None => (vec![reg.users[user as usize].avatar_seed], Vec::new(), Vec::new(), Vec::new()),
                 };
-                Story { user, seen: r.seen, segments, videos, liked, close: r.close }
+                Story { user, seen: r.seen, segments, videos, liked, shares, close: r.close }
             })
             .collect()
     }

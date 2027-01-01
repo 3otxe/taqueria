@@ -293,6 +293,7 @@ pub struct IconButton {
     id: ElementId,
     icon: SharedString,
     side: f32,
+    glyph: Option<(f32, f32)>,
     color: Option<Hsla>,
     fill: Option<Hsla>,
     selected: bool,
@@ -304,10 +305,16 @@ pub struct IconButton {
 
 impl IconButton {
     pub fn new(id: impl Into<ElementId>, icon: impl Into<SharedString>) -> Self {
-        Self { id: id.into(), icon: icon.into(), side: 20., color: None, fill: None, selected: false, on_click: None, tooltip: None, shortcut: None, label: None }
+        Self { id: id.into(), icon: icon.into(), side: 20., glyph: None, color: None, fill: None, selected: false, on_click: None, tooltip: None, shortcut: None, label: None }
     }
     pub fn side(mut self, s: f32) -> Self {
         self.side = s;
+        self
+    }
+    /// Draw the icon `side` big and moved right by `dx`, in the same button. For icons in a row:
+    /// some fill their box and some don't, so at one size they look uneven.
+    pub fn glyph(mut self, side: f32, dx: f32) -> Self {
+        self.glyph = Some((side, dx));
         self
     }
     pub fn color(mut self, c: Hsla) -> Self {
@@ -350,6 +357,7 @@ impl RenderOnce for IconButton {
         let t = theme(cx);
         let color = self.color.unwrap_or(if self.selected { t.text } else { t.text_secondary });
         let box_side = px(self.side + 16.);
+        let (side, dx) = self.glyph.unwrap_or((self.side, 0.));
         let el = div()
             .id(self.id.clone())
             .size(box_side)
@@ -364,7 +372,8 @@ impl RenderOnce for IconButton {
             .child(
                 svg()
                     .path(icon_path(&self.icon))
-                    .size(px(self.side))
+                    .size(px(side))
+                    .when(dx != 0., |s| s.relative().left(px(dx)))
                     .text_color(color)
                     .with_transformation(Transformation::scale(size(scale, scale))),
             );

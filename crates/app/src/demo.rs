@@ -4,7 +4,7 @@
 
 use std::sync::OnceLock;
 
-use mock::{Aspect, Message, MessageBody, Post, Story, Thread, User};
+use mock::{Aspect, Did, Friend, Message, MessageBody, Post, Story, Thread, User};
 
 use crate::data::{ActivityItem, CommentData, DataSource, HighlightData, ProfileData, Suggestion};
 
@@ -195,13 +195,20 @@ impl DataSource for DemoSource {
                 posted_at: ago(1_800 + 5_400 * i as i64),
                 slides: if i == 2 { vec![1100, 1101, 1102] } else { Vec::new() },
                 video: None,
+                friends: Vec::new(),
             })
             .collect()
     }
 
     /// Stills: nothing plays here (`media::toggle_video`).
     fn reels(&self, more: bool) -> Vec<Post> {
-        self.feed().into_iter().filter(|_| !more).map(|p| Post { id: 500 + p.id, aspect: Aspect::Portrait, video: Some(String::new()), ..p }).collect()
+        let friends = |id| match id {
+            0 => vec![Friend { user: 3, did: Did::Reposted, text: "this is so us".into() }],
+            1 => vec![Friend { user: 5, did: Did::Liked, text: String::new() }],
+            2 => [9, 4, 7, 12].map(|user| Friend { user, did: Did::Liked, text: String::new() }).into(),
+            _ => Vec::new(),
+        };
+        self.feed().into_iter().filter(|_| !more).map(|p| Post { id: 500 + p.id, aspect: Aspect::Portrait, video: Some(String::new()), friends: friends(p.id), ..p }).collect()
     }
 
     fn share_to(&self, post: &Post, chat: &str) -> Result<(), String> {
@@ -209,8 +216,13 @@ impl DataSource for DemoSource {
         Ok(())
     }
 
+    /// What a story's "View reel" opens.
+    fn media_post(&self, media_id: &str) -> Option<Post> {
+        self.reels(false).into_iter().find(|p| p.id.to_string() == media_id)
+    }
+
     fn stories(&self) -> Vec<Story> {
-        (0..10u64).map(|i| Story { user: 1 + i * 2 % 23, seen: i > 6, segments: vec![1200 + i * 3, 1201 + i * 3], videos: Vec::new(), liked: Vec::new(), close: i == 1 }).collect()
+        (0..10u64).map(|i| Story { user: 1 + i * 2 % 23, seen: i > 6, segments: vec![1200 + i * 3, 1201 + i * 3], videos: Vec::new(), liked: Vec::new(), shares: vec![(i == 0).then(|| ("500".into(), true))], close: i == 1 }).collect()
     }
 
     fn profile(&self, user: u64) -> Option<ProfileData> {
@@ -218,12 +230,17 @@ impl DataSource for DemoSource {
         let grid: Vec<Post> = self.feed().into_iter().filter(|p| own || p.user == user).map(|p| Post { user, ..p }).collect();
         Some(ProfileData {
             bio: if own { "rust · native desktop apps · building taqueria".into() } else { CAPTIONS[user as usize % CAPTIONS.len()].into() },
+            links: if user % 2 == 1 { vec![("My shop".into(), "https://shop.example.com/prints".into()), (String::new(), "https://blog.example.com/".into())] } else { Vec::new() },
+            category: if user % 2 == 1 { "Photographer" } else { "" }.into(),
             posts: grid.len() as u64,
             followers: if own { 1_284 } else { 300 + user * 211 },
             following: if own { 318 } else { 120 + user * 17 },
             is_private: false,
             verified: user == 13,
             you_follow: user % 3 != 0,
+            follows_you: !own && user % 2 == 1,
+            mutuals: if own { Vec::new() } else { [user % 23 + 1, (user + 4) % 23 + 1].iter().filter(|&&u| u != user).filter_map(|&u| self.users().get(u as usize).map(|u| u.username.to_string())).collect() },
+            mutual_count: if own { 0 } else { 2 + user % 4 },
             requested: false,
             grid,
             grid_next: None,
@@ -236,9 +253,15 @@ impl DataSource for DemoSource {
         vec![(s, None), (s + 7, None), (s + 14, None)]
     }
 
+    fn replies(&self, post: &Post, comment: &CommentData) -> Vec<CommentData> {
+        (0..comment.replies)
+            .map(|i| CommentData { key: format!("{}.r{i}", comment.key), user: 1 + (post.id + 3 + i * 4) % 23, text: COMMENTS[((post.id + i + 2) % 6) as usize].into(), at: comment.at + 200 * (i as i64 + 1), likes: i * 2, liked: false, replies: 0, gif: None, photo: false, pinned: false, edited: i == 1 })
+            .collect()
+    }
+
     fn comments(&self, post: &Post) -> Vec<CommentData> {
         (0..4u64)
-            .map(|i| CommentData { key: format!("{}.{i}", post.id), user: 1 + (post.id + i * 5) % 23, text: COMMENTS[((post.id + i) % 6) as usize].into(), at: post.posted_at + 300 * (i as i64 + 1), likes: i * 3, replies: 0, gif: None })
+            .map(|i| CommentData { key: format!("{}.{i}", post.id), user: 1 + (post.id + i * 5) % 23, text: COMMENTS[((post.id + i) % 6) as usize].into(), at: post.posted_at + 300 * (i as i64 + 1), likes: [1380, 3, 24_200, 0][i as usize], liked: i == 1, replies: [5, 0, 1, 0][i as usize], gif: None, photo: i == 2, pinned: i == 0, edited: i == 1 })
             .collect()
     }
 

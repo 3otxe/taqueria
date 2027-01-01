@@ -371,7 +371,7 @@ pub fn open_activity(user: u64, post: Option<String>, story: Option<(String, Str
                 Some((owner, frames)) => {
                     crate::classic::data::refresh_users(cx);
                     let segment = frames.iter().position(|f| f.id == frame).unwrap_or(0);
-                    let story = mock::Story { user: owner, seen: true, segments: frames.iter().map(|f| f.image).collect(), videos: frames.iter().map(|f| f.video.clone()).collect(), liked: Vec::new(), close: false };
+                    let story = mock::Story { user: owner, seen: true, segments: frames.iter().map(|f| f.image).collect(), videos: frames.iter().map(|f| f.video.clone()).collect(), liked: Vec::new(), shares: Vec::new(), close: false };
                     // No avatar to fly out of: grow from the middle of the window.
                     let origin = gpui_kit::Bounds::new(gpui_kit::point(gpui_kit::px(600.), gpui_kit::px(400.)), gpui_kit::size(gpui_kit::px(80.), gpui_kit::px(80.)));
                     crate::classic::shell::open_story(cx, crate::classic::feed::OpenStory { segment, stories: std::sync::Arc::new(vec![story]), index: 0, origin, origins: vec![] });
