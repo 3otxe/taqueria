@@ -16,7 +16,7 @@ use ui::{IconButton, Type, TypeExt, icon, px, radius, theme};
 
 use crate::classic::{
     data::{CommentData, Data, user},
-    widgets::{Sheet, SheetKind, like_state, photo, user_avatar},
+    widgets::{Sheet, SheetKind, like_state, photo, profile_link, user_avatar},
 };
 
 /// Comments beside the reel.
@@ -25,6 +25,8 @@ struct CommentsPanel {
     list: Option<Vec<CommentData>>,
     error: Option<String>,
     hearts: HashSet<usize>,
+    /// Opened replies per row; `None` while they load.
+    replies: HashMap<usize, Option<Vec<CommentData>>>,
     input: Entity<InputState>,
     _sub: gpui_kit::Subscription,
     _load: Task<()>,
@@ -302,7 +304,7 @@ impl ReelsView {
             }
         });
         let load = Self::comments_task(post.clone(), cx);
-        self.comments = Some(CommentsPanel { post, list: None, error: None, hearts: HashSet::new(), input, _sub: sub, _load: load });
+        self.comments = Some(CommentsPanel { post, list: None, error: None, hearts: HashSet::new(), replies: HashMap::new(), input, _sub: sub, _load: load });
         cx.notify();
     }
 
@@ -367,6 +369,106 @@ impl ReelsView {
         cx.notify();
     }
 
+    /// Open or close a comment's replies.
+    fn toggle_replies(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(c) = self.comments.as_mut() else { return };
+        cx.notify();
+        if c.replies.remove(&i).is_some() {
+            return;
+        }
+        let Some(comment) = c.list.as_ref().and_then(|l| l.get(i)).cloned() else { return };
+        c.replies.insert(i, None);
+        let (data, post) = (cx.global::<Data>().0.clone(), c.post.clone());
+        let on = post.id;
+        cx.spawn(async move |this, cx| {
+            let rows = cx.background_spawn(async move { data.replies(&post, &comment) }).await;
+            this.update(cx, |v, cx| {
+                crate::classic::data::refresh_users(cx);
+                // You may have scrolled to another reel, or closed them again.
+                let Some(c) = v.comments.as_mut().filter(|c| c.post.id == on) else { return };
+                if rows.is_empty() {
+                    c.replies.remove(&i);
+                    crate::classic::shell::toast(cx, "Couldn't load replies", "Try again in a moment.", 3);
+                } else if let Some(slot) = c.replies.get_mut(&i) {
+                    *slot = Some(rows);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Under a comment: "View 5 replies", and the replies once opened.
+    fn replies_of(&self, i: usize, count: u64, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let open = self.comments.as_ref()?.replies.get(&i);
+        let t = theme(cx).clone();
+        let label = match open {
+            Some(Some(_)) => "Hide replies".to_owned(),
+            Some(None) => "Loading…".to_owned(),
+            None if count == 1 => "View 1 reply".to_owned(),
+            None => format!("View {count} replies"),
+        };
+        let rows: Vec<_> = open
+            .and_then(Option::as_ref)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(j, r)| {
+                let id = (i * 1000 + j) as u64;
+                let u = user(cx, r.user).clone();
+                let meta = |s: String| div().type_style(Type::Caption).text_color(t.text_secondary).child(s);
+                div()
+                    .pt_3()
+                    .flex()
+                    .gap_2()
+                    .child(profile_link(ElementId::NamedInteger("reel-r-face".into(), id), r.user, user_avatar(&u, 24., window, cx)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(profile_link(ElementId::NamedInteger("reel-r-name".into(), id), r.user, div().type_style(Type::BodyStrong).text_color(t.text).hover(|s| s.underline()).child(u.username.clone())))
+                                    .child(meta(mock::relative_time(r.at))),
+                            )
+                            .when(!r.text.is_empty(), |d| d.child(div().type_style(Type::Body).text_color(t.text).child(crate::classic::widgets::selectable(ElementId::NamedInteger("reel-r-text".into(), id), r.text.clone(), 0, t.text, Type::Body, cx))))
+                            .children(crate::classic::widgets::comment_gif(r, cx))
+                            .children(crate::classic::widgets::comment_photo(r, cx))
+                            .when(r.likes > 0, |d| d.child(meta(format!("{} {}", mock::compact_count(r.likes as u32), if r.likes == 1 { "like" } else { "likes" })))),
+                    )
+            })
+            .collect();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div().flex().child(
+                        div()
+                            .id(ElementId::NamedInteger("reel-c-replies".into(), i as u64))
+                            .mt_1()
+                            .py(px(2.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.8))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_replies(i, cx)))
+                            .child(div().w(px(20.)).h(px(1.)).bg(t.text_tertiary))
+                            .child(div().type_style(Type::CalloutStrong).text_color(t.text_secondary).child(label)),
+                    ),
+                )
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     fn comments_panel(&self, h: f32, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
         let c = self.comments.as_ref()?;
         let t = theme(cx).clone();
@@ -398,13 +500,23 @@ impl ReelsView {
                     let hearted = c.hearts.contains(&i);
                     let likes = cm.likes + hearted as u64;
                     let meta = |s: String| div().type_style(Type::Caption).text_color(t.text_secondary).child(s);
+                    // Classic gets no new features.
+                    let ink = ui::ink::theme::hosting();
+                    let face = user_avatar(&u, 32., window, cx);
+                    let name = div().type_style(Type::BodyStrong).text_color(t.text).child(u.username.clone());
+                    let (face, name) = if ink {
+                        let id = |what: &'static str| ElementId::NamedInteger(what.into(), i as u64);
+                        (profile_link(id("reel-c-face"), cm.user, face).into_any_element(), profile_link(id("reel-c-name"), cm.user, name.hover(|s| s.underline())).into_any_element())
+                    } else {
+                        (face.into_any_element(), name.into_any_element())
+                    };
                     div()
                         .px_4()
                         .py_2()
                         .flex()
                         .flex_row()
                         .gap_3()
-                        .child(user_avatar(&u, 32., window, cx))
+                        .child(face)
                         .child(
                             div()
                                 .flex_1()
@@ -412,19 +524,22 @@ impl ReelsView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
-                                .child(div().flex().flex_row().gap_2().child(div().type_style(Type::BodyStrong).text_color(t.text).child(u.username.clone())).child(meta(mock::relative_time(cm.at))))
+                                .child(div().flex().flex_row().gap_2().child(name).child(meta(mock::relative_time(cm.at))))
                                 // A GIF or photo often comes without words.
                                 .when(!cm.text.is_empty(), |d| d.child(div().type_style(Type::Body).text_color(t.text).child(crate::classic::widgets::selectable(ElementId::NamedInteger("reel-c-text".into(), i as u64), cm.text.clone(), 0, t.text, Type::Body, cx))))
                                 .children(crate::classic::widgets::comment_gif(cm, cx))
                                 .children(crate::classic::widgets::comment_photo(cm, cx))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap_3()
-                                        .when(likes > 0, |d| d.child(meta(format!("{likes} {}", if likes == 1 { "like" } else { "likes" }))))
-                                        .when(cm.replies > 0, |d| d.child(meta(format!("{} replies", cm.replies)))),
-                                ),
+                                .when(!ink, |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_3()
+                                            .when(likes > 0, |d| d.child(meta(format!("{likes} {}", if likes == 1 { "like" } else { "likes" }))))
+                                            .when(cm.replies > 0, |d| d.child(meta(format!("{} replies", cm.replies)))),
+                                    )
+                                })
+                                .when(ink && cm.replies > 0 && !cm.key.is_empty(), |d| d.children(self.replies_of(i, cm.replies, window, cx))),
                         )
                         .child(
                             div()
@@ -432,7 +547,10 @@ impl ReelsView {
                                 .pt_1()
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| this.heart_comment(i, cx)))
-                                .child(icon(if hearted { "heart-fill" } else { "heart" }, 14., if hearted { t.heart } else { t.text_secondary })),
+                                // The count sits under its heart, and the whole column is the button.
+                                .when(ink, |d| d.flex_shrink_0().w(px(40.)).mr(px(-8.)).flex().flex_col().items_center().gap(px(2.)))
+                                .child(icon(if hearted { "heart-fill" } else { "heart" }, if ink { 16. } else { 14. }, if hearted { t.heart } else { t.text_secondary }))
+                                .when(ink && likes > 0, |d| d.child(meta(mock::compact_count(likes as u32)))),
                         )
                         .into_any_element()
                 })
