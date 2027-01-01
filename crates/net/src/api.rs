@@ -361,6 +361,11 @@ pub struct Profile {
     pub is_verified: bool,
     /// You follow them.
     pub you_follow: bool,
+    /// They follow you (`friendship_status.followed_by`).
+    pub follows_you: bool,
+    /// People you follow who follow them: the names Instagram picked, and how many there are.
+    pub mutuals: Vec<String>,
+    pub mutual_count: u64,
 }
 
 /// A story highlight on a profile.
@@ -1756,6 +1761,10 @@ pub fn parse_profile(v: &Value) -> Option<Profile> {
         is_verified: u["is_verified"].as_bool().unwrap_or(false),
         you_follow: u["friendship_status"]["following"].as_bool().unwrap_or(false),
         requested: u["friendship_status"]["outgoing_request"].as_bool().unwrap_or(false),
+        follows_you: u["friendship_status"]["followed_by"].as_bool().unwrap_or(false),
+        // The link without a name is the "and 3 others" at the end.
+        mutuals: u["profile_context_links_with_user_ids"].as_array().into_iter().flatten().filter_map(|l| l["username"].as_str()).filter(|n| !n.is_empty()).map(str::to_owned).collect(),
+        mutual_count: n(&u["mutual_followers_count"]),
     })
 }
 
@@ -2397,6 +2406,17 @@ mod tests {
         assert_eq!(p.log, Some(ReelLog { pk: "11".into(), owner: "22".into(), info: "i".into(), track: "t".into(), source: "s".into(), width: 720 }));
         assert_eq!(parse_post(&m).unwrap().log, None);
         assert_eq!(seen_reels(&["11".into(), "12".into()]), r#"[{"id":"11"},{"id":"12"}]"#);
+    }
+
+    #[test]
+    fn profiles_say_who_you_share() {
+        let v = json!({"data":{"user":{"pk":"1","username":"ravi","friendship_status":{"following":false,"followed_by":true},"mutual_followers_count":4,
+            "profile_context_links_with_user_ids":[{"username":"mina","id":null},{"username":"tom","id":null},{"username":null,"id":null}]}}});
+        let p = parse_profile(&v).unwrap();
+        assert!(p.follows_you && !p.you_follow);
+        assert_eq!((p.mutuals, p.mutual_count), (vec!["mina".to_owned(), "tom".to_owned()], 4));
+        let p = parse_profile(&json!({"data":{"user":{"pk":"1","username":"ravi","mutual_followers_count":null}}})).unwrap();
+        assert!(!p.follows_you && p.mutuals.is_empty() && p.mutual_count == 0);
     }
 
     #[test]

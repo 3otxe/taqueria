@@ -631,6 +631,10 @@ pub struct ProfileData {
     pub is_private: bool,
     pub verified: bool,
     pub you_follow: bool,
+    pub follows_you: bool,
+    /// Usernames of people you follow who follow them (a few), and how many there are.
+    pub mutuals: Vec<String>,
+    pub mutual_count: u64,
     /// Your follow request is pending (private account).
     pub requested: bool,
     pub grid: Vec<Post>,

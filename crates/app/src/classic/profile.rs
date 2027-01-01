@@ -694,7 +694,7 @@ impl RenderOnce for Profile {
                 .flex_row()
                 .gap_2()
                 .child(
-                    big_button("profile-follow", if following { "Following" } else if requested { "Requested" } else { "Follow" }, !following && !requested)
+                    big_button("profile-follow", if following { "Following" } else if requested { "Requested" } else if ink && p.follows_you { "Follow back" } else { "Follow" }, !following && !requested)
                         .on_click(move |_, _, cx| crate::classic::data::set_following_hint(cx, me, !following && !requested, private)),
                 )
                 .child(big_button("profile-message", "Message", false).on_click(move |_, _, cx| message(me, cx)))
@@ -742,6 +742,10 @@ impl RenderOnce for Profile {
                                     .gap_2()
                                     .child(div().type_style(Type::Title2).font_weight(FontWeight::BOLD).text_color(t.text).child(u.username.clone()))
                                     .when(p.verified, |d| d.child(icon("circle-check", 18., t.accent)))
+                                    // Classic gets no new features.
+                                    .when(ink && !own && p.follows_you, |d| {
+                                        d.child(div().flex_shrink_0().px(px(8.)).py(px(2.)).rounded(radius::FULL).bg(t.surface3).type_style(Type::Caption).text_color(t.text_secondary).child("Follows you"))
+                                    })
                                     .child(IconButton::new("profile-settings", if own { "settings" } else { "ellipsis" }).side(24.).color(t.text).tooltip(if own { "Settings" } else { "More options" }).on_click(move |e, _, cx| {
                                         if own { crate::classic::shell::jump(cx, 5) } else { crate::classic::ctxmenu::profile_menu(cx, e.position(), who) }
                                     })),
@@ -771,7 +775,8 @@ impl RenderOnce for Profile {
                                                 .child("more")
                                                 .on_click(move |_, _, cx| update_state(me, cx, |s| s.bio_open = true)),
                                         )
-                                    }),
+                                    })
+                                    .when(ink && !own, |d| d.children(followed_by(&p.mutuals, p.mutual_count, cx))),
                             ),
                     ),
             )
@@ -955,6 +960,40 @@ impl RenderOnce for Profile {
             .child(people_list(window, cx))
             .into_any_element()
     }
+}
+
+/// "Followed by mina, tom and 2 others": people you follow who follow them. A name opens their profile.
+fn followed_by(names: &[String], count: u64, cx: &App) -> Option<gpui_kit::AnyElement> {
+    if names.is_empty() {
+        return None;
+    }
+    let t = theme(cx);
+    let others = count.saturating_sub(names.len() as u64);
+    let mut row = div().mt_2().flex().flex_row().flex_wrap().type_style(Type::Callout).text_color(t.text_secondary).child("Followed by\u{a0}");
+    for (i, name) in names.iter().enumerate() {
+        let last = i + 1 == names.len();
+        let after = match (last, others) {
+            (true, 0) => "".to_owned(),
+            (true, 1) => "\u{a0}and 1 other".to_owned(),
+            (true, n) => format!("\u{a0}and {n} others"),
+            (false, 0) if i + 2 == names.len() => "\u{a0}and\u{a0}".to_owned(),
+            (false, _) => ",\u{a0}".to_owned(),
+        };
+        let who = name.clone();
+        row = row
+            .child(
+                div()
+                    .id(ElementId::NamedInteger("profile-mutual".into(), i as u64))
+                    .cursor_pointer()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .hover(|s| s.underline())
+                    .on_click(move |_, _, cx| crate::classic::shell::open_username(cx, &who))
+                    .child(name.clone()),
+            )
+            .child(after);
+    }
+    Some(row.into_any_element())
 }
 
 const LIST_W: f32 = 400.;
