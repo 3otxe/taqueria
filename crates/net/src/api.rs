@@ -173,8 +173,22 @@ pub struct Post {
     pub is_verified: bool,
     /// Playable MP4 for videos and reels (`video_versions[0]`; a carousel's first video slide).
     pub video_url: Option<String>,
+    /// Stories: the post or reel this frame shares, as its media id, and whether it's a reel.
+    pub shares: Option<(String, bool)>,
     /// Reels tab only: what Instagram's own loggers take back about a reel you watched.
     pub log: Option<ReelLog>,
+    /// The friends Instagram shows on a reel.
+    pub friends: Vec<Friend>,
+}
+
+/// A friend who liked, reposted or commented on a reel (`floating_context_items`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Friend {
+    pub user: UserRef,
+    /// `REPOSTED_BY`, `LIKED_BY`…
+    pub kind: String,
+    /// The note on their repost, or their comment.
+    pub text: String,
 }
 
 /// Instagram sends these with each reel so its website can say what became of it.
@@ -351,6 +365,10 @@ pub struct Profile {
     pub username: String,
     pub full_name: String,
     pub biography: String,
+    /// The links under the bio: (title, often empty, and address).
+    pub links: Vec<(String, String)>,
+    /// What a creator or business says it is ("Artist"); empty when they don't show it.
+    pub category: String,
     pub avatar_url: String,
     pub posts: u64,
     pub followers: u64,
@@ -361,6 +379,11 @@ pub struct Profile {
     pub is_verified: bool,
     /// You follow them.
     pub you_follow: bool,
+    /// They follow you (`friendship_status.followed_by`).
+    pub follows_you: bool,
+    /// People you follow who follow them: the names Instagram picked, and how many there are.
+    pub mutuals: Vec<String>,
+    pub mutual_count: u64,
 }
 
 /// A story highlight on a profile.
@@ -382,9 +405,16 @@ pub struct Comment {
     pub text: String,
     pub created_at: i64,
     pub likes: u64,
+    /// You liked it (`has_liked_comment`); `likes` counts you too.
+    pub liked: bool,
     pub replies: u64,
     /// A GIF or sticker comment: (animation url on Instagram's CDN, width, height).
     pub gif: Option<(String, u32, u32)>,
+    /// There's a photo in it (`media_comment_info`). Which one, Instagram only tells its phone app.
+    pub photo: bool,
+    /// The post's author pinned it to the top.
+    pub pinned: bool,
+    pub edited: bool,
 }
 
 /// One notification row.
@@ -1649,8 +1679,20 @@ pub fn parse_post(m: &Value) -> Option<Post> {
         slides,
         is_verified: m["user"]["is_verified"].as_bool().unwrap_or(false),
         video_url: video_url(m).or_else(|| m["carousel_media"].as_array().into_iter().flatten().find_map(video_url)),
+        // Its `id` is the sticker's, not the post's: that one is in the link code.
+        shares: m["story_feed_media"].get(0).and_then(|x| Some((pk_of_code(x["media_code"].as_str()?)?, x["product_type"] == "clips"))),
         log: None,
+        friends: m["floating_context_items"].as_array().into_iter().flatten().filter_map(parse_friend).collect(),
     })
+}
+
+/// A post's id from the code in its link (`/reel/<code>/`): the id in base 64. Private posts have a
+/// longer code, whose first 11 letters are the id.
+fn pk_of_code(code: &str) -> Option<String> {
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let code = if code.len() > 28 { code.get(..11)? } else { code };
+    let n = code.bytes().try_fold(0u64, |n, b| n.checked_mul(64)?.checked_add(LETTERS.iter().position(|l| *l == b)? as u64))?;
+    (n > 0).then(|| n.to_string())
 }
 
 fn parse_reel(m: &Value) -> Option<Post> {
@@ -1663,6 +1705,12 @@ fn parse_reel(m: &Value) -> Option<Post> {
         width: m["original_width"].as_u64().unwrap_or(0),
     };
     Some(Post { log: Some(log), ..parse_post(m)? })
+}
+
+fn parse_friend(i: &Value) -> Option<Friend> {
+    let note = &i["media_note"];
+    let text = [&note["text"], &i["comment"]["text"]].into_iter().map(|t| s(t).trim().to_owned()).find(|t| !t.is_empty()).unwrap_or_default();
+    Some(Friend { user: parse_user(&note["user"]).or_else(|| parse_user(&i["user"]))?, kind: s(&i["floating_context_item_type"]), text })
 }
 
 /// `seen_reels` as Instagram's website writes it: a JSON list inside a string.
@@ -1701,11 +1749,10 @@ pub fn parse_comments(v: &Value) -> Vec<Comment> {
             _ => None,
         }
     }
-    find(&v["data"])
-        .into_iter()
-        .flatten()
-        .map(|e| comment_node(&e["node"]))
-        .collect()
+    let mut all: Vec<Comment> = find(&v["data"]).into_iter().flatten().map(|e| comment_node(&e["node"])).collect();
+    // Pinned ones first, the rest as they came.
+    all.sort_by_key(|c| !c.pinned);
+    all
 }
 
 /// One comment object; the GraphQL nodes and the REST `child_comments` items share these fields.
@@ -1718,8 +1765,12 @@ fn comment_node(n: &Value) -> Comment {
         text: s(&n["text"]),
         created_at: n["created_at"].as_i64().unwrap_or(0),
         likes: n["comment_like_count"].as_u64().unwrap_or(0),
+        liked: n["has_liked_comment"].as_bool().unwrap_or(false),
         replies: n["child_comment_count"].as_u64().unwrap_or(0),
         gif: comment_gif(n),
+        photo: n["media_comment_info"].is_object(),
+        pinned: n["is_pinned"].as_bool().unwrap_or(false),
+        edited: n["is_edited"].as_bool().unwrap_or(false),
     }
 }
 
@@ -1748,6 +1799,9 @@ pub fn parse_profile(v: &Value) -> Option<Profile> {
         username: s(&u["username"]),
         full_name: s(&u["full_name"]),
         biography: s(&u["biography"]),
+        // `lynx_url` is the same address through Instagram's click counter.
+        links: u["bio_links"].as_array().into_iter().flatten().map(|l| (s(&l["title"]), s(&l["url"]))).filter(|(_, url)| url.starts_with("https://") || url.starts_with("http://")).collect(),
+        category: if u["should_show_category"].as_bool() == Some(true) { s(&u["category"]) } else { String::new() },
         avatar_url: u["hd_profile_pic_url_info"]["url"].as_str().map(str::to_owned).unwrap_or_else(|| s(&u["profile_pic_url"])),
         posts: n(&u["media_count"]),
         followers: n(&u["follower_count"]),
@@ -1756,6 +1810,10 @@ pub fn parse_profile(v: &Value) -> Option<Profile> {
         is_verified: u["is_verified"].as_bool().unwrap_or(false),
         you_follow: u["friendship_status"]["following"].as_bool().unwrap_or(false),
         requested: u["friendship_status"]["outgoing_request"].as_bool().unwrap_or(false),
+        follows_you: u["friendship_status"]["followed_by"].as_bool().unwrap_or(false),
+        // The link without a name is the "and 3 others" at the end.
+        mutuals: u["profile_context_links_with_user_ids"].as_array().into_iter().flatten().filter_map(|l| l["username"].as_str()).filter(|n| !n.is_empty()).map(str::to_owned).collect(),
+        mutual_count: n(&u["mutual_followers_count"]),
     })
 }
 
@@ -1872,8 +1930,12 @@ pub fn parse_created_comment(v: &Value) -> Option<Comment> {
         text: s(&c["text"]),
         created_at: c["created_at"].as_i64().unwrap_or(0),
         likes: 0,
+        liked: false,
         replies: 0,
         gif: comment_gif(c),
+        photo: false,
+        pinned: false,
+        edited: false,
     })
 }
 
@@ -2390,6 +2452,19 @@ mod tests {
     }
 
     #[test]
+    fn reels_say_which_friends() {
+        let who = |pk: &str, name: &str| json!({"id": pk, "username": name, "full_name": "", "profile_pic_url": "p"});
+        let m = json!({"pk":"11","id":"11_22","user":{"pk":"22","username":"ravi"},"floating_context_items":[
+            {"floating_context_item_type":"REPOSTED_BY","media_note":{"id":"1","text":" so good ","user":who("5", "mina")},"user":who("5", "mina"),"comment":null},
+            {"floating_context_item_type":"LIKED_BY","media_note":null,"user":who("6", "tom")},
+            {"floating_context_item_type":"LIKED_BY","media_note":null,"user":null}]});
+        let f = parse_reel(&m).unwrap().friends;
+        let f: Vec<_> = f.iter().map(|f| (f.user.pk.as_str(), f.user.username.as_str(), f.kind.as_str(), f.text.as_str())).collect();
+        assert_eq!(f, [("5", "mina", "REPOSTED_BY", "so good"), ("6", "tom", "LIKED_BY", "")]);
+        assert!(parse_reel(&json!({"pk":"1","id":"1_2","floating_context_items":null})).unwrap().friends.is_empty());
+    }
+
+    #[test]
     fn reels_keep_what_the_loggers_take() {
         let m = json!({"pk":"11","id":"11_22","code":"AbC","original_width":720,"logging_info_token":"i","organic_tracking_token":"t","inventory_source":"s",
             "user":{"pk":"22","username":"ravi"},"image_versions2":{"candidates":[{"url":"p","width":9,"height":16}]},"video_versions":[{"url":"v"}]});
@@ -2397,6 +2472,20 @@ mod tests {
         assert_eq!(p.log, Some(ReelLog { pk: "11".into(), owner: "22".into(), info: "i".into(), track: "t".into(), source: "s".into(), width: 720 }));
         assert_eq!(parse_post(&m).unwrap().log, None);
         assert_eq!(seen_reels(&["11".into(), "12".into()]), r#"[{"id":"11"},{"id":"12"}]"#);
+    }
+
+    #[test]
+    fn comments_say_when_there_is_a_photo() {
+        let photo = |info: Value| comment_node(&json!({"pk":"1","text":"","media_comment_info":info})).photo;
+        assert!(photo(json!({"__typename":"XDTMediaCommentInfo"})));
+        assert!(!photo(Value::Null));
+    }
+
+    #[test]
+    fn pinned_comments_come_first() {
+        let node = |pk: &str, pinned: Value, edited: bool| json!({"node":{"pk":pk,"text":"x","is_pinned":pinned,"is_edited":edited}});
+        let c = parse_comments(&json!({"data":{"x":{"edges":[node("1", Value::Null, true), node("2", Value::Null, false), node("3", true.into(), false)]}}}));
+        assert_eq!(c.iter().map(|c| (c.id.as_str(), c.pinned, c.edited)).collect::<Vec<_>>(), [("3", true, false), ("1", false, true), ("2", false, false)]);
     }
 
     #[test]
@@ -2411,10 +2500,11 @@ mod tests {
     #[test]
     fn comments_parse_from_any_root() {
         let v = json!({"data":{"xdt_api__v1__media__media_id__comments__connection":{"edges":[
-            {"node":{"pk":"c1","text":"Link","created_at":1700,"comment_like_count":2,"child_comment_count":1,"user":{"pk":"9","username":"ravi","profile_pic_url":"p"}}}]}}});
+            {"node":{"pk":"c1","text":"Link","created_at":1700,"comment_like_count":2,"has_liked_comment":true,"child_comment_count":1,"user":{"pk":"9","username":"ravi","profile_pic_url":"p"}}}]}}});
         let c = parse_comments(&v);
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].username.as_str(), c[0].likes, c[0].replies, c[0].created_at), ("ravi", 2, 1, 1700));
+        assert!(c[0].liked);
         assert!(parse_comments(&json!({"data":{}})).is_empty());
     }
 
@@ -2544,6 +2634,16 @@ mod tests {
     }
 
     #[test]
+    fn stories_know_the_reel_they_share() {
+        let shares = |x: Value| parse_post(&json!({"id":"1_2","story_feed_media":x})).unwrap().shares;
+        assert_eq!(shares(json!([{"id":"77","media_code":"BA","product_type":"clips"}])), Some(("64".into(), true)));
+        assert_eq!(shares(json!([{"id":"78","media_code":"C","product_type":"feed"}])), Some(("2".into(), false)));
+        assert_eq!(shares(json!([{"id":"78","media_code":"not a code"}])), None);
+        assert_eq!(shares(json!([])), None);
+        assert_eq!(shares(Value::Null), None);
+    }
+
+    #[test]
     fn notes_parse() {
         let tray = |n: Value| json!({"data":{"xdt_get_inbox_tray_items":{"inbox_tray_items":[{"note_dict":n}]}}});
         assert_eq!(parse_note(&tray(json!({"text":" hi "}))).as_deref(), Some("hi"));
@@ -2590,6 +2690,30 @@ mod tests {
         assert_eq!(p.slides[1].smaller, [(320, 400, "b-small".to_owned())]);
         let single = parse_post(&json!({"id":"3","image_versions2":{"candidates":[{"url":"x","width":10,"height":10}]}})).unwrap();
         assert!(single.slides.is_empty() && !single.is_verified && single.image.is_some());
+    }
+
+    #[test]
+    fn profiles_say_who_you_share() {
+        let v = json!({"data":{"user":{"pk":"1","username":"ravi","friendship_status":{"following":false,"followed_by":true},"mutual_followers_count":4,
+            "profile_context_links_with_user_ids":[{"username":"mina","id":null},{"username":"tom","id":null},{"username":null,"id":null}]}}});
+        let p = parse_profile(&v).unwrap();
+        assert!(p.follows_you && !p.you_follow);
+        assert_eq!((p.mutuals, p.mutual_count), (vec!["mina".to_owned(), "tom".to_owned()], 4));
+        let p = parse_profile(&json!({"data":{"user":{"pk":"1","username":"ravi","mutual_followers_count":null}}})).unwrap();
+        assert!(!p.follows_you && p.mutuals.is_empty() && p.mutual_count == 0);
+    }
+
+    #[test]
+    fn profile_links_are_web_pages() {
+        let v = json!({"data":{"user":{"pk":"1","username":"ravi","bio_links":[{"title":"Shop","url":"https://a.example/x"},{"title":"","url":"http://b.example"},{"title":"no","url":"file:///c"}]}}});
+        let links = parse_profile(&v).unwrap().links;
+        assert_eq!(links, [("Shop".to_owned(), "https://a.example/x".to_owned()), (String::new(), "http://b.example".to_owned())]);
+    }
+
+    #[test]
+    fn category_only_when_they_show_it() {
+        let cat = |show: Value| parse_profile(&json!({"data":{"user":{"pk":"1","username":"a","category":"Artist","should_show_category":show}}})).unwrap().category;
+        assert_eq!((cat(true.into()).as_str(), cat(false.into()).as_str(), cat(Value::Null).as_str()), ("Artist", "", ""));
     }
 
     #[test]

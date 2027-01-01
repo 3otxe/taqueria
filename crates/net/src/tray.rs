@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WAIT_TIMEOUT, WPARAM},
         System::{
             LibraryLoader::GetModuleHandleW,
             Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW},
@@ -139,6 +139,7 @@ pub(crate) fn main_window() -> Option<HWND> {
 /// One taqueria at a time. Returns `false` if another one is running: unless `quiet`, it's asked to
 /// show its window (as if its tray icon were clicked) and this one should exit. An account switch
 /// (`wait`) starts while the old process is still quitting, so it waits for it instead (up to 10 s).
+/// So does opening it again right after closing it: Windows can take seconds to clear the old one away.
 pub fn claim_single_instance(wait: bool, quiet: bool) -> bool {
     unsafe {
         // Held (leaked) for the life of the process; Windows releases it when we exit.
@@ -151,12 +152,21 @@ pub fn claim_single_instance(wait: bool, quiet: bool) -> bool {
             let _ = WaitForSingleObject(mutex, 10_000);
             return true;
         }
-        if !quiet && let Ok(tray) = FindWindowExW(Some(HWND_MESSAGE), None, w!("LumenTray"), None) {
-            // We were launched by the user, so we may hand them the foreground.
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(tray, Some(&mut pid));
-            let _ = AllowSetForegroundWindow(pid);
-            let _ = PostMessageW(Some(tray), CALLBACK, WPARAM(crate::taskbar::go_arg()), LPARAM(WM_LBUTTONUP as isize));
+        for _ in 0..100 {
+            if let Ok(tray) = FindWindowExW(Some(HWND_MESSAGE), None, w!("LumenTray"), None) {
+                if !quiet {
+                    // We were launched by the user, so we may hand them the foreground.
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(tray, Some(&mut pid));
+                    let _ = AllowSetForegroundWindow(pid);
+                    let _ = PostMessageW(Some(tray), CALLBACK, WPARAM(crate::taskbar::go_arg()), LPARAM(WM_LBUTTONUP as isize));
+                }
+                return false;
+            }
+            // No tray icon: that one is quitting (it lets go, and we're the one) or still starting.
+            if WaitForSingleObject(mutex, 100) != WAIT_TIMEOUT {
+                return true;
+            }
         }
         false
     }
