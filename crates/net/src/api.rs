@@ -389,6 +389,9 @@ pub struct Comment {
     pub gif: Option<(String, u32, u32)>,
     /// There's a photo in it (`media_comment_info`). Which one, Instagram only tells its phone app.
     pub photo: bool,
+    /// The post's author pinned it to the top.
+    pub pinned: bool,
+    pub edited: bool,
 }
 
 /// One notification row.
@@ -1705,11 +1708,10 @@ pub fn parse_comments(v: &Value) -> Vec<Comment> {
             _ => None,
         }
     }
-    find(&v["data"])
-        .into_iter()
-        .flatten()
-        .map(|e| comment_node(&e["node"]))
-        .collect()
+    let mut all: Vec<Comment> = find(&v["data"]).into_iter().flatten().map(|e| comment_node(&e["node"])).collect();
+    // Pinned ones first, the rest as they came.
+    all.sort_by_key(|c| !c.pinned);
+    all
 }
 
 /// One comment object; the GraphQL nodes and the REST `child_comments` items share these fields.
@@ -1726,6 +1728,8 @@ fn comment_node(n: &Value) -> Comment {
         replies: n["child_comment_count"].as_u64().unwrap_or(0),
         gif: comment_gif(n),
         photo: n["media_comment_info"].is_object(),
+        pinned: n["is_pinned"].as_bool().unwrap_or(false),
+        edited: n["is_edited"].as_bool().unwrap_or(false),
     }
 }
 
@@ -1882,6 +1886,8 @@ pub fn parse_created_comment(v: &Value) -> Option<Comment> {
         replies: 0,
         gif: comment_gif(c),
         photo: false,
+        pinned: false,
+        edited: false,
     })
 }
 
@@ -2412,6 +2418,13 @@ mod tests {
         let photo = |info: Value| comment_node(&json!({"pk":"1","text":"","media_comment_info":info})).photo;
         assert!(photo(json!({"__typename":"XDTMediaCommentInfo"})));
         assert!(!photo(Value::Null));
+    }
+
+    #[test]
+    fn pinned_comments_come_first() {
+        let node = |pk: &str, pinned: Value, edited: bool| json!({"node":{"pk":pk,"text":"x","is_pinned":pinned,"is_edited":edited}});
+        let c = parse_comments(&json!({"data":{"x":{"edges":[node("1", Value::Null, true), node("2", Value::Null, false), node("3", true.into(), false)]}}}));
+        assert_eq!(c.iter().map(|c| (c.id.as_str(), c.pinned, c.edited)).collect::<Vec<_>>(), [("3", true, false), ("1", false, true), ("2", false, false)]);
     }
 
     #[test]

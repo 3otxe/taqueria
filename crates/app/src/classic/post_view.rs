@@ -237,7 +237,7 @@ impl PostView {
         }
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
         self.typing = false;
-        let mine = CommentData { key: String::new(), user: 0, text: text.clone(), at: mock::now(), likes: 0, liked: false, replies: 0, gif: None, photo: false };
+        let mine = CommentData { key: String::new(), user: 0, text: text.clone(), at: mock::now(), likes: 0, liked: false, replies: 0, gif: None, photo: false, pinned: false, edited: false };
         // A reply shows under its comment (thread opened); a comment at the end of the list.
         let reply = self.reply_to.take();
         match &reply {
@@ -397,6 +397,7 @@ impl PostView {
                             .flex_row()
                             .gap_3()
                             .child(meta(mock::relative_time(c.at)))
+                            .children(crate::classic::widgets::comment_marks(c, cx))
                             .when(c.likes > 0, |d| d.child(meta(format!("{} {}", grouped(c.likes), if c.likes == 1 { "like" } else { "likes" })))),
                     ),
             )
@@ -434,6 +435,7 @@ impl PostView {
                             .flex_row()
                             .gap_3()
                             .child(meta(mock::relative_time(c.at)))
+                            .children(crate::classic::widgets::comment_marks(c, cx))
                             .when(likes > 0, |d| d.child(meta(format!("{} {}", grouped(likes), if likes == 1 { "like" } else { "likes" }))))
                             .child(meta("Reply".into()).font_weight(FontWeight::SEMIBOLD).id(ElementId::NamedInteger("pv-c-reply".into(), i as u64)).cursor_pointer().on_click({
                                 let c = c.clone();

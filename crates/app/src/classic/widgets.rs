@@ -1306,6 +1306,27 @@ pub fn comment_photo(c: &crate::classic::data::CommentData, cx: &App) -> Option<
     Some(div().flex().items_center().gap(px(6.)).type_style(Type::Callout).text_color(t.text_secondary).child(ui::icon("image", 14., t.text_secondary).flex_shrink_0()).child("Photo, only shown in Instagram's phone app").into_any_element())
 }
 
+/// "Pinned" and "Edited", after a comment's time.
+pub fn comment_marks(c: &crate::classic::data::CommentData, cx: &App) -> Option<gpui_kit::AnyElement> {
+    use gpui_kit::{IntoElement as _, Styled as _};
+    // Classic gets no new features.
+    if !(c.pinned || c.edited) || !ui::ink::theme::hosting() {
+        return None;
+    }
+    let color = theme(cx).text_secondary;
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .type_style(Type::Caption)
+            .text_color(color)
+            .when(c.edited, |d| d.child("Edited"))
+            .when(c.pinned, |d| d.child(div().flex().items_center().gap(px(3.)).child(ui::icon("pin", 11., color).flex_shrink_0()).child("Pinned")))
+            .into_any_element(),
+    )
+}
+
 /// The small "About · Help · Privacy · Terms" footer (feed sidebar, profile). Each opens the repo page it names.
 pub fn footer_links(id: &'static str) -> gpui_kit::Div {
     const REPO: &str = "https://github.com/3otxe/taqueria";

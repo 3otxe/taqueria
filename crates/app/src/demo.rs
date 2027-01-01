@@ -238,13 +238,13 @@ impl DataSource for DemoSource {
 
     fn replies(&self, post: &Post, comment: &CommentData) -> Vec<CommentData> {
         (0..comment.replies)
-            .map(|i| CommentData { key: format!("{}.r{i}", comment.key), user: 1 + (post.id + 3 + i * 4) % 23, text: COMMENTS[((post.id + i + 2) % 6) as usize].into(), at: comment.at + 200 * (i as i64 + 1), likes: i * 2, liked: false, replies: 0, gif: None, photo: false })
+            .map(|i| CommentData { key: format!("{}.r{i}", comment.key), user: 1 + (post.id + 3 + i * 4) % 23, text: COMMENTS[((post.id + i + 2) % 6) as usize].into(), at: comment.at + 200 * (i as i64 + 1), likes: i * 2, liked: false, replies: 0, gif: None, photo: false, pinned: false, edited: i == 1 })
             .collect()
     }
 
     fn comments(&self, post: &Post) -> Vec<CommentData> {
         (0..4u64)
-            .map(|i| CommentData { key: format!("{}.{i}", post.id), user: 1 + (post.id + i * 5) % 23, text: COMMENTS[((post.id + i) % 6) as usize].into(), at: post.posted_at + 300 * (i as i64 + 1), likes: [1380, 3, 24_200, 0][i as usize], liked: i == 1, replies: [5, 0, 1, 0][i as usize], gif: None, photo: i == 2 })
+            .map(|i| CommentData { key: format!("{}.{i}", post.id), user: 1 + (post.id + i * 5) % 23, text: COMMENTS[((post.id + i) % 6) as usize].into(), at: post.posted_at + 300 * (i as i64 + 1), likes: [1380, 3, 24_200, 0][i as usize], liked: i == 1, replies: [5, 0, 1, 0][i as usize], gif: None, photo: i == 2, pinned: i == 0, edited: i == 1 })
             .collect()
     }
 
