@@ -205,11 +205,10 @@ fn drop_preloaded(cx: &mut App) {
 
 /// Load a reel up to its first frame, behind the one playing, so [`play_reel`] starts it at once.
 /// One at a time: a second player is about 10 MB. A memory trim leaves it alone, it plays next.
-pub fn preload(cx: &mut App, key: &str, url: &str, w: f32, h: f32) {
+pub fn preload(cx: &mut App, key: &str, url: &str, (w, h): (u32, u32)) {
     if crate::demo::on() || cx.default_global::<Media>().loading.as_ref().is_some_and(|(k, _)| k == key) {
         return;
     }
-    let (w, h) = frame_size(cx, w, h);
     let on_frame = on_frame(cx);
     let (k, url) = (key.to_owned(), url.to_owned());
     // Windows takes 20 ms and up to open one: not on the UI thread.
@@ -238,12 +237,12 @@ pub fn preload(cx: &mut App, key: &str, url: &str, w: f32, h: f32) {
 }
 
 /// Play a reel: at once if it was loaded ahead, else as soon as it is. Never holds up the UI.
-pub fn play_reel(cx: &mut App, key: &str, url: &str, w: f32, h: f32) {
+pub fn play_reel(cx: &mut App, key: &str, url: &str, size: (u32, u32)) {
     if crate::demo::on() {
         return;
     }
     unload(cx);
-    preload(cx, key, url, w, h);
+    preload(cx, key, url, size);
     cx.default_global::<Media>().wanted = Some(key.to_owned());
     start_wanted(cx);
 }
@@ -357,6 +356,14 @@ pub fn toggle_video(cx: &mut App, key: &str, url: &str, w: f32, h: f32, looping:
 fn frame_size(cx: &mut App, w: f32, h: f32) -> (u32, u32) {
     let scale = ui::zoom::zoom() * cx.windows().first().and_then(|w| w.update(cx, |_, win, _| win.scale_factor()).ok()).unwrap_or(1.);
     ((w * scale) as u32, (h * scale) as u32)
+}
+
+/// A reel's frames: 9:16, big enough to cover `w × h`. No taller than the video usually is: past that
+/// the graphics card makes it bigger for free, and frames that size cost a lot of memory.
+pub fn reel_size(window: &Window, w: f32, h: f32) -> (u32, u32) {
+    let scale = ui::zoom::zoom() * window.scale_factor();
+    let h = (h.max(w * 16. / 9.) * scale).min(1280.);
+    ((h * 9. / 16.) as u32, h as u32)
 }
 
 /// What a player calls on each new frame, from its own thread: wakes the repaint loop.

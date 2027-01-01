@@ -334,6 +334,36 @@ impl StoryViewer {
         cx.notify();
     }
 
+    /// Open the post or reel this frame shares. The story waits, and goes on if that fails.
+    fn open_shared(&mut self, id: String, cx: &mut Context<Self>) {
+        let was = std::mem::replace(&mut self.paused, true);
+        let data = cx.global::<crate::classic::data::Data>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_spawn(async move { data.media_post(&id) }).await;
+            this.update(cx, |v, cx| {
+                // Closed while it loaded: don't pop up over something else.
+                if v.closing {
+                    return;
+                }
+                match found {
+                    Some(p) => {
+                        crate::classic::data::refresh_users(cx);
+                        v.close(cx);
+                        crate::classic::shell::open_post(cx, p);
+                    }
+                    None => {
+                        v.paused = was;
+                        crate::classic::shell::toast(cx, "Couldn't open it", "It may be deleted, or from a private account.", 3);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         self.paused = !self.paused;
         cx.notify();
@@ -747,6 +777,26 @@ impl Render for StoryViewer {
                     .child(div().id("story-share").cursor_pointer().child(icon("send", 24., white))),
             );
 
+        // Classic gets no new features.
+        let shared = story.shares.get(self.segment).cloned().flatten().filter(|_| ui::ink::theme::hosting()).map(|(id, reel)| {
+            div().absolute().bottom(px(76.)).left_0().right_0().flex().justify_center().opacity(chrome).child(
+                div()
+                    .id("story-shared")
+                    .h(px(36.))
+                    .px_4()
+                    .rounded(radius::FULL)
+                    .bg(gpui_kit::hsla(0., 0., 0.98, 0.95))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_shared(id.clone(), cx)))
+                    .child(icon(if reel { "clapperboard" } else { "image" }, 16., gpui_kit::hsla(0., 0., 0.1, 1.)))
+                    .child(div().type_style(Type::BodyStrong).text_color(gpui_kit::hsla(0., 0., 0.1, 1.)).child(if reel { "View reel" } else { "View post" })),
+            )
+        });
+
         div()
             .id("story-viewer")
             .track_focus(&self.focus)
@@ -805,6 +855,7 @@ impl Render for StoryViewer {
                     .when_some(image, |d, im| d.child(img(ImageSource::Render(im)).size_full().object_fit(gpui_kit::ObjectFit::Cover)))
                     .child(header)
                     .child(reply_bar)
+                    .children(shared)
                     .when(menu_p > 0.01, |d| d.child(menu)),
             )
             .when(has_prev, |d| {

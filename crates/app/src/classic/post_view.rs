@@ -191,6 +191,7 @@ impl PostView {
             this.update(cx, |v, cx| {
                 crate::classic::data::refresh_users(cx);
                 v.comments_err = err.filter(|_| comments.is_empty());
+                v.hearts = crate::data::liked_rows(&comments);
                 v.comments = Some(comments);
                 cx.notify();
             })
@@ -236,7 +237,7 @@ impl PostView {
         }
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
         self.typing = false;
-        let mine = CommentData { key: String::new(), user: 0, text: text.clone(), at: mock::now(), likes: 0, replies: 0, gif: None };
+        let mine = CommentData { key: String::new(), user: 0, text: text.clone(), at: mock::now(), likes: 0, liked: false, replies: 0, gif: None, photo: false, pinned: false, edited: false };
         // A reply shows under its comment (thread opened); a comment at the end of the list.
         let reply = self.reply_to.take();
         match &reply {
@@ -319,7 +320,7 @@ impl PostView {
         let removed = if i < n { self.comments.as_mut().map(|l| l.remove(i)) } else { (i - n < self.mine.len()).then(|| self.mine.remove(i - n)) };
         let Some(removed) = removed else { return };
         // Row indices shifted: per-row UI state would land on the wrong comments.
-        self.hearts.clear();
+        self.hearts = self.hearts.iter().filter(|&&h| h != i).map(|&h| h - (h > i) as usize).collect();
         self.replies.clear();
         let (data, post) = (cx.global::<Data>().0.clone(), self.post.clone());
         cx.spawn(async move |this, cx| {
@@ -328,7 +329,10 @@ impl PostView {
                 eprintln!("[action] delete comment: {e}");
                 this.update(cx, |v, cx| {
                     match v.comments.as_mut().filter(|_| i < n) {
-                        Some(l) => l.insert(i.min(l.len()), removed),
+                        Some(l) => {
+                            l.insert(i.min(l.len()), removed);
+                            v.hearts = v.hearts.iter().map(|&h| h + (h >= i) as usize).collect();
+                        }
                         None => v.mine.push(removed),
                     }
                     crate::classic::shell::toast(cx, "Couldn't delete comment", "Try again in a moment.", 3);
@@ -386,12 +390,14 @@ impl PostView {
                     .gap_1()
                     .child(div().type_style(Type::Body).text_color(t.text).child(crate::classic::widgets::selectable(ElementId::NamedInteger("pv-r-text".into(), (i * 1000 + j) as u64), format!("{} {}", u.username, c.text), u.username.len(), t.text, Type::Body, cx)))
                     .children(crate::classic::widgets::comment_gif(c, cx))
+                    .children(crate::classic::widgets::comment_photo(c, cx))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .gap_3()
                             .child(meta(mock::relative_time(c.at)))
+                            .children(crate::classic::widgets::comment_marks(c, cx))
                             .when(c.likes > 0, |d| d.child(meta(format!("{} {}", grouped(c.likes), if c.likes == 1 { "like" } else { "likes" })))),
                     ),
             )
@@ -404,7 +410,7 @@ impl PostView {
         let hearted = self.hearts.contains(&i);
         let likes = c.likes + hearted as u64;
         // Keyed by (row, hearted): hearting pops from a fresh spring; un-hearting starts at rest.
-        let pop = spring_to(ElementId::NamedInteger("pv-c-pop".into(), (i * 2 + hearted as usize) as u64), if hearted { 0.6 } else { 1.0 }, 1.0, Spring::BOUNCY, false, window, cx);
+        let pop = spring_to(ElementId::NamedInteger("pv-c-pop".into(), (i * 2 + hearted as usize) as u64), if hearted && !c.liked { 0.6 } else { 1.0 }, 1.0, Spring::BOUNCY, false, window, cx);
         let meta = |s: String| div().type_style(Type::Caption).text_color(t.text_secondary).child(s);
         div()
             .px_4()
@@ -422,12 +428,14 @@ impl PostView {
                     .gap_1()
                     .child(div().type_style(Type::Body).text_color(t.text).child(crate::classic::widgets::selectable(ElementId::NamedInteger("pv-c-text".into(), i as u64), format!("{} {}", u.username, c.text), u.username.len(), t.text, Type::Body, cx)))
                     .children(crate::classic::widgets::comment_gif(c, cx))
+                    .children(crate::classic::widgets::comment_photo(c, cx))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .gap_3()
                             .child(meta(mock::relative_time(c.at)))
+                            .children(crate::classic::widgets::comment_marks(c, cx))
                             .when(likes > 0, |d| d.child(meta(format!("{} {}", grouped(likes), if likes == 1 { "like" } else { "likes" }))))
                             .child(meta("Reply".into()).font_weight(FontWeight::SEMIBOLD).id(ElementId::NamedInteger("pv-c-reply".into(), i as u64)).cursor_pointer().on_click({
                                 let c = c.clone();
