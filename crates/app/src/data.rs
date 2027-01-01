@@ -152,7 +152,7 @@ pub trait DataSource: Send + Sync + 'static {
     }
     /// `reply_to`: the comment (`CommentData::key`) this answers, if any.
     fn add_comment(&self, _post: &Post, text: &str, _reply_to: Option<&str>) -> Result<CommentData, String> {
-        Ok(CommentData { key: String::new(), user: 0, text: text.to_owned(), at: mock::now(), likes: 0, liked: false, replies: 0, gif: None })
+        Ok(CommentData { key: String::new(), user: 0, text: text.to_owned(), at: mock::now(), likes: 0, liked: false, replies: 0, gif: None, photo: false })
     }
     /// `Ok(true)`: a follow request is pending (private account) rather than following.
     fn set_follow(&self, _user: u64, _on: bool) -> Result<bool, String> {
@@ -623,6 +623,8 @@ pub struct CommentData {
     pub replies: u64,
     /// A GIF / sticker comment: its animation url and width / height.
     pub gif: Option<(String, f32)>,
+    /// It has a photo, which only Instagram's phone app gets to see.
+    pub photo: bool,
 }
 
 /// The rows whose hearts start filled: comments you liked before.

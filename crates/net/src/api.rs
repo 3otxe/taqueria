@@ -387,6 +387,8 @@ pub struct Comment {
     pub replies: u64,
     /// A GIF or sticker comment: (animation url on Instagram's CDN, width, height).
     pub gif: Option<(String, u32, u32)>,
+    /// There's a photo in it (`media_comment_info`). Which one, Instagram only tells its phone app.
+    pub photo: bool,
 }
 
 /// One notification row.
@@ -1723,6 +1725,7 @@ fn comment_node(n: &Value) -> Comment {
         liked: n["has_liked_comment"].as_bool().unwrap_or(false),
         replies: n["child_comment_count"].as_u64().unwrap_or(0),
         gif: comment_gif(n),
+        photo: n["media_comment_info"].is_object(),
     }
 }
 
@@ -1878,6 +1881,7 @@ pub fn parse_created_comment(v: &Value) -> Option<Comment> {
         liked: false,
         replies: 0,
         gif: comment_gif(c),
+        photo: false,
     })
 }
 
@@ -2401,6 +2405,13 @@ mod tests {
         assert_eq!(p.log, Some(ReelLog { pk: "11".into(), owner: "22".into(), info: "i".into(), track: "t".into(), source: "s".into(), width: 720 }));
         assert_eq!(parse_post(&m).unwrap().log, None);
         assert_eq!(seen_reels(&["11".into(), "12".into()]), r#"[{"id":"11"},{"id":"12"}]"#);
+    }
+
+    #[test]
+    fn comments_say_when_there_is_a_photo() {
+        let photo = |info: Value| comment_node(&json!({"pk":"1","text":"","media_comment_info":info})).photo;
+        assert!(photo(json!({"__typename":"XDTMediaCommentInfo"})));
+        assert!(!photo(Value::Null));
     }
 
     #[test]
