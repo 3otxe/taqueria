@@ -173,6 +173,8 @@ pub struct Post {
     pub is_verified: bool,
     /// Playable MP4 for videos and reels (`video_versions[0]`; a carousel's first video slide).
     pub video_url: Option<String>,
+    /// Stories: the post or reel this frame shares, as its media id, and whether it's a reel.
+    pub shares: Option<(String, bool)>,
     /// Reels tab only: what Instagram's own loggers take back about a reel you watched.
     pub log: Option<ReelLog>,
 }
@@ -1649,8 +1651,19 @@ pub fn parse_post(m: &Value) -> Option<Post> {
         slides,
         is_verified: m["user"]["is_verified"].as_bool().unwrap_or(false),
         video_url: video_url(m).or_else(|| m["carousel_media"].as_array().into_iter().flatten().find_map(video_url)),
+        // Its `id` is the sticker's, not the post's: that one is in the link code.
+        shares: m["story_feed_media"].get(0).and_then(|x| Some((pk_of_code(x["media_code"].as_str()?)?, x["product_type"] == "clips"))),
         log: None,
     })
+}
+
+/// A post's id from the code in its link (`/reel/<code>/`): the id in base 64. Private posts have a
+/// longer code, whose first 11 letters are the id.
+fn pk_of_code(code: &str) -> Option<String> {
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let code = if code.len() > 28 { code.get(..11)? } else { code };
+    let n = code.bytes().try_fold(0u64, |n, b| n.checked_mul(64)?.checked_add(LETTERS.iter().position(|l| *l == b)? as u64))?;
+    (n > 0).then(|| n.to_string())
 }
 
 fn parse_reel(m: &Value) -> Option<Post> {
@@ -2541,6 +2554,16 @@ mod tests {
         let v = json!([{"layout_content": {"fill_items": [{"media": m("a")}, {"media": m("b")}], "one_by_two_item": {"clips": {"items": [{"media": m("a")}]}}}}]);
         let ids: Vec<String> = collect_media(&v).into_iter().map(|p| p.id).collect();
         assert_eq!(ids, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn stories_know_the_reel_they_share() {
+        let shares = |x: Value| parse_post(&json!({"id":"1_2","story_feed_media":x})).unwrap().shares;
+        assert_eq!(shares(json!([{"id":"77","media_code":"BA","product_type":"clips"}])), Some(("64".into(), true)));
+        assert_eq!(shares(json!([{"id":"78","media_code":"C","product_type":"feed"}])), Some(("2".into(), false)));
+        assert_eq!(shares(json!([{"id":"78","media_code":"not a code"}])), None);
+        assert_eq!(shares(json!([])), None);
+        assert_eq!(shares(Value::Null), None);
     }
 
     #[test]

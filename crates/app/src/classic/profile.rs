@@ -580,7 +580,7 @@ fn open_highlight(owner: u64, key: String, origin: Bounds<gpui_kit::Pixels>, cx:
         }
         let _ = cx.update(|cx| {
             let (segments, videos) = frames.into_iter().unzip();
-            let story = mock::Story { user: owner, seen: true, segments, videos, liked: Vec::new(), close: false };
+            let story = mock::Story { user: owner, seen: true, segments, videos, liked: Vec::new(), shares: Vec::new(), close: false };
             crate::classic::shell::open_story(cx, crate::classic::feed::OpenStory { segment: 0, stories: Arc::new(vec![story]), index: 0, origin, origins: vec![] });
         });
     })

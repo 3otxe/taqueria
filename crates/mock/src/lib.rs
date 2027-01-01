@@ -140,6 +140,8 @@ pub struct Story {
     pub videos: Vec<Option<String>>,
     /// Per segment: you already liked it (live data). Shorter than `segments` = not liked.
     pub liked: Vec<bool>,
+    /// Per segment: the post it shares (Instagram's id) and whether that's a reel. Shorter = none.
+    pub shares: Vec<Option<(String, bool)>>,
     /// The newest unseen frame is for close friends only (Instagram's green ring).
     pub close: bool,
 }

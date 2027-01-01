@@ -996,6 +996,7 @@ impl DataSource for InstagramDataSource {
             segments: shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(),
             videos: shown.iter().map(|p| p.video_url.clone()).collect(),
             liked: shown.iter().map(|p| p.has_liked).collect(),
+            shares: shown.iter().map(|p| p.shares.clone()).collect(),
             close: false,
         })
     }
@@ -1254,7 +1255,7 @@ impl DataSource for InstagramDataSource {
                 // A user's reel id is their numeric id.
                 let user = reg.user_pk(&r.username, "", &r.avatar_url, &r.id);
                 // Without frames, show the avatar so the viewer still opens.
-                let (segments, videos, liked) = match frames.get(&r.id).filter(|f| !f.is_empty()) {
+                let (segments, videos, liked, shares) = match frames.get(&r.id).filter(|f| !f.is_empty()) {
                     Some(f) => {
                         let shown: Vec<&api::Post> = f.iter().filter(|p| p.image.is_some()).collect();
                         // Keyed by the shown index: the viewer's segment numbers skip frames without an image.
@@ -1265,11 +1266,12 @@ impl DataSource for InstagramDataSource {
                             shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(),
                             shown.iter().map(|p| p.video_url.clone()).collect(),
                             shown.iter().map(|p| p.has_liked).collect(),
+                            shown.iter().map(|p| p.shares.clone()).collect(),
                         )
                     }
-                    None => (vec![reg.users[user as usize].avatar_seed], Vec::new(), Vec::new()),
+                    None => (vec![reg.users[user as usize].avatar_seed], Vec::new(), Vec::new(), Vec::new()),
                 };
-                Story { user, seen: r.seen, segments, videos, liked, close: r.close }
+                Story { user, seen: r.seen, segments, videos, liked, shares, close: r.close }
             })
             .collect()
     }
