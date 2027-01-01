@@ -627,6 +627,8 @@ pub struct ProfileData {
     pub bio: String,
     /// Links under the bio: (title, often empty, and address).
     pub links: Vec<(String, String)>,
+    /// "Artist", "Restaurant"…; often empty.
+    pub category: String,
     pub posts: u64,
     pub followers: u64,
     pub following: u64,

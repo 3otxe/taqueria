@@ -765,6 +765,8 @@ impl RenderOnce for Profile {
                                     .flex_col()
                                     .type_style(Type::Body)
                                     .when(u.name != u.username, |d| d.child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(u.name.clone())))
+                                    // Classic gets no new features.
+                                    .when(ink && !p.category.is_empty(), |d| d.child(div().text_color(t.text_secondary).child(p.category.clone())))
                                     .when(!bio.is_empty(), |d| d.child(crate::classic::widgets::selectable(ElementId::NamedInteger("profile-bio".into(), self.user), bio_text, 0, t.text, Type::Body, cx)))
                                     .when(long_bio && !bio_open, |d| {
                                         d.child(

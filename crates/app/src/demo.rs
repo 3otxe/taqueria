@@ -219,6 +219,7 @@ impl DataSource for DemoSource {
         Some(ProfileData {
             bio: if own { "rust · native desktop apps · building taqueria".into() } else { CAPTIONS[user as usize % CAPTIONS.len()].into() },
             links: if user % 2 == 1 { vec![("My shop".into(), "https://shop.example.com/prints".into()), (String::new(), "https://blog.example.com/".into())] } else { Vec::new() },
+            category: if user % 2 == 1 { "Photographer" } else { "" }.into(),
             posts: grid.len() as u64,
             followers: if own { 1_284 } else { 300 + user * 211 },
             following: if own { 318 } else { 120 + user * 17 },

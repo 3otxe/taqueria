@@ -353,6 +353,8 @@ pub struct Profile {
     pub biography: String,
     /// The links under the bio: (title, often empty, and address).
     pub links: Vec<(String, String)>,
+    /// What a creator or business says it is ("Artist"); empty when they don't show it.
+    pub category: String,
     pub avatar_url: String,
     pub posts: u64,
     pub followers: u64,
@@ -1757,6 +1759,7 @@ pub fn parse_profile(v: &Value) -> Option<Profile> {
         biography: s(&u["biography"]),
         // `lynx_url` is the same address through Instagram's click counter.
         links: u["bio_links"].as_array().into_iter().flatten().map(|l| (s(&l["title"]), s(&l["url"]))).filter(|(_, url)| url.starts_with("https://") || url.starts_with("http://")).collect(),
+        category: if u["should_show_category"].as_bool() == Some(true) { s(&u["category"]) } else { String::new() },
         avatar_url: u["hd_profile_pic_url_info"]["url"].as_str().map(str::to_owned).unwrap_or_else(|| s(&u["profile_pic_url"])),
         posts: n(&u["media_count"]),
         followers: n(&u["follower_count"]),
@@ -2413,24 +2416,6 @@ mod tests {
     }
 
     #[test]
-    fn profiles_say_who_you_share() {
-        let v = json!({"data":{"user":{"pk":"1","username":"ravi","friendship_status":{"following":false,"followed_by":true},"mutual_followers_count":4,
-            "profile_context_links_with_user_ids":[{"username":"mina","id":null},{"username":"tom","id":null},{"username":null,"id":null}]}}});
-        let p = parse_profile(&v).unwrap();
-        assert!(p.follows_you && !p.you_follow);
-        assert_eq!((p.mutuals, p.mutual_count), (vec!["mina".to_owned(), "tom".to_owned()], 4));
-        let p = parse_profile(&json!({"data":{"user":{"pk":"1","username":"ravi","mutual_followers_count":null}}})).unwrap();
-        assert!(!p.follows_you && p.mutuals.is_empty() && p.mutual_count == 0);
-    }
-
-    #[test]
-    fn profile_links_are_web_pages() {
-        let v = json!({"data":{"user":{"pk":"1","username":"ravi","bio_links":[{"title":"Shop","url":"https://a.example/x"},{"title":"","url":"http://b.example"},{"title":"no","url":"file:///c"}]}}});
-        let links = parse_profile(&v).unwrap().links;
-        assert_eq!(links, [("Shop".to_owned(), "https://a.example/x".to_owned()), (String::new(), "http://b.example".to_owned())]);
-    }
-
-    #[test]
     fn replies_parse() {
         let v = json!({"child_comments":[{"pk":"r1","text":"yo","created_at":5,"comment_like_count":3,"user":{"pk":"8","username":"b","profile_pic_url":"p"}}],"has_more_head_child_comments":false,"status":"ok"});
         let r = parse_replies(&v);
@@ -2621,6 +2606,30 @@ mod tests {
         assert_eq!(p.slides[1].smaller, [(320, 400, "b-small".to_owned())]);
         let single = parse_post(&json!({"id":"3","image_versions2":{"candidates":[{"url":"x","width":10,"height":10}]}})).unwrap();
         assert!(single.slides.is_empty() && !single.is_verified && single.image.is_some());
+    }
+
+    #[test]
+    fn profiles_say_who_you_share() {
+        let v = json!({"data":{"user":{"pk":"1","username":"ravi","friendship_status":{"following":false,"followed_by":true},"mutual_followers_count":4,
+            "profile_context_links_with_user_ids":[{"username":"mina","id":null},{"username":"tom","id":null},{"username":null,"id":null}]}}});
+        let p = parse_profile(&v).unwrap();
+        assert!(p.follows_you && !p.you_follow);
+        assert_eq!((p.mutuals, p.mutual_count), (vec!["mina".to_owned(), "tom".to_owned()], 4));
+        let p = parse_profile(&json!({"data":{"user":{"pk":"1","username":"ravi","mutual_followers_count":null}}})).unwrap();
+        assert!(!p.follows_you && p.mutuals.is_empty() && p.mutual_count == 0);
+    }
+
+    #[test]
+    fn profile_links_are_web_pages() {
+        let v = json!({"data":{"user":{"pk":"1","username":"ravi","bio_links":[{"title":"Shop","url":"https://a.example/x"},{"title":"","url":"http://b.example"},{"title":"no","url":"file:///c"}]}}});
+        let links = parse_profile(&v).unwrap().links;
+        assert_eq!(links, [("Shop".to_owned(), "https://a.example/x".to_owned()), (String::new(), "http://b.example".to_owned())]);
+    }
+
+    #[test]
+    fn category_only_when_they_show_it() {
+        let cat = |show: Value| parse_profile(&json!({"data":{"user":{"pk":"1","username":"a","category":"Artist","should_show_category":show}}})).unwrap().category;
+        assert_eq!((cat(true.into()).as_str(), cat(false.into()).as_str(), cat(Value::Null).as_str()), ("Artist", "", ""));
     }
 
     #[test]

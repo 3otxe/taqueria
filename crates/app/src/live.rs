@@ -561,6 +561,7 @@ impl DataSource for InstagramDataSource {
         Some(ProfileData {
             bio: p.biography,
             links: p.links,
+            category: p.category,
             posts: p.posts,
             followers: p.followers,
             following: p.following,
