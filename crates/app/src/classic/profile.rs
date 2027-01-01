@@ -776,6 +776,8 @@ impl RenderOnce for Profile {
                                                 .on_click(move |_, _, cx| update_state(me, cx, |s| s.bio_open = true)),
                                         )
                                     })
+                                    // Classic gets no new features.
+                                    .when(ink, |d| d.children(p.links.iter().enumerate().map(|(i, (title, url))| bio_link(i, title, url, cx))))
                                     .when(ink && !own, |d| d.children(followed_by(&p.mutuals, p.mutual_count, cx))),
                             ),
                     ),
@@ -994,6 +996,27 @@ fn followed_by(names: &[String], count: u64, cx: &App) -> Option<gpui_kit::AnyEl
             .child(after);
     }
     Some(row.into_any_element())
+}
+
+/// A link under the bio. The address always shows, so a title can't pass for another site.
+fn bio_link(i: usize, title: &str, url: &str, cx: &App) -> impl IntoElement {
+    let t = theme(cx);
+    let short = url.split_once("://").map_or(url, |(_, rest)| rest).trim_start_matches("www.").trim_end_matches('/');
+    let url = url.to_owned();
+    div().mt_1().flex().child(
+        div()
+            .id(ElementId::NamedInteger("profile-link".into(), i as u64))
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .on_click(move |_, _, cx| cx.open_url(&url))
+            .child(icon("link", 14., t.accent))
+            .when(!title.is_empty(), |d| d.child(div().flex_shrink_0().font_weight(FontWeight::SEMIBOLD).text_color(t.accent).child(title.to_owned())))
+            .child(div().min_w_0().truncate().text_color(if title.is_empty() { t.accent } else { t.text_secondary }).child(short.to_owned())),
+    )
 }
 
 const LIST_W: f32 = 400.;

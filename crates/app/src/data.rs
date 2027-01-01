@@ -625,6 +625,8 @@ pub struct CommentData {
 #[derive(Clone, Debug)]
 pub struct ProfileData {
     pub bio: String,
+    /// Links under the bio: (title, often empty, and address).
+    pub links: Vec<(String, String)>,
     pub posts: u64,
     pub followers: u64,
     pub following: u64,

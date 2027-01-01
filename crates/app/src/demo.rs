@@ -218,6 +218,7 @@ impl DataSource for DemoSource {
         let grid: Vec<Post> = self.feed().into_iter().filter(|p| own || p.user == user).map(|p| Post { user, ..p }).collect();
         Some(ProfileData {
             bio: if own { "rust · native desktop apps · building taqueria".into() } else { CAPTIONS[user as usize % CAPTIONS.len()].into() },
+            links: if user % 2 == 1 { vec![("My shop".into(), "https://shop.example.com/prints".into()), (String::new(), "https://blog.example.com/".into())] } else { Vec::new() },
             posts: grid.len() as u64,
             followers: if own { 1_284 } else { 300 + user * 211 },
             following: if own { 318 } else { 120 + user * 17 },

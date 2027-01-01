@@ -351,6 +351,8 @@ pub struct Profile {
     pub username: String,
     pub full_name: String,
     pub biography: String,
+    /// The links under the bio: (title, often empty, and address).
+    pub links: Vec<(String, String)>,
     pub avatar_url: String,
     pub posts: u64,
     pub followers: u64,
@@ -1753,6 +1755,8 @@ pub fn parse_profile(v: &Value) -> Option<Profile> {
         username: s(&u["username"]),
         full_name: s(&u["full_name"]),
         biography: s(&u["biography"]),
+        // `lynx_url` is the same address through Instagram's click counter.
+        links: u["bio_links"].as_array().into_iter().flatten().map(|l| (s(&l["title"]), s(&l["url"]))).filter(|(_, url)| url.starts_with("https://") || url.starts_with("http://")).collect(),
         avatar_url: u["hd_profile_pic_url_info"]["url"].as_str().map(str::to_owned).unwrap_or_else(|| s(&u["profile_pic_url"])),
         posts: n(&u["media_count"]),
         followers: n(&u["follower_count"]),
@@ -2417,6 +2421,13 @@ mod tests {
         assert_eq!((p.mutuals, p.mutual_count), (vec!["mina".to_owned(), "tom".to_owned()], 4));
         let p = parse_profile(&json!({"data":{"user":{"pk":"1","username":"ravi","mutual_followers_count":null}}})).unwrap();
         assert!(!p.follows_you && p.mutuals.is_empty() && p.mutual_count == 0);
+    }
+
+    #[test]
+    fn profile_links_are_web_pages() {
+        let v = json!({"data":{"user":{"pk":"1","username":"ravi","bio_links":[{"title":"Shop","url":"https://a.example/x"},{"title":"","url":"http://b.example"},{"title":"no","url":"file:///c"}]}}});
+        let links = parse_profile(&v).unwrap().links;
+        assert_eq!(links, [("Shop".to_owned(), "https://a.example/x".to_owned()), (String::new(), "http://b.example".to_owned())]);
     }
 
     #[test]
